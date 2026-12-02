@@ -710,6 +710,7 @@ static int ett_marc_field;
 static expert_field ei_marc_invalid_length;
 static expert_field ei_marc_invalid_value;
 static expert_field ei_marc_invalid_record_length;
+static expert_field ei_z3950_nesting_too_deep;
 
 /* MARC value strings */
 
@@ -913,6 +914,34 @@ dissect_z3950_printable_OCTET_STRING(bool implicit_tag _U_, tvbuff_t *tvb _U_, u
     }
 
     return offset;
+}
+
+/* RPN queries, structured element data types and GRS-1 subtrees can nest
+ * without limit. asn2wrs bounds the cycles with increment_dissection_depth_by_n(),
+ * which asserts at the tree depth limit, so stop well before that. */
+#define Z3950_MAX_NESTING 32
+
+static bool
+z3950_enter_nesting(asn1_ctx_t *actx, proto_tree *tree, tvbuff_t *tvb, unsigned offset)
+{
+    unsigned depth = p_get_proto_depth(actx->pinfo, proto_z3950);
+
+    if (depth >= Z3950_MAX_NESTING) {
+        proto_tree_add_expert_remaining(tree, actx->pinfo, &ei_z3950_nesting_too_deep, tvb, offset);
+        return false;
+    }
+    p_set_proto_depth(actx->pinfo, proto_z3950, depth + 1);
+    return true;
+}
+
+static void
+z3950_leave_nesting(asn1_ctx_t *actx)
+{
+    unsigned depth = p_get_proto_depth(actx->pinfo, proto_z3950);
+
+    if (depth > 0) {
+        p_set_proto_depth(actx->pinfo, proto_z3950, depth - 1);
+    }
 }
 
 #include "packet-z3950-fn.c"
@@ -1144,6 +1173,8 @@ void proto_register_z3950(void) {
                                      "MARC field has invalid value", EXPFILL }},
         { &ei_marc_invalid_record_length, { "marc.invalid_record_length", PI_MALFORMED, PI_ERROR,
                                      "MARC length field has invalid value", EXPFILL }},
+        { &ei_z3950_nesting_too_deep, { "z3950.nesting_too_deep", PI_MALFORMED, PI_ERROR,
+                                     "Z39.50 structure nested too deeply", EXPFILL }},
     };
 
     expert_module_t* expert_z3950;
@@ -1266,6 +1297,7 @@ dissect_marc_record(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * 
     proto_tree *marc_tree, *leader_tree,
                *directory_tree,
                *fields_tree;
+    wmem_array_t *marc_directory_array;
     marc_directory_entry *marc_directory;
     unsigned len = tvb_reported_length(tvb);
     const char *marc_value_str;
@@ -1332,7 +1364,7 @@ dissect_marc_record(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * 
     if (marc_value_char != MARC_CHAR_UNINITIALIZED) {
         if (!marc_isdigit(marc_value_char)) {
             expert_add_info_format(pinfo, item, &ei_marc_invalid_value,
-                "Indicator count '%c' is invalid", marc_value_char);
+                "Indicator count 0x%02x is invalid", marc_value_char);
         }
         else {
             if (marc_char_to_int(marc_value_char) != 2) {
@@ -1350,7 +1382,7 @@ dissect_marc_record(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * 
     if (marc_value_char != MARC_CHAR_UNINITIALIZED) {
         if (!marc_isdigit(marc_value_char)) {
             expert_add_info_format(pinfo, item, &ei_marc_invalid_value,
-                "Subfield count '%c' is invalid", marc_value_char);
+                "Subfield count 0x%02x is invalid", marc_value_char);
         }
         else {
             if (marc_char_to_int(marc_value_char) != 2) {
@@ -1397,7 +1429,7 @@ dissect_marc_record(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * 
     if (marc_value_char != MARC_CHAR_UNINITIALIZED) {
         if (!marc_isdigit(marc_value_char)) {
             expert_add_info_format(pinfo, item, &ei_marc_invalid_value,
-                "Length-of field-length '%c' is invalid", marc_value_char);
+                "Length-of field-length 0x%02x is invalid", marc_value_char);
         }
         else {
             if (marc_char_to_int(marc_value_char) != 4) {
@@ -1416,7 +1448,7 @@ dissect_marc_record(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * 
     if (marc_value_char != MARC_CHAR_UNINITIALIZED) {
         if (!marc_isdigit(marc_value_char)) {
             expert_add_info_format(pinfo, item, &ei_marc_invalid_value,
-                "Starting-character-position length '%c' is invalid", marc_value_char);
+                "Starting-character-position length 0x%02x is invalid", marc_value_char);
         }
         else {
             if (marc_char_to_int(marc_value_char) != 5) {
@@ -1438,10 +1470,8 @@ dissect_marc_record(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * 
 
     directory_entry_len = 3 + length_of_field_size
                             + starting_character_position_size;
-    directory_entry_count = ((data_offset - 1) - MARC_LEADER_LENGTH) / directory_entry_len;
 
-    marc_directory = (marc_directory_entry *)wmem_alloc0(pinfo->pool,
-                                 directory_entry_count * sizeof(marc_directory_entry));
+    marc_directory_array = wmem_array_new(pinfo->pool, sizeof(marc_directory_entry));
 
     directory_item = proto_tree_add_item(marc_tree, hf_marc_directory,
                          tvb, offset, data_offset - offset, ENC_NA);
@@ -1450,9 +1480,7 @@ dissect_marc_record(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * 
     dir_index = 0;
     /* Minus one for the terminator character */
     while (offset < (data_offset - 1)) {
-        uint32_t tag_value = 0,
-                length_value = 0,
-                starting_char_value = 0;
+        marc_directory_entry new_entry = {0};
         proto_item *length_item;
         proto_item *directory_entry_item;
         proto_tree *directory_entry_tree;
@@ -1468,7 +1496,7 @@ dissect_marc_record(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * 
         offset += 3;
         if (marc_value_str) {
             if (isdigit_string(marc_value_str)) {
-                tag_value = (unsigned)strtoul(marc_value_str, NULL, 10);
+                new_entry.tag = (unsigned)strtoul(marc_value_str, NULL, 10);
             }
             else {
                 expert_add_info_format(pinfo, item,
@@ -1485,7 +1513,7 @@ dissect_marc_record(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * 
         offset += length_of_field_size;
         if (marc_value_str) {
             if (isdigit_string(marc_value_str)) {
-                length_value = (unsigned)strtoul(marc_value_str, NULL, 10);
+                new_entry.length = (unsigned)strtoul(marc_value_str, NULL, 10);
             }
             else {
                 expert_add_info_format(pinfo, length_item,
@@ -1501,7 +1529,7 @@ dissect_marc_record(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * 
         offset += starting_character_position_size;
         if (marc_value_str) {
             if (isdigit_string(marc_value_str)) {
-                starting_char_value = (unsigned)strtoul(marc_value_str, NULL, 10);
+                new_entry.starting_character = (unsigned)strtoul(marc_value_str, NULL, 10);
             }
             else {
                 expert_add_info_format(pinfo, item,
@@ -1511,23 +1539,24 @@ dissect_marc_record(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * 
             }
         }
 
-        if (starting_char_value >= (record_length - data_offset)) {
+        if (new_entry.starting_character >= (record_length - data_offset)) {
             expert_add_info_format(pinfo, item,
                 &ei_marc_invalid_value,
                 "MARC directory entry %d starting char value %d is outside record size %d",
-                dir_index, starting_char_value, (record_length - data_offset));
+                dir_index, new_entry.starting_character, (record_length - data_offset));
         }
-        if ((starting_char_value + length_value) >= (record_length - data_offset)) {
+        if ((new_entry.starting_character + new_entry.length) >= (record_length - data_offset)) {
             expert_add_info_format(pinfo, length_item,
                 &ei_marc_invalid_value,
                 "MARC directory entry %d length value %d goes outside record size %d",
-                dir_index, length_value, (record_length - data_offset));
+                dir_index, new_entry.length, (record_length - data_offset));
         }
-        marc_directory[dir_index].tag = tag_value;
-        marc_directory[dir_index].length = length_value;
-        marc_directory[dir_index].starting_character = starting_char_value;
+        wmem_array_append_one(marc_directory_array, new_entry);
         dir_index++;
     }
+    directory_entry_count = wmem_array_get_count(marc_directory_array);
+    marc_directory = (marc_directory_entry *)wmem_array_finalize(marc_directory_array);
+
     proto_tree_add_item(directory_tree, hf_marc_directory_terminator,
         tvb, offset, 1, ENC_ASCII);
     offset += 1;

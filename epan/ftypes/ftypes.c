@@ -10,6 +10,7 @@
 
 #include "ftypes-int.h"
 
+#include <wsutil/str_util.h>
 #include <wsutil/ws_assert.h>
 
 /* Keep track of ftype_t's via their ftenum number */
@@ -167,11 +168,9 @@ ftype_similar_types(const enum ftenum ftype_a, const enum ftenum ftype_b)
 const char*
 ftype_name(enum ftenum ftype)
 {
-	const ftype_t	*ft;
 	const char *s = "(null)";
 
-	FTYPE_LOOKUP(ftype, ft);
-	switch (ft->ftype) {
+	switch (ftype) {
 		case FT_NONE:		s = "FT_NONE"; break;
 		case FT_PROTOCOL:	s = "FT_PROTOCOL"; break;
 		case FT_BOOLEAN:	s = "FT_BOOLEAN"; break;
@@ -227,11 +226,9 @@ ftype_name(enum ftenum ftype)
 const char*
 ftype_pretty_name(enum ftenum ftype)
 {
-	const ftype_t	*ft;
 	const char *s = "(null)";
 
-	FTYPE_LOOKUP(ftype, ft);
-	switch (ft->ftype) {
+	switch (ftype) {
 		case FT_NONE:		s = "Label"; break;
 		case FT_PROTOCOL:	s = "Protocol"; break;
 		case FT_BOOLEAN:	s = "Boolean"; break;
@@ -487,23 +484,26 @@ ftype_can_val_to_double(enum ftenum ftype)
 
 /* ---------------------------------------------------------- */
 
-/* Allocate and initialize an fvalue_t, given an ftype */
+/* Allocate and initialize an fvalue_t, given an ftype using a GSlice. */
 fvalue_t*
 fvalue_new(ftenum_t ftype)
 {
 	fvalue_t		*fv;
-	const ftype_t		*ft;
-	FvalueNewFunc		new_value;
 
 	fv = g_slice_new(fvalue_t);
+	fvalue_init(fv, ftype);
 
-	FTYPE_LOOKUP(ftype, ft);
-	fv->ftype = ft;
+	return fv;
+}
 
-	new_value = ft->new_value;
-	if (new_value) {
-		new_value(fv);
-	}
+/* Allocate and initialize an fvalue_t, given an ftype using wmem. */
+fvalue_t *
+fvalue_new_pool(wmem_allocator_t *scope, ftenum_t ftype)
+{
+	fvalue_t		*fv;
+
+	fv = wmem_new(scope, fvalue_t);
+	fvalue_init(fv, ftype);
 
 	return fv;
 }
@@ -797,9 +797,9 @@ fvalue_to_double(const fvalue_t *fv, double *repr)
 }
 
 typedef struct {
-	fvalue_t	*fv;
-	void		*ptr;
-	bool	slice_failure;
+	fvalue_t	    *fv;
+	union slice_result   out;
+	bool		     slice_failure;
 } slice_data_t;
 
 static bool
@@ -876,7 +876,7 @@ slice_func(void * data, void * user_data)
 	}
 
 	ws_assert(length > 0);
-	fv->ftype->slice(fv, slice_data->ptr, (unsigned)start_offset, (unsigned)length);
+	fv->ftype->slice(fv, slice_data->out, (unsigned)start_offset, (unsigned)length);
 }
 
 static fvalue_t *
@@ -886,7 +886,7 @@ slice_string(fvalue_t *fv, drange_t *d_range)
 	fvalue_t	*new_fv;
 
 	slice_data.fv = fv;
-	slice_data.ptr = wmem_strbuf_create(NULL);
+	slice_data.out.str = wmem_strbuf_create(NULL);
 	slice_data.slice_failure = false;
 
 	/* XXX - We could make some optimizations here based on
@@ -897,7 +897,7 @@ slice_string(fvalue_t *fv, drange_t *d_range)
 	drange_foreach_drange_node(d_range, slice_func, &slice_data);
 
 	new_fv = fvalue_new(FT_STRING);
-	fvalue_set_strbuf(new_fv, slice_data.ptr);
+	fvalue_set_strbuf(new_fv, slice_data.out.str);
 	return new_fv;
 }
 
@@ -908,7 +908,7 @@ slice_bytes(fvalue_t *fv, drange_t *d_range)
 	fvalue_t	*new_fv;
 
 	slice_data.fv = fv;
-	slice_data.ptr = g_byte_array_new();
+	slice_data.out.bytes = g_byte_array_new();
 	slice_data.slice_failure = false;
 
 	/* XXX - We could make some optimizations here based on
@@ -919,7 +919,7 @@ slice_bytes(fvalue_t *fv, drange_t *d_range)
 	drange_foreach_drange_node(d_range, slice_func, &slice_data);
 
 	new_fv = fvalue_new(FT_BYTES);
-	fvalue_set_byte_array(new_fv, slice_data.ptr);
+	fvalue_set_byte_array(new_fv, slice_data.out.bytes);
 	return new_fv;
 }
 
@@ -978,10 +978,11 @@ fvalue_set_ax25(fvalue_t *fv, const uint8_t *value)
 {
 	wmem_strbuf_t *buf = wmem_strbuf_new(NULL, NULL);
 	for (size_t i = 0; i < FT_AX25_ADDR_LEN - 1; i++) {
-		if (value[i] != 0x40) {
-			/* ignore space-padding */
-			wmem_strbuf_append_c(buf, value[i] >> 1);
+		if (value[i] == 0x40) {
+			/* end of callsign, start of space-padding */
+			break;
 		}
+		wmem_strbuf_append_c(buf, printable_char_or_period(value[i] >> 1));
 	}
 	/* Ignore C-bit and reserved bits, and end of address bits. */
 	uint8_t ssid = (value[FT_AX25_ADDR_LEN - 1] >> 1) & 0x0f;

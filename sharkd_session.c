@@ -24,6 +24,7 @@
 #include <wsutil/json_dumper.h>
 #include <wsutil/ws_assert.h>
 #include <wsutil/wsgcrypt.h>
+#include <wsutil/pint.h>
 
 #include <file.h>
 #include <epan/epan_dissect.h>
@@ -84,7 +85,6 @@ struct sharkd_filter_item
 
 static GHashTable *filter_table;
 
-static int mode;
 static uint32_t rpcid;
 
 static json_dumper dumper;
@@ -2268,6 +2268,7 @@ sharkd_session_process_tap_rtp_free_cb(void *tapdata)
     struct sharkd_analyse_rtp *rtp_req = (struct sharkd_analyse_rtp *) tapdata;
 
     g_slist_free_full(rtp_req->packets, g_free);
+    rtpstream_id_free(&rtp_req->id);
     g_free(rtp_req);
 }
 
@@ -3572,6 +3573,464 @@ sharkd_session_eo_register_tap_listener(register_eo_t *eo, const char *tap_type,
     return register_tap_listener(get_eo_tap_listener_name(eo), eo_object, tap_filter, 0, NULL, get_eo_packet_func(eo), tap_draw, NULL);
 }
 
+static void
+rtpstream_free_cb(void *data)
+{
+    rtpstream_tapinfo_t *rtp_tapinfo = (rtpstream_tapinfo_t*)data;
+
+    rtpstream_reset(rtp_tapinfo);
+    g_free(rtp_tapinfo);
+}
+
+static bool
+sharkd_session_register_tap(const char *tok_tap, const char *tap_filter, void **tap_datap, GFreeFunc *tap_freep)
+{
+    void *tap_data = NULL;
+    GFreeFunc tap_free = NULL;
+    GString *tap_error = NULL;
+
+    if (!strncmp(tok_tap, "stat:", 5))
+    {
+        stats_tree_cfg *cfg = stats_tree_get_cfg_by_abbr(tok_tap + 5);
+        stats_tree *st;
+
+        if (!cfg)
+        {
+            sharkd_json_error(
+                    rpcid, -11001, NULL,
+                    "sharkd_session_process_tap() stat %s not found", tok_tap + 5
+                    );
+            return false;
+        }
+
+        st = stats_tree_new(cfg, NULL, tap_filter);
+
+        tap_error = register_tap_listener(st->cfg->tapname, st, st->filter, st->cfg->flags, stats_tree_reset, stats_tree_packet, sharkd_session_process_tap_stats_cb, NULL);
+
+        if (!tap_error && cfg->init)
+            cfg->init(st);
+
+        tap_data = st;
+        tap_free = sharkd_session_free_tap_stats_cb;
+    }
+    else if (!strcmp(tok_tap, "expert"))
+    {
+        struct sharkd_expert_tap *expert_tap;
+
+        expert_tap = g_new0(struct sharkd_expert_tap, 1);
+        expert_tap->text = g_string_chunk_new(100);
+
+        tap_error = register_tap_listener("expert", expert_tap, tap_filter, 0, NULL, sharkd_session_packet_tap_expert_cb, sharkd_session_process_tap_expert_cb, NULL);
+
+        tap_data = expert_tap;
+        tap_free = sharkd_session_free_tap_expert_cb;
+    }
+    else if (!strncmp(tok_tap, "seqa:", 5))
+    {
+        seq_analysis_info_t *graph_analysis;
+        register_analysis_t *analysis;
+        const char *tap_name;
+        tap_packet_cb tap_func;
+        unsigned tap_flags;
+
+        analysis = sequence_analysis_find_by_name(tok_tap + 5);
+        if (!analysis)
+        {
+            sharkd_json_error(
+                    rpcid, -11002, NULL,
+                    "sharkd_session_process_tap() seq analysis %s not found", tok_tap + 5
+                    );
+            return false;
+        }
+
+        graph_analysis = sequence_analysis_info_new();
+        graph_analysis->name = tok_tap + 5;
+        /* TODO, make configurable */
+        graph_analysis->any_addr = false;
+
+        tap_name  = sequence_analysis_get_tap_listener_name(analysis);
+        tap_flags = sequence_analysis_get_tap_flags(analysis);
+        tap_func  = sequence_analysis_get_packet_func(analysis);
+
+        tap_error = register_tap_listener(tap_name, graph_analysis, tap_filter, tap_flags, NULL, tap_func, sharkd_session_process_tap_flow_cb, NULL);
+
+        tap_data = graph_analysis;
+        tap_free = sharkd_session_free_tap_flow_cb;
+    }
+    else if (!strncmp(tok_tap, "conv:", 5) || !strncmp(tok_tap, "endpt:", 6))
+    {
+        struct register_ct *ct = NULL;
+        const char *ct_tapname;
+        struct sharkd_conv_tap_data *ct_data;
+        tap_packet_cb tap_func = NULL;
+
+        if (!strncmp(tok_tap, "conv:", 5))
+        {
+            ct = get_conversation_by_proto_id(proto_get_id_by_short_name(tok_tap + 5));
+
+            if (!ct || !(tap_func = get_conversation_packet_func(ct)))
+            {
+                sharkd_json_error(
+                        rpcid, -11003, NULL,
+                        "sharkd_session_process_tap() conv %s not found", tok_tap + 5
+                        );
+                return false;
+            }
+        }
+        else if (!strncmp(tok_tap, "endpt:", 6))
+        {
+            ct = get_conversation_by_proto_id(proto_get_id_by_short_name(tok_tap + 6));
+
+            if (!ct || !(tap_func = get_endpoint_packet_func(ct)))
+            {
+                sharkd_json_error(
+                        rpcid, -11004, NULL,
+                        "sharkd_session_process_tap() endpt %s not found", tok_tap + 6
+                        );
+                return false;
+            }
+        }
+        else
+        {
+            sharkd_json_error(
+                    rpcid, -11005, NULL,
+                    "sharkd_session_process_tap() conv/endpt(?): %s not found", tok_tap
+                    );
+            return false;
+        }
+
+        ct_tapname = proto_get_protocol_filter_name(get_conversation_proto_id(ct));
+
+        ct_data = g_new0(struct sharkd_conv_tap_data, 1);
+        ct_data->type = tok_tap;
+        ct_data->hash.user_data = ct_data;
+
+        /* XXX: make configurable */
+        ct_data->resolve_name = true;
+        ct_data->resolve_port = true;
+
+        tap_error = register_tap_listener(ct_tapname, &ct_data->hash, tap_filter, 0, NULL, tap_func, sharkd_session_process_tap_conv_cb, NULL);
+
+        tap_data = &ct_data->hash;
+        tap_free = sharkd_session_free_tap_conv_cb;
+    }
+    else if (!strncmp(tok_tap, "nstat:", 6))
+    {
+        stat_tap_table_ui *stat_tap = stat_tap_by_name(tok_tap + 6);
+        stat_data_t *stat_data;
+
+        if (!stat_tap)
+        {
+            sharkd_json_error(
+                    rpcid, -11006, NULL,
+                    "sharkd_session_process_tap() nstat=%s not found", tok_tap + 6
+                    );
+            return false;
+        }
+
+        stat_tap->stat_tap_init_cb(stat_tap);
+
+        stat_data = g_new0(stat_data_t, 1);
+        stat_data->stat_tap_data = stat_tap;
+        stat_data->user_data = NULL;
+
+        tap_error = register_tap_listener(stat_tap->tap_name, stat_data, tap_filter, 0, NULL, stat_tap->packet_func, sharkd_session_process_tap_nstat_cb, NULL);
+
+        tap_data = stat_data;
+        tap_free = sharkd_session_free_tap_nstat_cb;
+    }
+    else if (!strncmp(tok_tap, "rtd:", 4))
+    {
+        register_rtd_t *rtd = get_rtd_table_by_name(tok_tap + 4);
+        rtd_data_t *rtd_data;
+        char *err;
+
+        if (!rtd)
+        {
+            sharkd_json_error(
+                    rpcid, -11007, NULL,
+                    "sharkd_session_process_tap() rtd=%s not found", tok_tap + 4
+                    );
+            return false;
+        }
+
+        rtd_table_get_filter(rtd, "", &tap_filter, &err);
+        if (err != NULL)
+        {
+            sharkd_json_error(
+                    rpcid, -11008, NULL,
+                    "sharkd_session_process_tap() rtd=%s err=%s", tok_tap + 4, err
+                    );
+            g_free(err);
+            return false;
+        }
+
+        rtd_data = g_new0(rtd_data_t, 1);
+        rtd_data->user_data = rtd;
+        rtd_table_dissector_init(rtd, &rtd_data->stat_table, NULL, NULL);
+
+        tap_error = register_tap_listener(get_rtd_tap_listener_name(rtd), rtd_data, tap_filter, 0, NULL, get_rtd_packet_func(rtd), sharkd_session_process_tap_rtd_cb, NULL);
+
+        tap_data = rtd_data;
+        tap_free = sharkd_session_free_tap_rtd_cb;
+    }
+    else if (!strncmp(tok_tap, "srt:", 4))
+    {
+        register_srt_t *srt = get_srt_table_by_name(tok_tap + 4);
+        srt_data_t *srt_data;
+        char *err;
+
+        if (!srt)
+        {
+            sharkd_json_error(
+                    rpcid, -11009, NULL,
+                    "sharkd_session_process_tap() srt=%s not found", tok_tap + 4
+                    );
+            return false;
+        }
+
+        srt_table_get_filter(srt, "", &tap_filter, &err);
+        if (err != NULL)
+        {
+            sharkd_json_error(
+                    rpcid, -11010, NULL,
+                    "sharkd_session_process_tap() srt=%s err=%s", tok_tap + 4, err
+                    );
+            g_free(err);
+            return false;
+        }
+
+        srt_data = g_new0(srt_data_t, 1);
+        srt_data->srt_array = g_array_new(FALSE, TRUE, sizeof(srt_stat_table *));
+        srt_data->user_data = srt;
+        srt_table_dissector_init(srt, srt_data->srt_array);
+
+        tap_error = register_tap_listener(get_srt_tap_listener_name(srt), srt_data, tap_filter, 0, NULL, get_srt_packet_func(srt), sharkd_session_process_tap_srt_cb, NULL);
+
+        tap_data = srt_data;
+        tap_free = sharkd_session_free_tap_srt_cb;
+    }
+    else if (!strncmp(tok_tap, "eo:", 3))
+    {
+        register_eo_t *eo = get_eo_by_name(tok_tap + 3);
+
+        if (!eo)
+        {
+            sharkd_json_error(
+                    rpcid, -11011, NULL,
+                    "sharkd_session_process_tap() eo=%s not found", tok_tap + 3
+                    );
+            return false;
+        }
+
+        tap_error = sharkd_session_eo_register_tap_listener(eo, tok_tap, tap_filter, sharkd_session_process_tap_eo_cb, &tap_data, &tap_free);
+
+        /* tap_data & tap_free assigned by sharkd_session_eo_register_tap_listener */
+    }
+    else if (!strcmp(tok_tap, "rtp-streams"))
+    {
+        rtpstream_tapinfo_t *rtp_tapinfo = g_new0(rtpstream_tapinfo_t, 1);
+        rtp_tapinfo->mode = TAP_ANALYSE; // This is 0 anyway
+
+        tap_error = register_tap_listener("rtp", rtp_tapinfo, tap_filter, 0, rtpstream_reset_cb, rtpstream_packet_cb, sharkd_session_process_tap_rtp_cb, NULL);
+
+        tap_data = rtp_tapinfo;
+        tap_free = rtpstream_free_cb;
+    }
+    else if (!strncmp(tok_tap, "rtp-analyse:", 12))
+    {
+        struct sharkd_analyse_rtp *rtp_req;
+
+        rtp_req = (struct sharkd_analyse_rtp *) g_malloc0(sizeof(*rtp_req));
+        if (!sharkd_rtp_match_init(&rtp_req->id, tok_tap + 12))
+        {
+            sharkd_json_error(
+                    rpcid, -10001, NULL,
+                    "sharkd_session_process_tap() rtp tokenizing error %s", tok_tap
+                    );
+            rtpstream_id_free(&rtp_req->id);
+            g_free(rtp_req);
+            return false;
+        }
+
+        rtp_req->tap_name = tok_tap;
+        rtp_req->statinfo.first_packet = true;
+        rtp_req->statinfo.reg_pt = PT_UNDEFINED;
+
+        tap_error = register_tap_listener("rtp", rtp_req, tap_filter, 0, NULL, sharkd_session_packet_tap_rtp_analyse_cb, sharkd_session_process_tap_rtp_analyse_cb, NULL);
+
+        tap_data = rtp_req;
+        tap_free = sharkd_session_process_tap_rtp_free_cb;
+    }
+    else if (!strcmp(tok_tap, "multicast"))
+    {
+        mcaststream_tapinfo_t *mcaststream_tapinfo;
+        mcaststream_tapinfo = (mcaststream_tapinfo_t *) g_malloc0(sizeof(*mcaststream_tapinfo));
+
+        tap_error = register_tap_listener("udp", mcaststream_tapinfo, tap_filter, 0, NULL, mcaststream_packet, sharkd_session_process_tap_multicast_cb, NULL);
+        tap_data = mcaststream_tapinfo;
+        tap_free = sharkd_session_process_free_tap_multicast_cb;
+    }
+    else if (!strcmp(tok_tap, "phs"))
+    {
+        phs_t *rs;
+
+        pc_proto_id = proto_registrar_get_id_byname("pkt_comment");
+
+        rs = new_phs_t(NULL, tap_filter);
+
+        tap_error = register_tap_listener("frame", rs, tap_filter,
+                                          TL_REQUIRES_PROTO_TREE|TL_REQUIRES_PROTOCOLS,
+                                          NULL, protohierstat_packet,
+                                          sharkd_session_process_tap_phs_cb, NULL);
+
+        tap_data = rs;
+        tap_free = sharkd_session_free_tap_phs_cb;
+    }
+    else if (!strcmp(tok_tap, "voip-calls"))
+    {
+        voip_stat_init_tapinfo();
+
+        tap_error = register_tap_listener("frame", &tapinfo_, tap_filter, 0, NULL, NULL, sharkd_session_process_tap_voip_calls_cb, NULL);
+
+        tapinfo_.session = cfile.epan;
+        voip_calls_init_all_taps(&tapinfo_);
+
+        tap_data = &tapinfo_;
+        tap_free = sharkd_session_free_tap_voip_calls_cb;
+    }
+    else if (!strncmp(tok_tap, "voip-convs:", 11))
+    {
+        int len;
+        unsigned int min, max;
+        struct sharkd_voip_convs_req *voip_convs_req;
+        const char *conv_arg = tok_tap + 11;
+
+        // parse tok_tap to get which call we are asking for
+        if (*conv_arg == 0) {
+            // set all bits of voip_conv_sel (-1 in binary is all 1's)
+            memset(voip_conv_sel, -1, sizeof(voip_conv_sel));
+        } else {
+            memset(voip_conv_sel, 0, sizeof(voip_conv_sel));
+
+            while (*conv_arg != 0) {
+                if (*conv_arg == ',') {
+                    conv_arg++;
+                }
+                if (sscanf(conv_arg, "%u-%u%n", &min, &max, &len) == 2) {
+                    conv_arg += len;
+                } else if (sscanf(conv_arg, "%u%n", &min, &len) == 1) {
+                    max = min;
+                    conv_arg += len;
+                } else {
+                    sharkd_json_error(
+                            rpcid, -11014, NULL,
+                            "sharkd_session_process_tap() voip-convs=%s invalid 'convs' parameter", tok_tap
+                    );
+                    return false;
+                }
+                if (min > max || min >= VOIP_CONV_MAX || max >= VOIP_CONV_MAX) {
+                    sharkd_json_error(
+                            rpcid, -11012, NULL,
+                            "sharkd_session_process_tap() voip-convs=%s invalid 'convs' number range", tok_tap
+                    );
+                    return false;
+                }
+                for(; min <= max; min++) {
+                    voip_conv_sel[min / VOIP_CONV_BITS] |= 1 << (min % VOIP_CONV_BITS);
+                }
+            }
+        }
+
+        voip_stat_init_tapinfo();
+
+        voip_convs_req = (struct sharkd_voip_convs_req *) g_malloc0(sizeof(*voip_convs_req));
+        voip_convs_req->tapinfo = &tapinfo_;
+        voip_convs_req->tap_name = tok_tap;
+
+        tap_error = register_tap_listener("frame", voip_convs_req, tap_filter, 0, NULL, NULL, sharkd_session_process_tap_voip_convs_cb, NULL);
+
+        tapinfo_.session = cfile.epan;
+        voip_calls_init_all_taps(&tapinfo_);
+
+        tap_data = voip_convs_req;
+        tap_free = sharkd_session_free_tap_voip_convs_cb;
+    }
+    else if (!strncmp(tok_tap, "hosts:", 6))
+    {
+        bool dump_v4;
+        bool dump_v6;
+        struct sharkd_hosts_req *hosts_req;
+        const char *proto_arg;
+        char **proto_tokens;
+        int proto_count;
+
+        proto_arg = tok_tap + 6;
+
+        if (strlen(proto_arg) == 0) {
+            dump_v4 = true;
+            dump_v6 = true;
+        } else {
+            dump_v4 = false;
+            dump_v6 = false;
+
+            proto_tokens = g_strsplit(proto_arg, ",", 0);
+            proto_count = 0;
+            while (proto_tokens[proto_count]) {
+                if (!strcmp("ip", proto_tokens[proto_count]) ||
+                    !strcmp("ipv4", proto_tokens[proto_count])) {
+                    dump_v4 = true;
+                } else if (!strcmp("ipv6", proto_tokens[proto_count])) {
+                    dump_v6 = true;
+                } else {
+                    g_strfreev(proto_tokens);
+                    sharkd_json_error(
+                            rpcid, -11015, NULL,
+                            "sharkd_session_process_tap() hosts=%s invalid 'protos' parameter", tok_tap
+                    );
+                    return false;
+                }
+                proto_count++;
+            }
+            g_strfreev(proto_tokens);
+        }
+
+        hosts_req = (struct sharkd_hosts_req *)g_malloc0(sizeof(*hosts_req));
+        hosts_req->dump_v4 = dump_v4;
+        hosts_req->dump_v6 = dump_v6;
+        hosts_req->tap_name = tok_tap;
+
+        tap_error = register_tap_listener("frame", hosts_req, tap_filter, TL_REQUIRES_PROTO_TREE, NULL, NULL, sharkd_session_process_tap_hosts_cb, NULL);
+
+        tap_data = hosts_req;
+        tap_free = sharkd_session_free_tap_hosts_cb;
+    }
+    else
+    {
+        sharkd_json_error(
+                rpcid, -11012, NULL,
+                "sharkd_session_process_tap() %s not recognized", tok_tap
+                );
+        return false;
+    }
+
+    if (tap_error)
+    {
+        sharkd_json_error(
+                rpcid, -11013, NULL,
+                "sharkd_session_process_tap() name=%s error=%s", tok_tap, tap_error->str
+                );
+        g_string_free(tap_error, TRUE);
+        if (tap_free)
+            tap_free(tap_data);
+        return false;
+    }
+
+    *tap_freep = tap_free;
+    *tap_datap = tap_data;
+    return true;
+}
+
 /**
  * sharkd_session_process_tap()
  *
@@ -3609,9 +4068,6 @@ sharkd_session_process_tap(char *buf, const jsmntok_t *tokens, int count)
     int i;
     const char *tap_filter = json_find_attr(buf, tokens, count, "filter");
 
-    rtpstream_tapinfo_t rtp_tapinfo =
-    { NULL, NULL, NULL, NULL, 0, NULL, NULL, 0, TAP_ANALYSE, NULL, NULL, NULL, false, false};
-
     for (i = 0; i < 16; i++)
     {
         char tapbuf[32];
@@ -3619,441 +4075,14 @@ sharkd_session_process_tap(char *buf, const jsmntok_t *tokens, int count)
 
         void *tap_data = NULL;
         GFreeFunc tap_free = NULL;
-        GString *tap_error = NULL;
 
         snprintf(tapbuf, sizeof(tapbuf), "tap%d", i);
         tok_tap = json_find_attr(buf, tokens, count, tapbuf);
         if (!tok_tap)
             break;
 
-        if (!strncmp(tok_tap, "stat:", 5))
-        {
-            stats_tree_cfg *cfg = stats_tree_get_cfg_by_abbr(tok_tap + 5);
-            stats_tree *st;
-
-            if (!cfg)
-            {
-                sharkd_json_error(
-                        rpcid, -11001, NULL,
-                        "sharkd_session_process_tap() stat %s not found", tok_tap + 5
-                        );
-                return;
-            }
-
-            st = stats_tree_new(cfg, NULL, tap_filter);
-
-            tap_error = register_tap_listener(st->cfg->tapname, st, st->filter, st->cfg->flags, stats_tree_reset, stats_tree_packet, sharkd_session_process_tap_stats_cb, NULL);
-
-            if (!tap_error && cfg->init)
-                cfg->init(st);
-
-            tap_data = st;
-            tap_free = sharkd_session_free_tap_stats_cb;
-        }
-        else if (!strcmp(tok_tap, "expert"))
-        {
-            struct sharkd_expert_tap *expert_tap;
-
-            expert_tap = g_new0(struct sharkd_expert_tap, 1);
-            expert_tap->text = g_string_chunk_new(100);
-
-            tap_error = register_tap_listener("expert", expert_tap, tap_filter, 0, NULL, sharkd_session_packet_tap_expert_cb, sharkd_session_process_tap_expert_cb, NULL);
-
-            tap_data = expert_tap;
-            tap_free = sharkd_session_free_tap_expert_cb;
-        }
-        else if (!strncmp(tok_tap, "seqa:", 5))
-        {
-            seq_analysis_info_t *graph_analysis;
-            register_analysis_t *analysis;
-            const char *tap_name;
-            tap_packet_cb tap_func;
-            unsigned tap_flags;
-
-            analysis = sequence_analysis_find_by_name(tok_tap + 5);
-            if (!analysis)
-            {
-                sharkd_json_error(
-                        rpcid, -11002, NULL,
-                        "sharkd_session_process_tap() seq analysis %s not found", tok_tap + 5
-                        );
-                return;
-            }
-
-            graph_analysis = sequence_analysis_info_new();
-            graph_analysis->name = tok_tap + 5;
-            /* TODO, make configurable */
-            graph_analysis->any_addr = false;
-
-            tap_name  = sequence_analysis_get_tap_listener_name(analysis);
-            tap_flags = sequence_analysis_get_tap_flags(analysis);
-            tap_func  = sequence_analysis_get_packet_func(analysis);
-
-            tap_error = register_tap_listener(tap_name, graph_analysis, tap_filter, tap_flags, NULL, tap_func, sharkd_session_process_tap_flow_cb, NULL);
-
-            tap_data = graph_analysis;
-            tap_free = sharkd_session_free_tap_flow_cb;
-        }
-        else if (!strncmp(tok_tap, "conv:", 5) || !strncmp(tok_tap, "endpt:", 6))
-        {
-            struct register_ct *ct = NULL;
-            const char *ct_tapname;
-            struct sharkd_conv_tap_data *ct_data;
-            tap_packet_cb tap_func = NULL;
-
-            if (!strncmp(tok_tap, "conv:", 5))
-            {
-                ct = get_conversation_by_proto_id(proto_get_id_by_short_name(tok_tap + 5));
-
-                if (!ct || !(tap_func = get_conversation_packet_func(ct)))
-                {
-                    sharkd_json_error(
-                            rpcid, -11003, NULL,
-                            "sharkd_session_process_tap() conv %s not found", tok_tap + 5
-                            );
-                    return;
-                }
-            }
-            else if (!strncmp(tok_tap, "endpt:", 6))
-            {
-                ct = get_conversation_by_proto_id(proto_get_id_by_short_name(tok_tap + 6));
-
-                if (!ct || !(tap_func = get_endpoint_packet_func(ct)))
-                {
-                    sharkd_json_error(
-                            rpcid, -11004, NULL,
-                            "sharkd_session_process_tap() endpt %s not found", tok_tap + 6
-                            );
-                    return;
-                }
-            }
-            else
-            {
-                sharkd_json_error(
-                        rpcid, -11005, NULL,
-                        "sharkd_session_process_tap() conv/endpt(?): %s not found", tok_tap
-                        );
-                return;
-            }
-
-            ct_tapname = proto_get_protocol_filter_name(get_conversation_proto_id(ct));
-
-            ct_data = g_new0(struct sharkd_conv_tap_data, 1);
-            ct_data->type = tok_tap;
-            ct_data->hash.user_data = ct_data;
-
-            /* XXX: make configurable */
-            ct_data->resolve_name = true;
-            ct_data->resolve_port = true;
-
-            tap_error = register_tap_listener(ct_tapname, &ct_data->hash, tap_filter, 0, NULL, tap_func, sharkd_session_process_tap_conv_cb, NULL);
-
-            tap_data = &ct_data->hash;
-            tap_free = sharkd_session_free_tap_conv_cb;
-        }
-        else if (!strncmp(tok_tap, "nstat:", 6))
-        {
-            stat_tap_table_ui *stat_tap = stat_tap_by_name(tok_tap + 6);
-            stat_data_t *stat_data;
-
-            if (!stat_tap)
-            {
-                sharkd_json_error(
-                        rpcid, -11006, NULL,
-                        "sharkd_session_process_tap() nstat=%s not found", tok_tap + 6
-                        );
-                return;
-            }
-
-            stat_tap->stat_tap_init_cb(stat_tap);
-
-            stat_data = g_new0(stat_data_t, 1);
-            stat_data->stat_tap_data = stat_tap;
-            stat_data->user_data = NULL;
-
-            tap_error = register_tap_listener(stat_tap->tap_name, stat_data, tap_filter, 0, NULL, stat_tap->packet_func, sharkd_session_process_tap_nstat_cb, NULL);
-
-            tap_data = stat_data;
-            tap_free = sharkd_session_free_tap_nstat_cb;
-        }
-        else if (!strncmp(tok_tap, "rtd:", 4))
-        {
-            register_rtd_t *rtd = get_rtd_table_by_name(tok_tap + 4);
-            rtd_data_t *rtd_data;
-            char *err;
-
-            if (!rtd)
-            {
-                sharkd_json_error(
-                        rpcid, -11007, NULL,
-                        "sharkd_session_process_tap() rtd=%s not found", tok_tap + 4
-                        );
-                return;
-            }
-
-            rtd_table_get_filter(rtd, "", &tap_filter, &err);
-            if (err != NULL)
-            {
-                sharkd_json_error(
-                        rpcid, -11008, NULL,
-                        "sharkd_session_process_tap() rtd=%s err=%s", tok_tap + 4, err
-                        );
-                g_free(err);
-                return;
-            }
-
-            rtd_data = g_new0(rtd_data_t, 1);
-            rtd_data->user_data = rtd;
-            rtd_table_dissector_init(rtd, &rtd_data->stat_table, NULL, NULL);
-
-            tap_error = register_tap_listener(get_rtd_tap_listener_name(rtd), rtd_data, tap_filter, 0, NULL, get_rtd_packet_func(rtd), sharkd_session_process_tap_rtd_cb, NULL);
-
-            tap_data = rtd_data;
-            tap_free = sharkd_session_free_tap_rtd_cb;
-        }
-        else if (!strncmp(tok_tap, "srt:", 4))
-        {
-            register_srt_t *srt = get_srt_table_by_name(tok_tap + 4);
-            srt_data_t *srt_data;
-            char *err;
-
-            if (!srt)
-            {
-                sharkd_json_error(
-                        rpcid, -11009, NULL,
-                        "sharkd_session_process_tap() srt=%s not found", tok_tap + 4
-                        );
-                return;
-            }
-
-            srt_table_get_filter(srt, "", &tap_filter, &err);
-            if (err != NULL)
-            {
-                sharkd_json_error(
-                        rpcid, -11010, NULL,
-                        "sharkd_session_process_tap() srt=%s err=%s", tok_tap + 4, err
-                        );
-                g_free(err);
-                return;
-            }
-
-            srt_data = g_new0(srt_data_t, 1);
-            srt_data->srt_array = g_array_new(FALSE, TRUE, sizeof(srt_stat_table *));
-            srt_data->user_data = srt;
-            srt_table_dissector_init(srt, srt_data->srt_array);
-
-            tap_error = register_tap_listener(get_srt_tap_listener_name(srt), srt_data, tap_filter, 0, NULL, get_srt_packet_func(srt), sharkd_session_process_tap_srt_cb, NULL);
-
-            tap_data = srt_data;
-            tap_free = sharkd_session_free_tap_srt_cb;
-        }
-        else if (!strncmp(tok_tap, "eo:", 3))
-        {
-            register_eo_t *eo = get_eo_by_name(tok_tap + 3);
-
-            if (!eo)
-            {
-                sharkd_json_error(
-                        rpcid, -11011, NULL,
-                        "sharkd_session_process_tap() eo=%s not found", tok_tap + 3
-                        );
-                return;
-            }
-
-            tap_error = sharkd_session_eo_register_tap_listener(eo, tok_tap, tap_filter, sharkd_session_process_tap_eo_cb, &tap_data, &tap_free);
-
-            /* tap_data & tap_free assigned by sharkd_session_eo_register_tap_listener */
-        }
-        else if (!strcmp(tok_tap, "rtp-streams"))
-        {
-            tap_error = register_tap_listener("rtp", &rtp_tapinfo, tap_filter, 0, rtpstream_reset_cb, rtpstream_packet_cb, sharkd_session_process_tap_rtp_cb, NULL);
-
-            tap_data = &rtp_tapinfo;
-            tap_free = rtpstream_reset_cb;
-        }
-        else if (!strncmp(tok_tap, "rtp-analyse:", 12))
-        {
-            struct sharkd_analyse_rtp *rtp_req;
-
-            rtp_req = (struct sharkd_analyse_rtp *) g_malloc0(sizeof(*rtp_req));
-            if (!sharkd_rtp_match_init(&rtp_req->id, tok_tap + 12))
-            {
-                rtpstream_id_free(&rtp_req->id);
-                g_free(rtp_req);
-                continue;
-            }
-
-            rtp_req->tap_name = tok_tap;
-            rtp_req->statinfo.first_packet = true;
-            rtp_req->statinfo.reg_pt = PT_UNDEFINED;
-
-            tap_error = register_tap_listener("rtp", rtp_req, tap_filter, 0, NULL, sharkd_session_packet_tap_rtp_analyse_cb, sharkd_session_process_tap_rtp_analyse_cb, NULL);
-
-            tap_data = rtp_req;
-            tap_free = sharkd_session_process_tap_rtp_free_cb;
-        }
-        else if (!strcmp(tok_tap, "multicast"))
-        {
-            mcaststream_tapinfo_t *mcaststream_tapinfo;
-            mcaststream_tapinfo = (mcaststream_tapinfo_t *) g_malloc0(sizeof(*mcaststream_tapinfo));
-
-            tap_error = register_tap_listener("udp", mcaststream_tapinfo, tap_filter, 0, NULL, mcaststream_packet, sharkd_session_process_tap_multicast_cb, NULL);
-            tap_data = mcaststream_tapinfo;
-            tap_free = sharkd_session_process_free_tap_multicast_cb;
-        }
-        else if (!strcmp(tok_tap, "phs"))
-        {
-            phs_t *rs;
-
-            pc_proto_id = proto_registrar_get_id_byname("pkt_comment");
-
-            rs = new_phs_t(NULL, tap_filter);
-
-            tap_error = register_tap_listener("frame", rs, tap_filter,
-                                              TL_REQUIRES_PROTO_TREE|TL_REQUIRES_PROTOCOLS,
-                                              NULL, protohierstat_packet,
-                                              sharkd_session_process_tap_phs_cb, NULL);
-
-            tap_data = rs;
-            tap_free = sharkd_session_free_tap_phs_cb;
-        }
-        else if (!strcmp(tok_tap, "voip-calls"))
-        {
-            voip_stat_init_tapinfo();
-
-            tap_error = register_tap_listener("frame", &tapinfo_, tap_filter, 0, NULL, NULL, sharkd_session_process_tap_voip_calls_cb, NULL);
-
-            tapinfo_.session = cfile.epan;
-            voip_calls_init_all_taps(&tapinfo_);
-
-            tap_data = &tapinfo_;
-            tap_free = sharkd_session_free_tap_voip_calls_cb;
-        }
-        else if (!strncmp(tok_tap, "voip-convs:", 11))
-        {
-            int len;
-            unsigned int min, max;
-            struct sharkd_voip_convs_req *voip_convs_req;
-            const char *conv_arg = tok_tap + 11;
-
-            // parse tok_tap to get which call we are asking for
-            if (*conv_arg == 0) {
-                // set all bits of voip_conv_sel (-1 in binary is all 1's)
-                memset(voip_conv_sel, -1, sizeof(voip_conv_sel));
-            } else {
-                memset(voip_conv_sel, 0, sizeof(voip_conv_sel));
-
-                while (*conv_arg != 0) {
-                    if (*conv_arg == ',') {
-                        conv_arg++;
-                    }
-                    if (sscanf(conv_arg, "%u-%u%n", &min, &max, &len) == 2) {
-                        conv_arg += len;
-                    } else if (sscanf(conv_arg, "%u%n", &min, &len) == 1) {
-                        max = min;
-                        conv_arg += len;
-                    } else {
-                        sharkd_json_error(
-                                rpcid, -11014, NULL,
-                                "sharkd_session_process_tap() voip-convs=%s invalid 'convs' parameter", tok_tap
-                        );
-                        return;
-                    }
-                    if (min > max || min >= VOIP_CONV_MAX || max >= VOIP_CONV_MAX) {
-                        sharkd_json_error(
-                                rpcid, -11012, NULL,
-                                "sharkd_session_process_tap() voip-convs=%s invalid 'convs' number range", tok_tap
-                        );
-                        return;
-                    }
-                    for(; min <= max; min++) {
-                        voip_conv_sel[min / VOIP_CONV_BITS] |= 1 << (min % VOIP_CONV_BITS);
-                    }
-                }
-            }
-
-            voip_stat_init_tapinfo();
-
-            voip_convs_req = (struct sharkd_voip_convs_req *) g_malloc0(sizeof(*voip_convs_req));
-            voip_convs_req->tapinfo = &tapinfo_;
-            voip_convs_req->tap_name = tok_tap;
-
-            tap_error = register_tap_listener("frame", voip_convs_req, tap_filter, 0, NULL, NULL, sharkd_session_process_tap_voip_convs_cb, NULL);
-
-            tapinfo_.session = cfile.epan;
-            voip_calls_init_all_taps(&tapinfo_);
-
-            tap_data = voip_convs_req;
-            tap_free = sharkd_session_free_tap_voip_convs_cb;
-        }
-        else if (!strncmp(tok_tap, "hosts:", 6))
-        {
-            bool dump_v4;
-            bool dump_v6;
-            struct sharkd_hosts_req *hosts_req;
-            const char *proto_arg;
-            char **proto_tokens;
-            int proto_count;
-
-            proto_arg = tok_tap + 6;
-
-            if (strlen(proto_arg) == 0) {
-                dump_v4 = true;
-                dump_v6 = true;
-            } else {
-                dump_v4 = false;
-                dump_v6 = false;
-
-                proto_tokens = g_strsplit(proto_arg, ",", 0);
-                proto_count = 0;
-                while (proto_tokens[proto_count]) {
-                    if (!strcmp("ip", proto_tokens[proto_count]) ||
-                        !strcmp("ipv4", proto_tokens[proto_count])) {
-                        dump_v4 = true;
-                    } else if (!strcmp("ipv6", proto_tokens[proto_count])) {
-                        dump_v6 = true;
-                    } else {
-                        g_strfreev(proto_tokens);
-                        sharkd_json_error(
-                                rpcid, -11015, NULL,
-                                "sharkd_session_process_tap() hosts=%s invalid 'protos' parameter", tok_tap
-                        );
-                        return;
-                    }
-                    proto_count++;
-                }
-                g_strfreev(proto_tokens);
-            }
-
-            hosts_req = (struct sharkd_hosts_req *)g_malloc0(sizeof(*hosts_req));
-            hosts_req->dump_v4 = dump_v4;
-            hosts_req->dump_v6 = dump_v6;
-            hosts_req->tap_name = tok_tap;
-
-            tap_error = register_tap_listener("frame", hosts_req, tap_filter, TL_REQUIRES_PROTO_TREE, NULL, NULL, sharkd_session_process_tap_hosts_cb, NULL);
-
-            tap_data = hosts_req;
-            tap_free = sharkd_session_free_tap_hosts_cb;
-        }
-        else
-        {
-            sharkd_json_error(
-                    rpcid, -11012, NULL,
-                    "sharkd_session_process_tap() %s not recognized", tok_tap
-                    );
-            return;
-        }
-
-        if (tap_error)
-        {
-            sharkd_json_error(
-                    rpcid, -11013, NULL,
-                    "sharkd_session_process_tap() name=%s error=%s", tok_tap, tap_error->str
-                    );
-            g_string_free(tap_error, TRUE);
-            if (tap_free)
-                tap_free(tap_data);
-            return;
+        if (!sharkd_session_register_tap(tok_tap, tap_filter, &tap_data, &tap_free)) {
+            goto cleanup;
         }
 
         taps_data[taps_count] = tap_data;
@@ -4077,6 +4106,7 @@ sharkd_session_process_tap(char *buf, const jsmntok_t *tokens, int count)
     sharkd_json_array_close();
     sharkd_json_result_epilogue();
 
+cleanup:
     for (i = 0; i < taps_count; i++)
     {
         if (taps_data[i])
@@ -4651,10 +4681,9 @@ sharkd_session_process_iograph(char *buf, const jsmntok_t *tokens, int count)
     const char *tok_interval = json_find_attr(buf, tokens, count, "interval");
     const char *tok_interval_units = json_find_attr(buf, tokens, count, "interval_units");
     struct sharkd_iograph graphs[10];
-    bool is_any_ok = false;
-    int graph_count;
+    unsigned graph_count;
 
-    int i;
+    unsigned i;
 
     /* default: 1000ms = one per second */
     uint32_t interval = 1000;
@@ -4692,7 +4721,7 @@ sharkd_session_process_iograph(char *buf, const jsmntok_t *tokens, int count)
         interval_us = 1000000 * interval;
     }
 
-    for (i = graph_count = 0; i < (int) G_N_ELEMENTS(graphs); i++)
+    for (i = graph_count = 0; i < G_N_ELEMENTS(graphs); i++)
     {
         struct sharkd_iograph *graph = &graphs[graph_count];
 
@@ -4762,8 +4791,6 @@ sharkd_session_process_iograph(char *buf, const jsmntok_t *tokens, int count)
         if (!graph->error)
             graph->error = register_tap_listener("frame", graph, tok_filter, TL_REQUIRES_PROTO_TREE, NULL, sharkd_iograph_packet, NULL, NULL);
 
-        graph_count++;
-
         if (graph->error)
         {
             sharkd_json_error(
@@ -4771,15 +4798,14 @@ sharkd_session_process_iograph(char *buf, const jsmntok_t *tokens, int count)
                     "%s", graph->error->str
                     );
             g_string_free(graph->error, TRUE);
-            return;
+            goto cleanup;
         }
 
-        if (graph->error == NULL)
-            is_any_ok = true;
+        graph_count++;
     }
 
     /* retap only if we have at least one ok */
-    if (is_any_ok)
+    if (graph_count)
         sharkd_retap();
 
     sharkd_json_result_prologue(rpcid);
@@ -4824,12 +4850,19 @@ sharkd_session_process_iograph(char *buf, const jsmntok_t *tokens, int count)
         }
         json_dumper_end_object(&dumper);
 
-        remove_tap_listener(graph);
-        g_free(graph->items);
     }
     sharkd_json_array_close();
 
     sharkd_json_result_epilogue();
+
+cleanup:
+    for (i = 0; i < graph_count; i++)
+    {
+        struct sharkd_iograph *graph = &graphs[i];
+
+        remove_tap_listener(graph);
+        g_free(graph->items);
+    }
 }
 
 /**
@@ -5720,6 +5753,21 @@ sharkd_rtp_download_free_items(void *ptr)
     g_free(rtp_packet);
 }
 
+/* WAV files are little-endian; the decoders produce samples in host byte order. */
+static void
+sharkd_rtp_samples_to_le(SAMPLE *buf, size_t nbytes)
+{
+#if G_BYTE_ORDER == G_BIG_ENDIAN
+    for (size_t i = 0; i < nbytes / SAMPLE_BYTES; i++)
+    {
+        phtoleu16((uint8_t *)&buf[i], (uint16_t)buf[i]);
+    }
+#else
+    (void)buf;
+    (void)nbytes;
+#endif
+}
+
 static void
 sharkd_rtp_download_decode(struct sharkd_download_rtp *req)
 {
@@ -5759,8 +5807,6 @@ sharkd_rtp_download_decode(struct sharkd_download_rtp *req)
 
         if (audio_out_rate_ == 0)
         {
-            uint32_t tmp32;
-            uint16_t tmp16;
             uint8_t wav_hdr[44];
 
             /* First non-zero wins */
@@ -5778,20 +5824,15 @@ sharkd_rtp_download_decode(struct sharkd_download_rtp *req)
             memcpy(&wav_hdr[16], "\x10\x00\x00\x00", 4); /* PCM */
             memcpy(&wav_hdr[20], "\x01\x00", 2);         /* PCM */
             /* # channels */
-            tmp16 = channels;
-            memcpy(&wav_hdr[22], &tmp16, 2);
+            phtoleu16(&wav_hdr[22], channels);
             /* sample rate */
-            tmp32 = sample_rate;
-            memcpy(&wav_hdr[24], &tmp32, 4);
+            phtoleu32(&wav_hdr[24], sample_rate);
             /* byte rate */
-            tmp32 = sample_rate * channels * sample_bytes_;
-            memcpy(&wav_hdr[28], &tmp32, 4);
+            phtoleu32(&wav_hdr[28], sample_rate * channels * sample_bytes_);
             /* block align */
-            tmp16 = channels * sample_bytes_;
-            memcpy(&wav_hdr[32], &tmp16, 2);
+            phtoleu16(&wav_hdr[32], channels * sample_bytes_);
             /* bits per sample */
-            tmp16 = 8 * sample_bytes_;
-            memcpy(&wav_hdr[34], &tmp16, 2);
+            phtoleu16(&wav_hdr[34], 8 * sample_bytes_);
 
             memcpy(&wav_hdr[36], "data", 4);
             memcpy(&wav_hdr[40], "\xFF\xFF\xFF\xFF", 4); /* XXX, unknown */
@@ -5825,8 +5866,8 @@ sharkd_rtp_download_decode(struct sharkd_download_rtp *req)
                     RTP_STREAM_DEBUG("Changed input rate from %u to %u Hz. Out is %u.", cur_in_rate, sample_rate, audio_out_rate_);
                 }
             }
-            in_len = (spx_uint32_t)rtp_packet->info->info_payload_len;
-            out_len = (audio_out_rate_ * (spx_uint32_t)rtp_packet->info->info_payload_len / sample_rate) + (audio_out_rate_ % sample_rate != 0);
+            in_len = (spx_uint32_t)(decoded_bytes / sample_bytes_);
+            out_len = (spx_uint32_t)(((uint64_t)in_len * audio_out_rate_ / sample_rate) + (audio_out_rate_ % sample_rate != 0));
             if (out_len * sample_bytes_ > resample_buff_len)
             {
                 while ((out_len * sample_bytes_ > resample_buff_len))
@@ -5840,12 +5881,15 @@ sharkd_rtp_download_decode(struct sharkd_download_rtp *req)
         }
 
         /* Write the decoded, possibly-resampled audio */
+        sharkd_rtp_samples_to_le((SAMPLE *)write_buff, write_bytes);
         json_dumper_write_base64(&dumper, (const uint8_t*)write_buff, write_bytes);
 
         g_free(decode_buff);
     }
 
     g_free(resample_buff);
+    if (audio_resampler_)
+        speex_resampler_destroy(audio_resampler_);
     g_hash_table_destroy(decoders_hash_);
 }
 
@@ -6052,11 +6096,13 @@ sharkd_session_process_download(char *buf, const jsmntok_t *tokens, int count)
                     "sharkd_session_process_download() rtp error %s", tap_error->str
                     );
             g_string_free(tap_error, TRUE);
+            rtpstream_id_free(&rtp_req.id);
             return;
         }
 
         sharkd_retap();
         remove_tap_listener(&rtp_req);
+        rtpstream_id_free(&rtp_req.id);
 
         if (rtp_req.packets)
         {
@@ -6162,13 +6208,11 @@ sharkd_session_process(char *buf, const jsmntok_t *tokens, int count)
 }
 
 int
-sharkd_session_main(int mode_setting)
+sharkd_session_main(int mode_setting _U_)
 {
     char buf[8 * 1024];
     jsmntok_t *tokens = NULL;
     int tokens_max = -1;
-
-    mode = mode_setting;
 
     fprintf(stderr, "Hello in child.\n");
 

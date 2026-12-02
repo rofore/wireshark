@@ -36,7 +36,6 @@
 
 #include <wsutil/array.h>
 #include <wsutil/str_util.h>
-#include <wsutil/strtoi.h>
 
 #include "socketcan.h"
 #include "file_wrappers.h"
@@ -254,7 +253,7 @@ static bool parseFieldTS(cCLLog_logFileInfo_t *pInfo, char *pField, cCLLog_messa
     memset(&tm, 0, sizeof tm);
 
     /* YYYYMMDDThhmmss */
-    sscanf(timeStampStringFull, "%4u%2u%2u%2u%2u%2u%3d",
+    if (sscanf(timeStampStringFull, "%4u%2u%2u%2u%2u%2u%3d",
             &tm.tm_year,
             &tm.tm_mon,
             &tm.tm_mday,
@@ -262,7 +261,11 @@ static bool parseFieldTS(cCLLog_logFileInfo_t *pInfo, char *pField, cCLLog_messa
             &tm.tm_min,
             &tm.tm_sec,
             &ms
-            );
+            ) != 7) {
+        *err = WTAP_ERR_BAD_FILE;
+        *err_info = g_strdup("cllog: time stamp is not valid");
+        return false;
+    }
     tm.tm_mon -= 1;
     tm.tm_year -= 1900;
 
@@ -281,9 +284,7 @@ static bool parseFieldLost(cCLLog_logFileInfo_t *pInfo _U_, char *pField, cCLLog
 {
     uint32_t lost;
 
-    if (!ws_strtou32(pField, NULL, &lost)) {
-        *err = WTAP_ERR_BAD_FILE;
-        *err_info = g_strdup_printf("cllog: lost packet count value is not valid");
+    if (!wtap_strtou32("cllog", "lost packet count", pField, &lost, err, err_info)) {
         return false;
     }
     pLogEntry->lost = lost;
@@ -321,9 +322,7 @@ static bool parseFieldID(cCLLog_logFileInfo_t *pInfo _U_, char *pField, cCLLog_m
 {
     uint32_t id;
 
-    if (!ws_hexstrtou32(pField, NULL, &id)) {
-        *err = WTAP_ERR_BAD_FILE;
-        *err_info = g_strdup_printf("cllog: ID value is not valid");
+    if (!wtap_hexstrtou32("cllog", "ID value", pField, &id, err, err_info)) {
         return false;
     }
     pLogEntry->msg.id = id;
@@ -334,9 +333,7 @@ static bool parseFieldLength(cCLLog_logFileInfo_t *pInfo _U_, char *pField, cCLL
 {
     uint32_t length;
 
-    if (!ws_strtou32(pField, NULL, &length)) {
-        *err = WTAP_ERR_BAD_FILE;
-        *err_info = g_strdup_printf("cllog: length value is not valid");
+    if (!wtap_strtou32("cllog", "length", pField, &length, err, err_info)) {
         return false;
     }
     if (length > array_length(pLogEntry->msg.data.data)) {
@@ -523,10 +520,7 @@ static bool parseUnsigned(const char *pFieldValue, uint32_t *valuep, char *field
 {
     uint32_t value;
 
-    if (!ws_strtou32(pFieldValue, NULL, &value)) {
-        *err = WTAP_ERR_BAD_FILE;
-        *err_info = ws_strdup_printf("cllog: %s value is not valid",
-                                     fieldName);
+    if (!wtap_strtou32("cllog", fieldName, pFieldValue, &value, err, err_info)) {
         return false;
     }
     *valuep = value;
@@ -661,10 +655,8 @@ static bool parseLogFileHeaderLine_timeFormat(cCLLog_logFileInfo_t *pInfo, char 
 {
     uint32_t format;
 
-    if (!ws_strtou32(pFieldValue, NULL, &format))
+    if (!wtap_strtou32("cllog", "time format", pFieldValue, &format, err, err_info))
     {
-        *err = WTAP_ERR_BAD_FILE;
-        *err_info = g_strdup("cllog: time format value is not valid");
         return false;
     }
     if (format > 6)
@@ -750,10 +742,9 @@ cllog_read_common(wtap *wth, FILE_T fh, wtap_rec *rec, int *err, char **err_info
     cCLLog_message_t logEntry;
 
     /* Read a line */
-    if (file_gets(line, sizeof(line), fh) == NULL)
+    if (!wtap_read_line_or_eof(fh, line, sizeof(line), NULL, err, err_info))
     {
         /* EOF or error. */
-        *err = file_error(fh, err_info);
         return false;
     }
 
@@ -812,7 +803,9 @@ cllog_open(wtap *wth, int *err, char **err_info)
 {
     cCLLog_logFileInfo_t *clLog;
     char line[ MAX_LOG_LINE_LENGTH ];
+    bool status;
     char *linep;
+    bool saw_header_line = false;
 
     clLog = g_new0(cCLLog_logFileInfo_t, 1);
 
@@ -823,9 +816,11 @@ cllog_open(wtap *wth, int *err, char **err_info)
      * comment line; if any aren't valid, quit and indicate that
      * this isn't a CLX log file.
      */
-    while ((linep = file_gets(line, sizeof(line), wth->fh)) != NULL &&
-           linep[0] == '#')
+    while ((status = wtap_read_line_or_eof(wth->fh, line, sizeof(line), NULL, err, err_info)) &&
+           line[0] == '#')
     {
+        linep = line;
+
         /*
          * Skip the comment character and white space following it.
          */
@@ -890,20 +885,20 @@ cllog_open(wtap *wth, int *err, char **err_info)
                     }
                     return WTAP_OPEN_NOT_MINE;
                 }
+                saw_header_line = true;
             }
         }
     }
 
     /*
-     * Did file_gets() fail?
+     * Did wtap_read_line_or_eof() fail?
      */
-    if (linep == NULL)
+    if (!status)
     {
         /*
-         * Yes - file_gets() didn't return a line.
+         * Yes - wtap_read_line_or_eof() didn't return a line.
          * Did it get an error?
          */
-        *err = file_error(wth->fh, err_info);
         if (*err != 0)
         {
             /* Yes.  What was it? */
@@ -922,12 +917,22 @@ cllog_open(wtap *wth, int *err, char **err_info)
         }
 
         /*
-         * No, it just got an EOF; treat it as our file, as
-         * older versions did so.
+         * No, it just got an EOF. If we saw at least one valid
+         * header line, treat it as our file, as older versions did
+         * so; it might be the log of a session that logged nothing.
          *
-         * XXX - should we treat it as not our file, as it lacks
-         * the column header line?
+         * Otherwise, it's empty or consists only of other comment
+         * lines, which could be any of a number of file types
+         * (e.g., configuration files), so it's not ours.
+         *
+         * XXX - should we treat it as not our file in any case, as it
+         * lacks the column header line?
          */
+        if (!saw_header_line)
+        {
+            g_free(clLog);
+            return WTAP_OPEN_NOT_MINE;
+        }
     }
     else
     {
@@ -936,7 +941,7 @@ cllog_open(wtap *wth, int *err, char **err_info)
          * header line. Parse it. This requires that we have been provided with a
          * valid separator.
          */
-        if (clLog->separator == '\0' || !parseColumnHeaderFields(clLog, linep))
+        if (clLog->separator == '\0' || !parseColumnHeaderFields(clLog, line))
         {
             g_free(clLog);
             return WTAP_OPEN_NOT_MINE;

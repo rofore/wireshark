@@ -102,7 +102,7 @@ static expert_field ei_dmx_sip_checksum;
 
 static dissector_table_t dmx_dissector_table;
 
-static dissector_handle_t dmx_text_handle;
+//static dissector_handle_t dmx_text_handle;
 
 /*
  * Here are the global variables associated with the preferences for DMX
@@ -129,7 +129,7 @@ dissect_dmx_chan(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data
 		};
 		wmem_strbuf_t *chan_str = wmem_strbuf_create(pinfo->pool);
 		proto_item    *item;
-		uint16_t       length,r,c,row_count;
+		unsigned       length,r,c,row_count, col_count;
 		uint8_t        v;
 		unsigned       offset   = 0;
 
@@ -137,16 +137,17 @@ dissect_dmx_chan(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data
 		proto_tree    *dmx_chan_tree = proto_item_add_subtree(ti, ett_dmx_chan);
 
 		length = tvb_reported_length_remaining(tvb, offset);
+		col_count = (unsigned)global_disp_col_count;
 
-		row_count = (length / global_disp_col_count) + ((length % global_disp_col_count) == 0 ? 0 : 1);
+		row_count = (length / col_count) + ((length % col_count) == 0 ? 0 : 1);
 		for (r = 0; r < row_count;r++) {
 			wmem_strbuf_truncate(chan_str, 0);
-			for (c = 0;(c < global_disp_col_count) && (((r * global_disp_col_count) + c) < length);c++) {
-				if ((global_disp_col_count >= 2) && ((c % (global_disp_col_count / 2)) == 0)) {
+			for (c = 0;(c < col_count) && (((r * col_count) + c) < length);c++) {
+				if ((col_count >= 2) && ((c % (col_count / 2)) == 0)) {
 					wmem_strbuf_append(chan_str, " ");
 				}
 
-				v = tvb_get_uint8(tvb, (offset + (r * global_disp_col_count) + c));
+				v = tvb_get_uint8(tvb, (offset + (r * col_count) + c));
 				if (global_disp_chan_val_type == 0) {
 					v = (v * 100) / 255;
 					if (v == 100) {
@@ -160,9 +161,9 @@ dissect_dmx_chan(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data
 			}
 
 			proto_tree_add_none_format(dmx_chan_tree, hf_dmx_chan_output_dmx_data, tvb,
-							offset+(r * global_disp_col_count), c,
+							offset+(r * col_count), c,
 							string_format[global_disp_chan_nr_type],
-							(r * global_disp_col_count) + 1, wmem_strbuf_get_str(chan_str));
+							(r * col_count) + 1, wmem_strbuf_get_str(chan_str));
 		}
 
 		/* Add the real type hidden */
@@ -291,7 +292,6 @@ dissect_dmx_test(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data
 
 		item = proto_tree_add_item(dmx_test_tree, hf_dmx_test_data, tvb,
 							offset, size, ENC_NA);
-		offset += size;
 
 		if (size == DMX_TEST_PACKET_SIZE) {
 			test_data_is_ok = true;
@@ -651,7 +651,7 @@ proto_register_dmx_text(void)
 void
 proto_reg_handoff_dmx(void)
 {
-	dmx_text_handle = find_dissector("dmx-text");
+	// dmx_text_handle = find_dissector("dmx-text");
 
 	dissector_add_uint("dmx", DMX_SC_DMX, create_dissector_handle(dissect_dmx_chan, proto_dmx_chan));
 	dissector_add_uint("dmx", DMX_SC_SIP, create_dissector_handle(dissect_dmx_sip, proto_dmx_sip));

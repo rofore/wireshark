@@ -10,6 +10,7 @@
 #include <ui/qt/models/percent_bar_delegate.h>
 
 #include <ui/qt/utils/color_utils.h>
+#include <ui/qt/utils/theme_styler.h>
 
 #include <QApplication>
 #include <QPainter>
@@ -45,9 +46,11 @@ void PercentBarDelegate::paint(QPainter *painter, const QStyleOptionViewItem &op
         value = 100.0;
     }
 
-    if (QApplication::style()->objectName().contains("vista")) {
-        // QWindowsVistaStyle::drawControl does this internally. Unfortunately there
-        // doesn't appear to be a more general way to do this.
+    if (ThemeStyler::baseStyleName() == QLatin1String("windowsvista")) {
+        // The windowsvista style draws selected items in the normal text color
+        // on a light selection background. Unfortunately there doesn't appear to
+        // be a more general way to do this. ThemeStyler has the windows11 style
+        // draw them in HighlightedText on Highlight, as other styles do.
         option_vi.palette.setColor(QPalette::All, QPalette::HighlightedText,
                                option_vi.palette.color(QPalette::Active, QPalette::Text));
     }

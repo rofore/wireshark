@@ -7,6 +7,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+#include "app/application_flavor.h"
 #include "stratoshark_application.h"
 
 StratosharkApplication *ssApp;
@@ -15,11 +16,13 @@ StratosharkApplication::StratosharkApplication(int &argc, char **argv) :
     MainApplication(argc, argv)
 {
     ssApp = this;
-#ifndef Q_OS_MAC
+#ifndef Q_OS_MACOS
     Q_INIT_RESOURCE(ssicon);
 #endif
     setApplicationName("Stratoshark");
-    setDesktopFileName(QStringLiteral("org.wireshark.Stratoshark"));
+#ifdef __linux__
+    setApplicationVersion(application_get_vcs_version_info_short());
+#endif
 }
 
 StratosharkApplication::~StratosharkApplication()
@@ -31,7 +34,7 @@ void StratosharkApplication::initializeIcons()
 {
     // Do this as late as possible in order to allow time for
     // MimeDatabaseInitThread to do its work.
-#ifndef Q_OS_MAC
+#ifndef Q_OS_MACOS
     QList<int> icon_sizes = QList<int>() << 256 << 64 << 48 << 32 << 24 << 16;
     foreach (int icon_size, icon_sizes) {
         QString icon_path = QStringLiteral(":/ssicon/ssicon%1.png").arg(icon_size);

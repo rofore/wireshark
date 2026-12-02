@@ -18,8 +18,9 @@
 
 #include <ui/qt/widgets/syntax_line_edit.h>
 
+#include <ui/qt/utils/zoom_scaling.h>
 #include <ui/qt/utils/qt_ui_utils.h>
-#include <ui/qt/utils/stock_icon.h>
+#include <ui/qt/utils/themes/themed_icon.h>
 #include <ui/qt/utils/theme_manager.h>
 
 #include <QAbstractItemView>
@@ -406,64 +407,24 @@ void SyntaxLineEdit::paintEvent(QPaintEvent *event)
     QStyleOptionFrame opt;
     initStyleOption(&opt);
     QRect cr = style()->subElementRect(QStyle::SE_LineEditContents, &opt, this);
-    QPainter painter(this);
-
-    // In the attempt to fix https://bugreports.qt.io/browse/QTBUG-81533
-    // the following commit was added to Qt 6.0.0 and later 5.15.3:
-    // https://code.qt.io/cgit/qt/qtbase.git/commit/src/widgets/widgets/qcombobox.cpp?h=5.15&id=6e470764a98434a120eba4fcc6035137cf9c92cf
-    //
-    // It causes a similar problem to the one it was trying to fix, viz. if I
-    // add "background: yellow;" to the DisplayFilterCombo stylesheet, when
-    // building with Qt 5.15.2 the combobox background is yellow and the text
-    // entry area (between the bookmark and apply button) is drawn in the correct
-    // base color (white for light mode and black for dark mode), and the correct
-    // syntax color otherwise. When building with Qt 5.15.3 and 6.2.4 and 6.3.1,
-    // the combobox background is yellow and the text entry area is always yellow,
-    // i.e. QLineEdit isn't painting its background because the palette from
-    // the combobox is used instead.
-    //
-    // It's not clear if this is a bug or just how things work under Qt6.
-    // Either way, it's easy to work around.
-
-    // Must match the DisplayFilterEdit stylesheet.
-    int pad = style()->pixelMetric(QStyle::PM_DefaultFrameWidth) + 1;
-    QRect full_cr = cr.adjusted(-pad, 0, -1, 0);
-    QBrush bg;
-
-    ThemeManager *theme = ThemeManager::instance();
-    switch (syntax_state_) {
-    case Valid:
-        bg = theme->color(ThemeManager::FilterValid);
-        break;
-    case Invalid:
-        bg = theme->color(ThemeManager::FilterInvalid);
-        break;
-    case Deprecated:
-        bg = theme->color(ThemeManager::FilterDeprecated);
-        break;
-    default:
-        bg = palette().base();
-        break;
-    }
-
-    painter.fillRect(full_cr, bg);
 
     QLineEdit::paintEvent(event);
 
-    QString si_name;
+    const char * si_name;
 
     switch (syntax_state_) {
     case Invalid:
-        si_name = "x-filter-invalid";
+        si_name = "filter-invalid";
         break;
     case Deprecated:
-        si_name = "x-filter-deprecated";
+        si_name = "filter-deprecated";
         break;
     default:
         return;
     }
 
-    QRect sir = QRect(0, 0, 14, 14); // QIcon::paint scales, which is not what we want.
+    const int icon_side = ZoomScaling::scaledPixels(14);
+    QRect sir = QRect(0, 0, icon_side, icon_side); // QIcon::paint scales, which is not what we want.
     int textWidth = fontMetrics().boundingRect(text()).width();
     // Qt always adds a margin of 6px between the border and text, see
     // QLineEditPrivate::effectiveLeftTextMargin and
@@ -475,7 +436,7 @@ void SyntaxLineEdit::paintEvent(QPaintEvent *event)
         return;
     }
 
-    QIcon state_icon = StockIcon(si_name);
+    QIcon state_icon = ThemedIcon(si_name);
     if (state_icon.isNull()) {
         return;
     }
@@ -483,6 +444,7 @@ void SyntaxLineEdit::paintEvent(QPaintEvent *event)
     int si_off = (cr.height() - sir.height()) / 2;
     sir.moveTop(cr.top() + si_off);
     sir.moveRight(cr.right() - si_off);
+    QPainter painter(this);
     painter.save();
     painter.setOpacity(0.25);
     state_icon.paint(&painter, sir);

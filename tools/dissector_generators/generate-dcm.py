@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-import os.path
-import sys
 import itertools
-import lxml.etree
+import os.path
 import re
+import sys
+
+import lxml.etree
 
 # This utility scrapes the DICOM standard document in DocBook format, finds the appropriate tables,
 # and extracts the data needed to build the lists of DICOM attributes, UIDs and value representations.
@@ -83,7 +84,9 @@ def get_trs(document, table_id):
     return document.findall(f"//db:table[@xml:id='{table_id}']/db:tbody/db:tr",
                             namespaces=dbns)
 
-data_trs = sum((get_trs(part06, table_id) for table_id in data_element_tables), [])
+data_trs = []
+for table_id in data_element_tables:
+    data_trs.extend(get_trs(part06, table_id))
 cmd_trs = get_trs(part07, "table_E.1-1")
 retired_cmd_trs = get_trs(part07, "table_E.2-1")
 

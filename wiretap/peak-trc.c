@@ -20,12 +20,15 @@
 #include <wctype.h>
 #include <string.h>
 #include <stdlib.h>
-#include <errno.h>
 #include <time.h>
 #include "peak-trc.h"
+#include <wsutil/strtoi.h>
 #include "socketcan.h"
 
 #define PEAK_TRC_MAX_LINE_SIZE 4096 // J1939 logs could contain long lines
+/* Give up if a file starts with more than this many bytes of empty lines
+ * (or NULs, which wtap_read_line() returns as empty lines). */
+#define PEAK_TRC_MAX_LEADING_EMPTY 65536
 
 typedef enum {
     FileVersion,
@@ -40,17 +43,18 @@ typedef enum {
     Col_BusNumber_v1, // 1
     Col_Direction, // 2
     Col_CanId, // 3
-    Col_DLC, // 4
-    Col_MessageNumber, // 5
-    Col_TimeOffset_v1_0, // 6
-    Col_TimeOffset, // 7
-    Col_Reserved, // 8
-    Col_MessageType, // 9
-    Col_ErrorOrRtr_v1p0, // 10
+    Col_DLC_l, // 4 l (lowercase ‘L’) Data Length(0 - 64)
+    Col_DLC_L, // 5 L Data Length Code (CAN: 0..8; CAN FD: 0..15)
+    Col_MessageNumber, // 6
+    Col_TimeOffset_v1_0, // 7
+    Col_TimeOffset, // 8
+    Col_Reserved, // 9
+    Col_MessageType, // 10
+    Col_ErrorOrRtr_v1p0, // 11
     // keep it to the last one to get the
-    Col_Data_v1_0, // 11
-    Col_Data, // 12
-    Col_Invalid // 13
+    Col_Data_v1_0, // 12
+    Col_Data, // 13
+    Col_Invalid // 14
 } peak_trc_column_type_t;
 
 typedef struct {
@@ -80,8 +84,8 @@ static const peak_trc_column_map_t colmap[] = {
     {Col_Data_v1_0, 2, "\\s?(((--|[0-9A-F]{2})\\s?)*)"},
     {Col_Data, 'D', "\\s?((((--|[0-9A-F]{2})\\s?))*)"},
     {Col_CanId, 'I', "\\s*([0-9A-F]*)"},
-    {Col_DLC, 'l', "\\s*([0-9]*)"},
-    {Col_DLC, 'L', "\\s*([0-9]*)"},
+    {Col_DLC_l, 'l', "\\s*([0-9]*)"},
+    {Col_DLC_L, 'L', "\\s*([0-9]*)"}, /* https://www.peak-system.com/documentation/API/PCAN-Basic.Net/html/3ac7b0e3-f9df-c30e-d4fe-bcb63e5295bb.htm */
     {Col_MessageNumber, 'N', "\\s*([0-9]*)\\)"},
     {Col_TimeOffset, 'O', "\\s*([0-9]*\\.[0-9]*)"},
     /* This isn't a real column type, so give it a "type" that shouldn't be used */
@@ -100,7 +104,9 @@ peak_trc_parse(wtap* wth, peak_trc_state_t* state, int64_t* offset, int* err, ch
 {
     int64_t seek_off = 0;
     bool found_timestamp = false;
+    bool found_line = false;
     char line_buffer[PEAK_TRC_MAX_LINE_SIZE];
+    int64_t max_read = INT64_MAX;
 
     /* 1.0 file format does not have version info or column line,
      * so assume that until told otherwise
@@ -121,6 +127,15 @@ peak_trc_parse(wtap* wth, peak_trc_state_t* state, int64_t* offset, int* err, ch
     for (int i = 0; i < Col_Invalid; i++)
         state->column_positions[i] = Col_Invalid;
 
+    /*
+     * On a pipe, read no farther than the I/O routines guarantee we can
+     * seek back over looking for the end of the header; otherwise
+     * neither we nor the open routines tried after us could seek back
+     * to the beginning.
+     */
+    if (wth->ispipe)
+        max_read = file_bufsize(wth->fh);
+
     /* Bail if the end of the file is here and it hasn't been determined it's a PEAK file */
     while (!file_eof(wth->fh))
     {
@@ -128,13 +143,20 @@ peak_trc_parse(wtap* wth, peak_trc_state_t* state, int64_t* offset, int* err, ch
 
         ws_debug("%s: Starting parser at offset %" PRIi64 "\n", G_STRFUNC, seek_off);
 
-        if (file_gets(line_buffer, PEAK_TRC_MAX_LINE_SIZE, wth->fh) == NULL)
+        if (seek_off >= max_read)
+            return WTAP_OPEN_NOT_MINE;
+        if (!wtap_read_line(wth->fh, line_buffer, (int)MIN(PEAK_TRC_MAX_LINE_SIZE - 1, max_read - seek_off) + 1, NULL, err, err_info))
         {
-            /* Error reading file, bail out */
-            *err = file_error(wth->fh, err_info);
+            /*
+             * If this returns WTAP_ERR_SHORT_READ, we got an EOF in the
+             * middle of reading a line, so that's the right answer;
+             * the while test ensures that we're not at the EOF.
+             */
             if (*err != 0 && *err != WTAP_ERR_SHORT_READ)
+            {
                 return WTAP_OPEN_ERROR;
-
+            }
+            *err = 0;
             return WTAP_OPEN_NOT_MINE;
         }
 
@@ -142,8 +164,12 @@ peak_trc_parse(wtap* wth, peak_trc_state_t* state, int64_t* offset, int* err, ch
         size_t line_len = strlen(line_buffer);
 
         /* Ignore empty lines */
-        if (line_len == 0)
+        if (line_len == 0) {
+            if (!found_line && file_tell(wth->fh) > PEAK_TRC_MAX_LEADING_EMPTY)
+                return WTAP_OPEN_NOT_MINE;
             continue;
+        }
+        found_line = true;
 
         /* The intention here is to get through all of the "header" which consists of
          * "commented" lines (notated with a ;)
@@ -177,7 +203,7 @@ peak_trc_parse(wtap* wth, peak_trc_state_t* state, int64_t* offset, int* err, ch
                 case 0:
                     state->column_positions[Col_TimeOffset_v1_0] = 2;
                     state->column_positions[Col_CanId] = 3;
-                    state->column_positions[Col_DLC] = 4;
+                    state->column_positions[Col_DLC_l] = 4;
                     state->column_positions[Col_ErrorOrRtr_v1p0] = 5;
                     state->column_positions[Col_Data_v1_0] = 6;
                     break;
@@ -185,7 +211,7 @@ peak_trc_parse(wtap* wth, peak_trc_state_t* state, int64_t* offset, int* err, ch
                     state->column_positions[Col_TimeOffset] = 2;
                     state->column_positions[Col_Direction] = 3;
                     state->column_positions[Col_CanId] = 4;
-                    state->column_positions[Col_DLC] = 5;
+                    state->column_positions[Col_DLC_l] = 5;
                     state->column_positions[Col_ErrorOrRtr_v1p0] = 6;
                     state->column_positions[Col_Data] = 7;
                     break;
@@ -194,7 +220,7 @@ peak_trc_parse(wtap* wth, peak_trc_state_t* state, int64_t* offset, int* err, ch
                     state->column_positions[Col_BusNumber_v1] = 3;
                     state->column_positions[Col_Direction] = 4;
                     state->column_positions[Col_CanId] = 5;
-                    state->column_positions[Col_DLC] = 6;
+                    state->column_positions[Col_DLC_l] = 6;
                     state->column_positions[Col_ErrorOrRtr_v1p0] = 7;
                     state->column_positions[Col_Data] = 8;
                     break;
@@ -204,7 +230,7 @@ peak_trc_parse(wtap* wth, peak_trc_state_t* state, int64_t* offset, int* err, ch
                     state->column_positions[Col_Direction] = 4;
                     state->column_positions[Col_CanId] = 5;
                     state->column_positions[Col_Reserved] = 6;
-                    state->column_positions[Col_DLC] = 7;
+                    state->column_positions[Col_DLC_l] = 7;
                     state->column_positions[Col_ErrorOrRtr_v1p0] = 8;
                     state->column_positions[Col_Data] = 9;
                     break;
@@ -238,7 +264,13 @@ peak_trc_parse(wtap* wth, peak_trc_state_t* state, int64_t* offset, int* err, ch
 
         if (g_str_has_prefix(line_buffer, ";$FILEVERSION="))
         {
-            if (sscanf(line_buffer, ";$FILEVERSION=%d.%d\r\n", &major, &minor) != 2)
+            /* Parse ";$FILEVERSION=major.minor" */
+            const char *p = line_buffer + strlen(";$FILEVERSION=");
+            const char *end;
+            if (!ws_strtoi(p, &end, &major) || *end != '.')
+                return WTAP_OPEN_NOT_MINE;
+            p = end + 1;
+            if (!ws_strtoi(p, NULL, &minor))
                 return WTAP_OPEN_NOT_MINE;
         }
         else if (g_str_has_prefix(line_buffer, ";$STARTTIME="))
@@ -252,6 +284,7 @@ peak_trc_parse(wtap* wth, peak_trc_state_t* state, int64_t* offset, int* err, ch
             if (parts[1] == NULL)
             {
                 /* At this point, the file is probably a PEAK file that is poorly formatted, so bail with an error */
+                *err = WTAP_ERR_BAD_FILE;
                 *err_info = ws_strdup("peak_trc: unable to parse start time");
                 g_strfreev(parts);
                 return WTAP_OPEN_ERROR;
@@ -261,9 +294,16 @@ peak_trc_parse(wtap* wth, peak_trc_state_t* state, int64_t* offset, int* err, ch
             double days_since_epoch = g_strtod(parts[1], NULL);
             days_since_epoch -= 25569.0;
             time_t ts = 0;
-            struct tm* t = gmtime(&ts);
-            t->tm_sec += (int)(days_since_epoch * 24 * 3600);
-            state->trace_start = mktime(t);
+            struct tm* start_tm = gmtime(&ts);
+            if (start_tm == NULL) // Extremely unlikely
+            {
+                *err = WTAP_ERR_BAD_FILE;
+                *err_info = ws_strdup("peak_trc: unable to convert start time");
+                g_strfreev(parts);
+                return WTAP_OPEN_ERROR;
+            }
+            start_tm->tm_sec += (int)(days_since_epoch * 24 * 3600);
+            state->trace_start = mktime(start_tm);
             state->trace_start_nsec = 0;
 
             found_timestamp = true;
@@ -276,6 +316,7 @@ peak_trc_parse(wtap* wth, peak_trc_state_t* state, int64_t* offset, int* err, ch
             if (parts[1] == NULL)
             {
                 /* At this point, the file is probably a PEAK file that is poorly formatted, so bail with an error */
+                *err = WTAP_ERR_BAD_FILE;
                 *err_info = ws_strdup("peak_trc: unable to parse column definitions");
                 g_strfreev(parts);
                 return WTAP_OPEN_ERROR;
@@ -287,6 +328,7 @@ peak_trc_parse(wtap* wth, peak_trc_state_t* state, int64_t* offset, int* err, ch
             {
                 size_t col_length = strlen(*iter);
                 if (col_length > 1) {
+                    *err = WTAP_ERR_BAD_FILE;
                     *err_info = ws_strdup_printf("peak_trc: unknown column definition in the $COLUMNS line: '%s'", *iter);
                     g_strfreev(columns);
                     g_strfreev(parts);
@@ -318,7 +360,7 @@ peak_trc_parse(wtap* wth, peak_trc_state_t* state, int64_t* offset, int* err, ch
         {
             /* The rest of the "keywords" are separated by whitespace after the initial ';' */
             char* keyword = &line_buffer[1];
-            while (iswspace(*keyword))
+            while (g_ascii_isspace(*keyword))
                 keyword++;
 
             if (g_str_has_prefix(keyword, "Start time:"))
@@ -327,10 +369,23 @@ peak_trc_parse(wtap* wth, peak_trc_state_t* state, int64_t* offset, int* err, ch
                 if (!found_timestamp)
                 {
                     int day, month, year, hour, minute, second, millisecond;
-                    if (sscanf(keyword, "Start time: %d.%d.%d %d:%d:%d.%d", &month, &day, &year, &hour, &minute, &second, &millisecond) != 7)
+                    /* Parse "Start time: month.day.year hour:minute:second.millisecond" */
                     {
-                        *err_info = ws_strdup("peak_trc: unable to parse start time");
-                        return WTAP_OPEN_ERROR;
+                        const char *p = keyword + strlen("Start time: ");
+                        const char *end;
+                        bool ok = ws_strtoi(p, &end, &month)  && *end == '.' &&
+                                  ws_strtoi(end+1, &end, &day)  && *end == '.' &&
+                                  ws_strtoi(end+1, &end, &year) && *end == ' ' &&
+                                  ws_strtoi(end+1, &end, &hour) && *end == ':' &&
+                                  ws_strtoi(end+1, &end, &minute) && *end == ':' &&
+                                  ws_strtoi(end+1, &end, &second) && *end == '.' &&
+                                  ws_strtoi(end+1, NULL, &millisecond);
+                        if (!ok)
+                        {
+                            *err = WTAP_ERR_BAD_FILE;
+                            *err_info = ws_strdup("peak_trc: unable to parse start time");
+                            return WTAP_OPEN_ERROR;
+                        }
                     }
 
                     struct tm t;
@@ -414,7 +469,7 @@ static bool peak_trc_read_packet_v1(wtap* wth, peak_trc_state_t* state, wtap_can
             peak_msg->ts.nsecs = (int)((tsd - (uint64_t)tsd) * 1000000000);
         }
         break;
-        case Col_DLC:
+        case Col_DLC_l:
             peak_msg->data.length = (uint8_t)g_ascii_strtoull(column_text, NULL, 10);
             break;
         case Col_BusNumber_v1:
@@ -457,8 +512,12 @@ static bool peak_trc_read_packet_v1(wtap* wth, peak_trc_state_t* state, wtap_can
                     break;
                 }
 
+                // There should be 4 bytes of data in an error message.
+                // The first two have information that can become metadata
+                // XXX - Should we reject the message entirely if there's fewer
+                // than 2, or 4, bytes of data?
                 //Translate PEAK error data into SocketCAN meta data for supported error types
-                if ((peak_msg->id | (CAN_ERR_PROT_FORM& CAN_ERR_PROT_STUFF)) != 0)
+                if (bytes && g_strv_length(bytes) >= 2 && (peak_msg->id | (CAN_ERR_PROT_FORM& CAN_ERR_PROT_STUFF)) != 0)
                 {
                     // Data Byte 0: Direction
                     uint8_t byte0 = (uint8_t)g_ascii_strtoull(bytes[0], NULL, 16);
@@ -507,12 +566,34 @@ static bool peak_trc_read_packet_v1(wtap* wth, peak_trc_state_t* state, wtap_can
     }
 
 #ifdef WS_DEBUG
-    for (int i = 0; i < column_count; i++)
-        ws_debug("%d: %s\n", i, g_match_info_fetch(match_info, i));
+    for (int i = 0; i < column_count; i++) {
+        char *match_text = g_match_info_fetch(match_info, i);
+        ws_debug("%d: %s\n", i, match_text);
+        g_free(match_text);
+    }
 #endif
 
     g_match_info_free(match_info);
     return true;
+}
+
+uint8_t
+dlc_to_data_length(uint8_t dlc)
+{
+    if (dlc <= 8)
+        return dlc;
+
+    switch (dlc)
+    {
+    case 9:  return 12;
+    case 10: return 16;
+    case 11: return 20;
+    case 12: return 24;
+    case 13: return 32;
+    case 14: return 48;
+    case 15: return 64;
+    default: return 0;
+    }
 }
 
 static bool peak_trc_read_packet_v2(wtap* wth, peak_trc_state_t* state, wtap_can_msg_t* peak_msg, char* line_buffer)
@@ -524,7 +605,7 @@ static bool peak_trc_read_packet_v2(wtap* wth, peak_trc_state_t* state, wtap_can
     peak_trc_column_type_t current_column = Col_Invalid;
     while (line_buffer[i] != 0)
     {
-        bool is_whitespace = iswspace(line_buffer[i]);
+        bool is_whitespace = g_ascii_isspace(line_buffer[i]);
         if (current_column == Col_Data)
         {
             // data always the last and could contain spaces
@@ -536,9 +617,9 @@ static bool peak_trc_read_packet_v2(wtap* wth, peak_trc_state_t* state, wtap_can
             if (!last_char_is_ws)
             {
                 // column closed -> process data
-                char* column_text = g_utf8_substring(line_buffer, column_start, i);
+                char* column_text = g_utf8_make_valid(&line_buffer[column_start], i - column_start);
 
-                ws_debug("Column %d: %s\n", current_column, column_text);
+                ws_debug("Column %d: %s", current_column, column_text);
 
                 switch (current_column) {
                 case Col_BusNumber:
@@ -572,8 +653,11 @@ static bool peak_trc_read_packet_v2(wtap* wth, peak_trc_state_t* state, wtap_can
                 case Col_CanId:
                     peak_msg->id = (unsigned)g_ascii_strtoull(column_text, NULL, 16);
                     break;
-                case Col_DLC:
+                case Col_DLC_l:
                     peak_msg->data.length = (unsigned)g_ascii_strtoull(column_text, NULL, 10);
+                    break;
+                case Col_DLC_L:
+                    peak_msg->data.length = dlc_to_data_length((unsigned)g_ascii_strtoull(column_text, NULL, 10));
                     break;
                 case Col_TimeOffset:
                 {
@@ -615,6 +699,7 @@ static bool peak_trc_read_packet_v2(wtap* wth, peak_trc_state_t* state, wtap_can
                     {
                         // TODO: Hardware Status change.
                         // Currently not supported in Wireshark
+                        g_free(column_text);
                         return false;
                     }
                     else if (strcmp(column_text, "ER") == 0)
@@ -625,12 +710,14 @@ static bool peak_trc_read_packet_v2(wtap* wth, peak_trc_state_t* state, wtap_can
                     {
                         // TODO: Error Counter change
                         // Currently not supported in Wireshark
+                        g_free(column_text);
                         return false;
                     }
                     else if (strcmp(column_text, "EV") == 0)
                     {
                         // Event. User-defined text, begins directly after bus specifier
                         // TODO add support for this event type
+                        g_free(column_text);
                         return false;
                     }
                     break;
@@ -686,9 +773,13 @@ peak_trc_read_packet(wtap *wth, FILE_T fh, peak_trc_state_t* state,
             *data_offset = file_tell(fh);
 
         /* Read a line */
-        if (file_gets(line_buffer, PEAK_TRC_MAX_LINE_SIZE, fh) == NULL)
+        if (!wtap_read_line(fh, line_buffer, PEAK_TRC_MAX_LINE_SIZE, NULL, err, err_info))
         {
-            *err = file_error(fh, err_info);
+            /*
+             * If this returns WTAP_ERR_SHORT_READ, we got an EOF in the
+             * middle of reading a line, so that's the right answer;
+             * the while test ensures that we're not at the EOF.
+             */
             return false;
         }
 
@@ -755,12 +846,7 @@ static bool peak_trc_seek_read(wtap *wth, int64_t seek_off, wtap_rec *rec, int *
     peak_trc_state_t* state = (peak_trc_state_t*)wtap_socketcan_get_private_data(wth);
 
     if (file_seek(wth->random_fh, seek_off, SEEK_SET, err) == -1)
-    {
-        *err      = errno;
-        *err_info = g_strdup(g_strerror(errno));
-
         return false;
-    }
 
     return peak_trc_read_packet(wth, wth->random_fh, state, rec, err, err_info, NULL);
 }
@@ -805,11 +891,7 @@ peak_trc_open(wtap* wth, int* err, char** err_info)
 
     /* Go to the start of the real packet data since header is now done */
     if (file_seek(wth->fh, data_offset, SEEK_SET, err) == -1)
-    {
-        *err = errno;
-        *err_info = g_strdup(g_strerror(errno));
         return WTAP_OPEN_ERROR;
-    }
 
     wtap_set_as_socketcan(wth, peak_trc_file_type_subtype, WTAP_TSPREC_USEC, trc_state, peak_trc_close);
     wth->subtype_read = peak_trc_read;

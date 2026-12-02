@@ -178,6 +178,15 @@ typedef enum {
 
 
 /**
+ * @brief What to record of the processes that packets belong to when capturing.
+ */
+typedef enum {
+    CAPTURE_PROCESS_INFO_NONE,  /**< Nothing */
+    CAPTURE_PROCESS_INFO_BASIC, /**< What identifies them: ID, name and start time */
+    CAPTURE_PROCESS_INFO_FULL   /**< Also their path, command line, parent and user */
+} capture_process_info_e;
+
+/**
  * @brief Automatic software update channel selection.
  */
 typedef enum {
@@ -213,8 +222,6 @@ typedef enum {
 typedef struct _e_prefs {
     GList        *col_list;                  /**< Ordered list of packet list column definitions */
     unsigned      num_cols;                  /**< Number of entries in @ref col_list */
-
-    bool          restore_filter_after_following_stream; /**< If true, restore the previous display filter after closing a stream follow dialog */
 
     /* GUI appearance */
     int           gui_toolbar_main_style;    /**< Style of the main toolbar (icon size/text) */
@@ -281,6 +288,8 @@ typedef struct _e_prefs {
 
     bool          gui_packet_details_show_byteview; /**< If true, show the byte view panel alongside packet details */
 
+    bool          gui_appearance_mode_toolbar_button; /**< If true, show the appearance mode button in the main toolbar */
+
     /* Capture device settings */
     char         *capture_device;               /**< Name of the default capture interface */
     char         *capture_devices_linktypes;    /**< Per-interface link-type selections (name:linktype pairs) */
@@ -296,8 +305,11 @@ typedef struct _e_prefs {
     bool          capture_prom_mode;            /**< If true, capture in promiscuous mode by default */
     bool          capture_monitor_mode;         /**< If true, capture in monitor (RFMON) mode by default */
     bool          capture_pcap_ng;              /**< If true, save captures in pcapng format instead of pcap */
+    int           capture_zstd_compression_level; /**< Zstandard level for saved/exported captures; 0 uses the library default */
+    capture_process_info_e capture_process_info; /**< What to record of the processes that packets belong to */
     bool          capture_real_time;            /**< If true, update the packet list in real time during capture */
     unsigned      capture_update_interval;      /**< Interval in milliseconds between packet list updates during capture */
+    char         *capture_temp_dir;             /**< Directory for temporary capture files; empty means the system default */
 
     /* Aggregation */
     GList        *aggregation_fields;           /**< List of field names used for packet aggregation */
@@ -307,7 +319,6 @@ typedef struct _e_prefs {
     bool          capture_no_interface_load;    /**< If true, skip loading the interface list at startup */
     bool          capture_no_extcap;            /**< If true, disable extcap interface discovery */
     bool          capture_show_info;            /**< If true, show the capture information dialog during live capture */
-    GList        *capture_columns;              /**< Ordered list of columns shown in the capture interfaces dialog */
 
     /* Update intervals */
     unsigned      tap_update_interval;          /**< Interval in milliseconds between tap/statistics view updates */
@@ -357,6 +368,7 @@ typedef struct _e_prefs {
     gui_packet_list_multi_color_mode_e      gui_packet_list_multi_color_mode;            /**< Multi-color stripe display mode */
     unsigned                                gui_packet_list_multi_color_shift_percent;   /**< Primary color width percentage (75–95) for SHIFT_RIGHT mode */
     bool                                    gui_packet_list_multi_color_details;         /**< If true, show all matching color rules in the packet details tree */
+    bool                                    gui_coloring_rules_include_disabled;         /**< If true, disabled coloring rules are matched and listed in the packet details, but never color a packet */
     gui_packet_list_multi_color_separator_e gui_packet_list_multi_color_separator;       /**< Separator style between adjacent color stripes */
 
     /* Decimal places for statistics calculations */
@@ -1315,14 +1327,6 @@ WS_DLL_PUBLIC bool prefs_is_capture_device_hidden(const char *name);
  * @return true if the specified capture device should capture in monitor mode by default, otherwise false
  */
 WS_DLL_PUBLIC bool prefs_capture_device_monitor_mode(const char *name);
-
-/**
- * @brief Returns true if the user has marked this column as visible
- *
- * @param column the name of the column
- * @return true if this column as visible, otherwise false
- */
-WS_DLL_PUBLIC bool prefs_capture_options_dialog_column_is_visible(const char *column);
 
 /**
  * @brief Returns true if the layout pane content is enabled

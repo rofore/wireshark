@@ -703,11 +703,65 @@ fragment_add_seq_offset(reassembly_table *table, const packet_info *pinfo, const
 }
 
 static void
+clear_link_hints(fragment_head *fd_head)
+{
+	fd_head->link_hint = NULL;
+	memset(fd_head->link_hints, 0, sizeof(fd_head->link_hints));
+	fd_head->link_hint_next = 0;
+}
+
+/*
+ * Find the fragment of the sorted list to start a search for offset from:
+ * the fragment with the largest offset not above it (below it if strict)
+ * among the first gap and the remembered insertion points. Several
+ * remembered points let interleaved streams of ascending offsets avoid
+ * walking the list from the start. Returns NULL if none qualifies. *slot
+ * is set to the index of link_hints[] chosen, -2 if link_hint was
+ * chosen, or -1.
+ */
+static fragment_item *
+find_start_fragment(const fragment_head *fd_head, uint32_t offset, bool strict, int *slot)
+{
+	fragment_item *best = NULL;
+	unsigned i;
+
+	if (slot != NULL)
+		*slot = -1;
+	if (fd_head->first_gap != NULL &&
+	    (strict ? fd_head->first_gap->offset < offset : fd_head->first_gap->offset <= offset)) {
+		best = fd_head->first_gap;
+	}
+	if (fd_head->link_hint != NULL &&
+	    (strict ? fd_head->link_hint->offset < offset : fd_head->link_hint->offset <= offset) &&
+	    (best == NULL || fd_head->link_hint->offset >= best->offset)) {
+		best = fd_head->link_hint;
+		if (slot != NULL)
+			*slot = -2;
+	}
+	for (i = 0; i < G_N_ELEMENTS(fd_head->link_hints); i++) {
+		fragment_item *h = fd_head->link_hints[i];
+		if (h != NULL &&
+		    (strict ? h->offset < offset : h->offset <= offset) &&
+		    (best == NULL || h->offset > best->offset)) {
+			best = h;
+			if (slot != NULL)
+				*slot = (int)i;
+		}
+	}
+	return best;
+}
+
+static void
 update_first_gap(fragment_head *fd_head, fragment_item *inserted, bool multi_insert)
 {
 	uint32_t frag_end = inserted->offset + inserted->len;
 	fragment_item *iter;
 	uint32_t contiguous;
+
+	/* The list changed: the cached block sequence scan is stale. */
+	fd_head->seq_max_invalid = true;
+	/* Fragments may have been moved or merged. */
+	clear_link_hints(fd_head);
 
 	if (inserted->offset > fd_head->contiguous_len) {
 		/* first inserted node is after first gap */
@@ -763,6 +817,8 @@ static void fragment_reset_first_gap(fragment_head *fd_head)
  */
 static void fragment_items_removed(fragment_head *fd_head, fragment_item *modified)
 {
+	fd_head->seq_max_invalid = true;
+	clear_link_hints(fd_head);
 	if ((fd_head->first_gap == modified) ||
 	    ((modified != NULL) && (modified->offset > fd_head->contiguous_len))) {
 		/* Removed elements were after first gap */
@@ -1105,6 +1161,10 @@ static void
 LINK_FRAG(fragment_head *fd_head,fragment_item *fd)
 {
 	fragment_item *fd_i;
+	fragment_item *old_hint = fd_head->link_hint;
+	fragment_item *hints[G_N_ELEMENTS(fd_head->link_hints)];
+	uint8_t hint_next = fd_head->link_hint_next;
+	int slot = -1;
 
 	/* add fragment to list, keep list sorted */
 	/* It is important that new fragments are added *after* any
@@ -1114,13 +1174,9 @@ LINK_FRAG(fragment_head *fd_head,fragment_item *fd)
 		fd->next = fd_head->next;
 		fd_head->next = fd;
 	} else {
-		fd_i = fd_head->next;
-		if (fd_head->first_gap != NULL) {
-			if (fd->offset >= fd_head->first_gap->offset) {
-				/* fragment is after first gap */
-				fd_i = fd_head->first_gap;
-			}
-		}
+		fd_i = find_start_fragment(fd_head, fd->offset, false, &slot);
+		if (fd_i == NULL)
+			fd_i = fd_head->next;
 		for(; fd_i->next; fd_i=fd_i->next) {
 			if (fd->offset < fd_i->next->offset )
 				break;
@@ -1129,7 +1185,24 @@ LINK_FRAG(fragment_head *fd_head,fragment_item *fd)
 		fd_i->next = fd;
 	}
 
+	memcpy(hints, fd_head->link_hints, sizeof(hints));
 	update_first_gap(fd_head, fd, false);
+	/* update_first_gap() clears the hints, but a plain insertion does
+	 * not move or remove any fragment, so they are still valid. */
+	memcpy(fd_head->link_hints, hints, sizeof(hints));
+	fd_head->link_hint_next = hint_next;
+	if (old_hint != NULL && slot != -2) {
+		/* fd did not continue from the old hint: keep it as the
+		 * insertion point of the other stream. */
+		if (slot >= 0) {
+			fd_head->link_hints[slot] = old_hint;
+		} else {
+			fd_head->link_hints[fd_head->link_hint_next] = old_hint;
+			fd_head->link_hint_next =
+			    (fd_head->link_hint_next + 1) % G_N_ELEMENTS(fd_head->link_hints);
+		}
+	}
+	fd_head->link_hint = fd;
 }
 
 static void
@@ -1473,15 +1546,18 @@ fragment_add_work(fragment_head *fd_head, tvbuff_t *tvb, const int offset,
 				}
 				overlap = 0;
 				if (fd_i->offset < dfpos) {
-					/* The new item's begins before the
-					 * existing end. How much overlap? */
-					overlap = dfpos - fd_i->offset;
+					/* The new item's begins before the existing end. */
 					/* duplicate/retransmission/overlap */
-					uint32_t cmp_len = MIN(fd_i->len,overlap);
-
 					fd_i->flags    |= FD_OVERLAP;
 					fd_head->flags |= FD_OVERLAP;
-					if ( memcmp(data + fd_i->offset,
+
+					/* How much overlap is there with data in the buffer?
+					 * (It's possible that multiple fragments conflict in
+					 * data past the given datalen; we don't check that.) */
+					overlap = MIN(dfpos, fd_head->datalen) - fd_i->offset;
+					uint32_t cmp_len = MIN(fd_i->len,overlap);
+
+					if ( cmp_len && memcmp(data + fd_i->offset,
 							tvb_get_ptr(fd_i->tvb_data, 0, cmp_len),
 							cmp_len)
 							 ) {
@@ -1609,7 +1685,18 @@ fragment_add_common(reassembly_table *table, tvbuff_t *tvb, const int offset,
 				 * for the reassembled packet, so we
 				 * start checking with the next item.
 				 */
-				for (fd_item = fd_head->next; fd_item;
+				/*
+				 * The list is sorted by offset, so start
+				 * at a remembered fragment below the
+				 * offset (so that interleaved streams of
+				 * fragments do not walk the whole list
+				 * for every fragment) and stop above it.
+				 */
+				fd_item = find_start_fragment(fd_head,
+				    frag_offset, true, NULL);
+				if (fd_item == NULL)
+					fd_item = fd_head->next;
+				for (; fd_item && fd_item->offset <= frag_offset;
 				    fd_item = fd_item->next) {
 					if (frag_frame == fd_item->frame &&
 					    frag_offset == fd_item->offset) {
@@ -1775,12 +1862,13 @@ fragment_add_out_of_order(reassembly_table *table, tvbuff_t *tvb,
 		frag_offset, frag_data_len, more_frags, true, frag_frame);
 }
 
-fragment_head *
-fragment_add_check_with_fallback(reassembly_table *table, tvbuff_t *tvb, const int offset,
+
+static fragment_head *
+fragment_add_check_common(reassembly_table *table, tvbuff_t *tvb, const int offset,
 		   const packet_info *pinfo, const uint32_t id,
-		   const void *data, const uint32_t frag_offset,
+		   const void *data, uint32_t frag_offset,
 		   const uint32_t frag_data_len, const bool more_frags,
-		   const uint32_t fallback_frame)
+		   const uint32_t flags, const uint32_t fallback_frame)
 {
 	reassembled_key reass_key;
 	fragment_head *fd_head;
@@ -1822,10 +1910,43 @@ fragment_add_check_with_fallback(reassembly_table *table, tvbuff_t *tvb, const i
 		 */
 		fd_head = new_head(0);
 
+		if((flags & REASSEMBLE_FLAGS_NO_FRAG_NUMBER)
+		   && !more_frags) {
+			/*
+			 * This is the last fragment for this packet, and
+			 * is the only one we've seen.
+			 *
+			 * We assume this is the first and only fragment for
+			 * this packet; just add the head of the list to
+			 * the table of reassembled packets.
+			 */
+			/* To save memory, we don't actually copy the
+			 * fragment from the tvbuff to the fragment, and in
+			 * process_reassembled_data just return back a subset
+			 * of the original tvbuff (which must be passed in).
+			 */
+			fd_head->datalen = frag_data_len;
+			fd_head->reassembled_in=pinfo->num;
+			fd_head->reas_in_layer_num = pinfo->curr_layer_num;
+			/*
+			 * Add this item to the table of reassembled packets.
+			 */
+			fragment_reassembled(table, fd_head, pinfo, id);
+			return fd_head;
+		}
 		/*
 		 * Save the key, for unhashing it later.
 		 */
 		orig_key = insert_fd_head(table, fd_head, pinfo, id, data);
+
+		if (flags & REASSEMBLE_FLAGS_NO_FRAG_NUMBER)
+			frag_offset = 0;
+	} else {
+		if (flags & REASSEMBLE_FLAGS_NO_FRAG_NUMBER) {
+			/* There are no gaps by construction, so we can
+			 * simply use the contiguous length. */
+			frag_offset = fd_head->contiguous_len;
+		}
 	}
 
 	/*
@@ -1869,13 +1990,34 @@ fragment_add_check_with_fallback(reassembly_table *table, tvbuff_t *tvb, const i
 }
 
 fragment_head *
+fragment_add_check_with_fallback(reassembly_table *table, tvbuff_t *tvb, const int offset,
+		   const packet_info *pinfo, const uint32_t id,
+		   const void *data, const uint32_t frag_offset,
+		   const uint32_t frag_data_len, const bool more_frags,
+		   const uint32_t fallback_frame)
+{
+	return fragment_add_check_common(table, tvb, offset, pinfo, id, data,
+		frag_offset, frag_data_len, more_frags, 0, fallback_frame);
+}
+
+fragment_head *
 fragment_add_check(reassembly_table *table, tvbuff_t *tvb, const int offset,
 		   const packet_info *pinfo, const uint32_t id,
 		   const void *data, const uint32_t frag_offset,
 		   const uint32_t frag_data_len, const bool more_frags)
 {
-	return fragment_add_check_with_fallback(table, tvb, offset, pinfo, id, data,
-		frag_offset, frag_data_len, more_frags, pinfo->num);
+	return fragment_add_check_common(table, tvb, offset, pinfo, id, data,
+		frag_offset, frag_data_len, more_frags, 0, pinfo->num);
+}
+
+fragment_head *
+fragment_add_check_next(reassembly_table *table, tvbuff_t *tvb, const int offset,
+		   const packet_info *pinfo, const uint32_t id,
+		   const void *data,
+		   const uint32_t frag_data_len, const bool more_frags)
+{
+	return fragment_add_check_common(table, tvb, offset, pinfo, id, data,
+		0, frag_data_len, more_frags, REASSEMBLE_FLAGS_NO_FRAG_NUMBER, pinfo->num);
 }
 
 static void
@@ -1889,7 +2031,12 @@ fragment_defragment_and_free (fragment_head *fd_head, const packet_info *pinfo)
 
 	for(fd_i=fd_head->next;fd_i;fd_i=fd_i->next) {
 		if(!last_fd || last_fd->offset!=fd_i->offset){
-			size+=fd_i->len;
+			if (ckd_add(&size, size, fd_i->len) || size > INT32_MAX) {
+				/* Change this maximum size when unsigned lengths
+				 * are fully supported (#20103). */
+				size = INT32_MAX;
+				break;
+			}
 		}
 		last_fd=fd_i;
 	}
@@ -1911,15 +2058,24 @@ fragment_defragment_and_free (fragment_head *fd_head, const packet_info *pinfo)
 	dfpos = 0;
 	for (fd_i=fd_head->next; fd_i; fd_i=fd_i->next) {
 		if (fd_i->len) {
-			if(!last_fd || last_fd->offset != fd_i->offset) {
+			if (dfpos >= size) {
+				fd_i->flags    |= FD_TOOLONGFRAGMENT; // FD_OVERFLOW?
+				fd_head->flags |= FD_TOOLONGFRAGMENT; // FD_OVERFLOW?
+			} else if (!last_fd || last_fd->offset != fd_i->offset) {
 				/* First fragment or in-sequence fragment */
-				if (!(fd_i->flags & FD_DEFRAGMENTED)) {
-					/* Already copied on the first pass */
-					memcpy(data+dfpos, tvb_get_ptr(fd_i->tvb_data, 0, fd_i->len), fd_i->len);
-				}
-				/* But we need the position for overlap calculation of new fragments */
+				/* We need the position for overlap calculation of new fragments */
+				uint32_t copy_len = fd_i->len;
 				old_dfpos = dfpos;
-				dfpos += fd_i->len;
+				if (ckd_add(&dfpos, dfpos, fd_i->len) || dfpos > size) {
+					copy_len = size - old_dfpos;
+					dfpos = size;
+					fd_i->flags    |= FD_TOOLONGFRAGMENT; // FD_OVERFLOW?
+					fd_head->flags |= FD_TOOLONGFRAGMENT; // FD_OVERFLOW?
+				}
+				if (!(fd_i->flags & FD_DEFRAGMENTED)) {
+					/* Copy if not already copied on the first pass */
+					memcpy(data + old_dfpos, tvb_get_ptr(fd_i->tvb_data, 0, fd_i->len), copy_len);
+				}
 			} else if (!(fd_i->flags & FD_DEFRAGMENTED)){
 				/* duplicate/retransmission/overlap */
 				/* Note that overlaps of old fragments were already calculated. */
@@ -1970,6 +2126,7 @@ fragment_add_seq_work(fragment_head *fd_head, tvbuff_t *tvb, const int offset,
 	fragment_item *last_fd;
 	uint32_t max, dfpos;
 	uint32_t frag_number_work;
+	bool seq_max_valid;
 
 	/* Enables the use of fragment sequence numbers, which do not start with 0 */
 	frag_number_work = frag_number;
@@ -2058,6 +2215,10 @@ fragment_add_seq_work(fragment_head *fd_head, tvbuff_t *tvb, const int offset,
 				LINK_FRAG(fd_head,fd);
 				return true;
 			}
+			/* Link the fragment first so it is owned by fd_head
+			 * and not leaked if the assertion or the tvb accesses
+			 * below throw an exception. */
+			LINK_FRAG(fd_head,fd);
 			DISSECTOR_ASSERT(fd_head->len >= dfpos + fd->len);
 			if (tvb_memeql(fd_head->tvb_data, dfpos,
 				tvb_get_ptr(tvb,offset,fd->len),fd->len) ){
@@ -2067,11 +2228,8 @@ fragment_add_seq_work(fragment_head *fd_head, tvbuff_t *tvb, const int offset,
 				 */
 				fd->flags	|= FD_OVERLAPCONFLICT;
 				fd_head->flags	|= FD_OVERLAPCONFLICT;
-				LINK_FRAG(fd_head,fd);
-				return true;
 			}
-			/* it was just an overlap, link it and return */
-			LINK_FRAG(fd_head,fd);
+			/* otherwise it was just an overlap */
 			return true;
 		} else {
 			/*
@@ -2124,8 +2282,26 @@ fragment_add_seq_work(fragment_head *fd_head, tvbuff_t *tvb, const int offset,
 
 		fd->tvb_data = tvb_clone_offset_len(tvb, offset, fd->len);
 	}
+	seq_max_valid = !fd_head->seq_max_invalid;
+	max = fd_head->seq_max;
 	LINK_FRAG(fd_head,fd);
-
+	/* LINK_FRAG() marks the cached scan stale; this insertion is
+	 * accounted for below, so the cache can be kept. */
+	fd_head->seq_max_invalid = !seq_max_valid;
+	if (seq_max_valid && fd->offset == max) {
+		/* The new fragment extends the run of consecutive fragment
+		 * numbers from 0. Everything before it in the sorted list is
+		 * part of that run, so continue the scan from here. */
+		max++;
+		for (fd_i = fd->next; fd_i; fd_i = fd_i->next) {
+			if (fd_i->offset == max) {
+				max++;
+			} else if (fd_i->offset > max) {
+				break;
+			}
+		}
+		fd_head->seq_max = max;
+	}
 
 	if( !(fd_head->flags & FD_DATALEN_SET) ){
 		/* if we don't know the sequence number of the last fragment,
@@ -2138,13 +2314,21 @@ fragment_add_seq_work(fragment_head *fd_head, tvbuff_t *tvb, const int offset,
 
 	/* check if we have received the entire fragment
 	 * this is easy since the list is sorted and the head is faked.
-	 * common case the whole list is scanned.
+	 * The number of consecutive fragment numbers from 0 is cached in the
+	 * head, so that this is not a scan of the whole list for each
+	 * fragment added; the list is only scanned when the cache is stale.
 	 */
-	max = 0;
-	for(fd_i=fd_head->next;fd_i;fd_i=fd_i->next) {
-	  if ( fd_i->offset==max ){
-		max++;
-	  }
+	if (fd_head->seq_max_invalid) {
+		max = 0;
+		for(fd_i=fd_head->next;fd_i;fd_i=fd_i->next) {
+		  if ( fd_i->offset==max ){
+			max++;
+		  }
+		}
+		fd_head->seq_max = max;
+		fd_head->seq_max_invalid = false;
+	} else {
+		max = fd_head->seq_max;
 	}
 	/* max will now be datalen+1 if all fragments have been seen */
 
@@ -2254,14 +2438,29 @@ fragment_add_seq_common(reassembly_table *table, tvbuff_t *tvb,
 		if (orig_keyp != NULL)
 			*orig_keyp = orig_key;
 
+		/*
+		 * XXX If fd_head exists, but nothing has been added to it,
+		 * i.e. it was created with a known datalen with
+		 * fragment_start_seq_check, we should also be able to
+		 * do the memory saving trick as in the case above
+		 * when first creating it.
+		 */
 		if (flags & REASSEMBLE_FLAGS_NO_FRAG_NUMBER) {
 			fragment_item *fd;
 			/*
 			 * If we weren't given an initial fragment number,
 			 * use the next expected fragment number as the fragment
 			 * number for this fragment.
+			 *
+			 * That is one past the last fragment of the sorted list.
+			 * Start looking at first_gap, the last fragment before
+			 * the first gap: the list has no gaps when the fragment
+			 * numbers are generated here, so it is the last one, and
+			 * walking the whole list for each fragment made a long
+			 * sequence quadratic.
 			 */
-			for (fd = fd_head->next; fd != NULL; fd = fd->next) {
+			fd = fd_head->first_gap ? fd_head->first_gap : fd_head->next;
+			for (; fd != NULL; fd = fd->next) {
 				if (fd->next == NULL)
 					frag_number = fd->offset + 1;
 			}
@@ -2879,7 +3078,6 @@ process_reassembled_data(tvbuff_t *tvb, const int offset, packet_info *pinfo,
 			if (fd_head->flags & FD_BLOCKSEQUENCE) {
 				len = fd_head->len;
 			} else {
-				// XXX Do the non-seq functions have this optimization?
 				len = fd_head->datalen;
 			}
 			next_tvb = tvb_new_subset_length(tvb, offset, len);

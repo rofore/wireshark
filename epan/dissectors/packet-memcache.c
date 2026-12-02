@@ -34,6 +34,7 @@ void proto_reg_handoff_memcache(void);
 
 #define MEMCACHE_DEFAULT_RANGE  "11211"
 #define MEMCACHE_HEADER_LEN   24
+#define MEMCACHE_UDP_HEADER_LEN 8
 
 /* Magic Byte */
 #define MAGIC_REQUEST         0x80
@@ -119,6 +120,11 @@ static int hf_flags;
 static int hf_expiration;
 static int hf_noreply;
 
+static int hf_udp_request_id;
+static int hf_udp_sequence;
+static int hf_udp_datagrams;
+static int hf_udp_reserved;
+
 static int hf_response;
 
 static int hf_version;
@@ -128,6 +134,7 @@ static int hf_name_value;
 
 static int ett_memcache;
 static int ett_extras;
+static int ett_udp_header;
 
 static expert_field ei_value_missing;
 static expert_field ei_extras_missing;
@@ -231,7 +238,10 @@ get_memcache_pdu_len (packet_info *pinfo _U_, tvbuff_t *tvb,
   /* Get the length of the memcache body */
   body_len = tvb_get_ntohl(tvb, offset+8);
 
-  /* That length doesn't include the header; add that in */
+  /* That length doesn't include the header; add that in, without
+   * wrapping around */
+  if (body_len > UINT32_MAX - MEMCACHE_HEADER_LEN)
+    return UINT32_MAX;
   return body_len + MEMCACHE_HEADER_LEN;
 }
 
@@ -523,12 +533,10 @@ dissect_memcache (tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* dat
                    val_to_str(pinfo->pool, opcode, opcode_vals, "Unknown opcode (%d)"),
                    val_to_str(pinfo->pool, magic, magic_vals, "Unknown magic (%d)"));
 
-  key_len = tvb_get_ntohs (tvb, offset);
-  proto_tree_add_item (memcache_tree, hf_key_length, tvb, offset, 2, ENC_BIG_ENDIAN);
+  proto_tree_add_item_ret_uint16 (memcache_tree, hf_key_length, tvb, offset, 2, ENC_BIG_ENDIAN, &key_len);
   offset += 2;
 
-  extras_len = tvb_get_uint8 (tvb, offset);
-  proto_tree_add_item (memcache_tree, hf_extras_length, tvb, offset, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_item_ret_uint8 (memcache_tree, hf_extras_length, tvb, offset, 1, ENC_BIG_ENDIAN, &extras_len);
   offset += 1;
 
   proto_tree_add_item (memcache_tree, hf_data_type, tvb, offset, 1, ENC_BIG_ENDIAN);
@@ -661,7 +669,11 @@ desegment_pdus (tvbuff_t *tvb, packet_info *pinfo, const unsigned offset,
     }
 
     pinfo->desegment_offset = offset; /* start of the packet. */
-    pinfo->desegment_len = (content_length + 2) - length_remaining; /* add 2 for /r/n */
+    /* add 2 for /r/n, without wrapping around */
+    if (content_length > UINT32_MAX - 2) {
+      return false;
+    }
+    pinfo->desegment_len = (content_length + 2) - length_remaining;
 
     return true;
   }
@@ -899,7 +911,7 @@ content_data_dissector (tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uns
     /* bytes actually remaining in this tvbuff. */
     datalen = tvb_captured_length_remaining (tvb, offset);
     if (content_length > 0) {
-      if (datalen >= (content_length + 2)) { /* also consider \r\n*/
+      if (content_length <= UINT32_MAX - 2 && datalen >= (content_length + 2)) { /* also consider \r\n*/
         datalen = content_length;
       } else {
         short_pkt = true;
@@ -995,6 +1007,7 @@ incr_dissector (tvbuff_t *tvb, proto_tree *tree, unsigned offset)
     }
 
     proto_tree_add_item (tree, hf_uint64_response, tvb, offset, tokenlen, ENC_BIG_ENDIAN);
+    line = next_token;
 
     /* CRLF */
     tokenlen = get_token_len (line, lineend, &next_token);
@@ -1203,6 +1216,7 @@ get_response_dissector (tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uns
 
       ws_buftou64(line, tokenlen, &endp, &cas);
       proto_tree_add_uint64 (tree, hf_cas, tvb, offset, tokenlen, cas);
+      line = next_token;
 
       /* CRLF */
       tokenlen = get_token_len (line, lineend, &next_token);
@@ -1411,9 +1425,15 @@ memcache_request_dissector (tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
         proto_tree_add_item (tree, hf_noreply, tvb, offset, tokenlen, ENC_ASCII);
       }
       offset += (int) (next_token - line);
+      line = next_token;
     }
 
-    offset += 2 ; /* go past /r/n*/
+    /* go past any trailing white space and the line terminator (CRLF or LF) */
+    offset += (unsigned) (lineend - line);
+    if (tvb_offset_exists (tvb, offset) && tvb_get_uint8 (tvb, offset) == '\r')
+      offset++;
+    if (tvb_offset_exists (tvb, offset) && tvb_get_uint8 (tvb, offset) == '\n')
+      offset++;
     /* <datablock>\r\n */
     offset = content_data_dissector (tvb, pinfo, tree, offset, bytes, opcode);
     break;
@@ -1850,13 +1870,29 @@ static int
 dissect_memcache_udp (tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
 {
   uint8_t     magic;
+  proto_tree *hdr_tree;
+  tvbuff_t   *next_tvb;
 
-  magic = tvb_get_uint8 (tvb, 0);
+  /* The 8 byte UDP frame header (request id, sequence number, number of
+   * datagrams, reserved) comes before the text or binary message. */
+  if (tvb_captured_length (tvb) <= MEMCACHE_UDP_HEADER_LEN)
+    return 0;
+
+  col_set_str (pinfo->cinfo, COL_PROTOCOL, "MEMCACHE");
+  hdr_tree = proto_tree_add_subtree (tree, tvb, 0, MEMCACHE_UDP_HEADER_LEN,
+                                     ett_udp_header, NULL, "Memcache UDP frame header");
+  proto_tree_add_item (hdr_tree, hf_udp_request_id, tvb, 0, 2, ENC_BIG_ENDIAN);
+  proto_tree_add_item (hdr_tree, hf_udp_sequence, tvb, 2, 2, ENC_BIG_ENDIAN);
+  proto_tree_add_item (hdr_tree, hf_udp_datagrams, tvb, 4, 2, ENC_BIG_ENDIAN);
+  proto_tree_add_item (hdr_tree, hf_udp_reserved, tvb, 6, 2, ENC_BIG_ENDIAN);
+
+  next_tvb = tvb_new_subset_remaining (tvb, MEMCACHE_UDP_HEADER_LEN);
+  magic = tvb_get_uint8 (next_tvb, 0);
 
   if (try_val_to_str (magic, magic_vals) != NULL) {
-    dissect_memcache (tvb, pinfo, tree, data);
+    dissect_memcache (next_tvb, pinfo, tree, data);
   } else {
-    dissect_memcache_message (tvb, 0, pinfo, tree);
+    dissect_memcache_message (next_tvb, 0, pinfo, tree);
   }
 
   return tvb_captured_length(tvb);
@@ -2000,6 +2036,26 @@ proto_register_memcache (void)
         FT_STRING, BASE_NONE, NULL, 0x0,
         "Response command", HFILL } },
 
+    { &hf_udp_request_id,
+      { "Request ID", "memcache.udp.request_id",
+        FT_UINT16, BASE_DEC, NULL, 0x0,
+        "Request ID of the UDP frame header", HFILL } },
+
+    { &hf_udp_sequence,
+      { "Sequence Number", "memcache.udp.sequence",
+        FT_UINT16, BASE_DEC, NULL, 0x0,
+        "Sequence number of this datagram", HFILL } },
+
+    { &hf_udp_datagrams,
+      { "Total Datagrams", "memcache.udp.datagrams",
+        FT_UINT16, BASE_DEC, NULL, 0x0,
+        "Number of datagrams in this message", HFILL } },
+
+    { &hf_udp_reserved,
+      { "Reserved", "memcache.udp.reserved",
+        FT_UINT16, BASE_HEX, NULL, 0x0,
+        NULL, HFILL } },
+
     { &hf_version,
       { "Version", "memcache.version",
         FT_STRING, BASE_NONE, NULL, 0x0,
@@ -2023,7 +2079,8 @@ proto_register_memcache (void)
 
   static int *ett[] = {
     &ett_memcache,
-    &ett_extras
+    &ett_extras,
+    &ett_udp_header
   };
 
   static ei_register_info ei[] = {

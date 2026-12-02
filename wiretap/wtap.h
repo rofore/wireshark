@@ -316,6 +316,12 @@ extern "C" {
 #define WTAP_ENCAP_DECT_NR                      225
 #define WTAP_ENCAP_MMODULE                      226
 #define WTAP_ENCAP_PROCMON                      227
+#define WTAP_ENCAP_ZWAVE_TAP                    228
+#define WTAP_ENCAP_DECT_NR_TAP                  229
+#define WTAP_ENCAP_GSMTAP_UM                    230
+#define WTAP_ENCAP_DEKTEC_SDI                   231
+#define WTAP_ENCAP_DSA                          232
+#define WTAP_ENCAP_EDSA                         233
 
 /* After adding new item here, please also add new item to encap_table_base array */
 
@@ -373,6 +379,7 @@ extern "C" {
 #define WTAP_MAX_PACKET_SIZE_USBPCAP     (128U*1024U*1024U)
 #define WTAP_MAX_PACKET_SIZE_EBHSCR      (32U*1024U*1024U)
 #define WTAP_MAX_PACKET_SIZE_DBUS        (128U*1024U*1024U)
+#define WTAP_MAX_PACKET_SIZE_DEKTEC_SDI  (16U*1024U*1024U)
 
 /*
  * "Pseudo-headers" are used to supply to the clients of wiretap
@@ -1344,6 +1351,15 @@ struct mmodule_phdr {
 };
 
 /**
+ * @brief Pseudo-header for DekTec DTSDI frame records.
+ */
+struct dtsdi_phdr {
+    uint8_t format_version; /**< On-disk DTSDI format version. */
+    uint8_t data_type;      /**< DekTec SDI video-standard identifier. */
+    uint16_t flags;         /**< DekTec SDI data-format flags. */
+};
+
+/**
  * @brief Top-level union of all Wiretap pseudo-headers.
  *
  * Exactly one member is valid per record, selected by the encapsulation
@@ -1379,6 +1395,7 @@ union wtap_pseudo_header {
     struct procmon_phdr          procmon;     /**< Microsoft ProcMon pseudo-header. */
     struct ber_phdr              ber;         /**< BER file pseudo-header. */
     struct mmodule_phdr          mmodule;     /**< M-Module pseudo-header. */
+    struct dtsdi_phdr            dtsdi;       /**< DekTec DTSDI pseudo-header. */
 };
 
 /*
@@ -1539,6 +1556,7 @@ typedef struct {
  */
 typedef struct {
     const char *pathname;      /**< Path name of the source capture file. */
+    struct wtap *wth;          /**< Wiretap file handle for callback registration. */
     unsigned    record_type;   /**< Record type; mirrors @c ft_specific_record_phdr for pcapng block chaining. */
     int         byte_order;    /**< Byte order of the record data (@c G_BIG_ENDIAN or @c G_LITTLE_ENDIAN). */
     uint64_t    timestamp;     /**< Event timestamp in nanoseconds since the Unix epoch. */
@@ -1741,10 +1759,11 @@ typedef struct wtap_dump_params {
     const GArray *mevs_growing;             /**< Meta events that will be written while writing packets, or NULL.
                                                  This array may grow since the dumper was opened and will subsequently
                                                  be written before newer packets are written in wtap_dump. */
-    const GArray *dpibs_growing;            /**< DPIBs that will be written while writing packets, or NULL.
+    const GArray *pibs_growing;             /**< Process information blocks that will be written while writing packets, or NULL.
                                                  This array may grow since the dumper was opened and will subsequently
                                                  be written before newer packets are written in wtap_dump. */
     bool        dont_copy_idbs;             /**< XXX - don't copy IDBs; this should eventually always be the case. */
+    int         zstd_compression_level;      /**< Zstandard output level; 0 uses the library default */
 } wtap_dump_params;
 
 /* Zero-initializer for wtap_dump_params. */
@@ -2213,6 +2232,43 @@ WS_DLL_PUBLIC
 void wtap_set_cb_new_secrets(wtap *wth, wtap_new_secrets_callback_t add_new_secrets);
 
 /**
+ * @brief Callback for Sysdig/Falco pcapng metadata blocks.
+ *
+ * Called when a Falco libs metadata (meta event) block (machine info, process,
+ * file descriptor, interface, or user list) is read from a pcapng file. The
+ * callback receives the raw block body (content between the block header and
+ * trailing block total length). Event blocks are not delivered here; they are
+ * returned to the caller as records.
+ *
+ * @param block_type The pcapng block type.
+ * @param block_body Pointer to the raw block body data.
+ * @param block_body_length Length of the block body in bytes.
+ * @param user_data User-supplied context pointer.
+ */
+typedef void (*wtap_pcapng_block_callback_t)(uint32_t block_type, const uint8_t *block_body,
+                                             uint32_t block_body_length, void *user_data);
+
+/**
+ * @brief Register a callback for pcapng metadata blocks.
+ *
+ * When registered, all previously-read metadata blocks are replayed to
+ * the callback immediately. Metadata blocks read afterwards fire the
+ * callback as they are encountered during sequential reading. This lets
+ * a consumer (e.g. the Falco Events plugin) reconstruct the capture's
+ * section header and metadata for libsinsp's raw_block engine while the
+ * event blocks are consumed separately as records.
+ *
+ * This is currently used only for the Falco Events plugin, but could be
+ * generalized if needed.
+ *
+ * @param wth Wiretap file handle.
+ * @param callback The callback function.
+ * @param user_data Context pointer passed to the callback.
+ */
+WS_DLL_PUBLIC
+void wtap_set_cb_pcapng_block(wtap *wth, wtap_pcapng_block_callback_t callback, void *user_data);
+
+/**
  * @brief Read the next record in the file, filling in *phdr and *buf.
  *
  * @param wth a wtap * returned by a call that opened a file for reading.
@@ -2279,6 +2335,10 @@ void wtap_rec_apply_snapshot(wtap_rec *rec, uint32_t snaplen);
  * Clears existing content and resets the record for reuse.
  *
  * @param rec Pointer to the wtap_rec structure.
+ *
+ * @note wtap_read and wtap_seek_read call this before doing anything, so
+ * for a processing loop that calls one of those for each iteration and
+ * calls wtap_rec_cleanup at the end, this isn't needed.
  */
 WS_DLL_PUBLIC
 void wtap_rec_reset(wtap_rec *rec);
@@ -2406,6 +2466,10 @@ int64_t wtap_read_so_far(wtap *wth);
  * @brief Get the size of the capture file.
  *
  * Returns the total file size in bytes. On failure, sets an error code.
+ *
+ * @note This is the size on disk, not the decompressed size if
+ * file_iscompressed() is true. It is also not reliable if @ref wtap->ispipe
+ * is true.
  *
  * @param wth Wiretap file handle.
  * @param err Pointer to an error code variable.
@@ -2547,15 +2611,6 @@ wtapng_iface_descriptions_t *wtap_file_get_idb_info(wtap *wth);
 
 
 /**
- * @brief Gets the DPIB lookup information for the current file.
- *
- * @param wth The wiretap session.
- * @return Pointer to the existing DPIB lookup information, or NULL if none available.
- */
-WS_DLL_PUBLIC
-wtapng_dpib_lookup_info_t * wtap_file_get_dpib_lookup_info(wtap *wth);
-
-/**
  * @brief Gets next interface description.
  *
  * @details This returns the first unfetched wtap_block_t from the set
@@ -2635,6 +2690,50 @@ unsigned wtap_file_get_num_dsbs(wtap *wth);
  */
 WS_DLL_PUBLIC
 wtap_block_t wtap_file_get_dsb(wtap *wth, unsigned dsb_num);
+
+/**
+ * @brief Gets number of process information blocks.
+ * @details Returns the number of existing PIBs.
+ *
+ * @param wth The wiretap session.
+ * @return The number of existing process information blocks.
+ */
+WS_DLL_PUBLIC
+unsigned wtap_file_get_num_pibs(wtap *wth);
+
+/**
+ * @brief Gets existing process information block, not for new file.
+ * @details Returns the pointer to an existing PIB, without creating a
+ *          new one. This should only be used for accessing info.
+ *
+ * @param wth The wiretap session.
+ * @param pib_num The ordinal number (0-based) of the process information
+ * block in the file
+ * @return The specified existing process information block, which must
+ * NOT be g_free'd, or NULL if there is no such block.
+ */
+WS_DLL_PUBLIC
+wtap_block_t wtap_file_get_pib(wtap *wth, unsigned pib_num);
+
+/**
+ * @brief Finds the process information block for a process.
+ * @details Returns the ordinal number of the most recent process information
+ *          block whose process ID is the given one and whose start time, if it
+ *          has one, is not after the given time, so that processes that reused
+ *          the ID can be told apart. Only the blocks that precede the packet in
+ *          the file are considered, as a writer describes a process before the
+ *          first packet it attributes to it, unless none does. If every block
+ *          considered has a later start time, the last of them is returned.
+ *
+ * @param wth The wiretap session.
+ * @param process_id The process ID, as in the pcapng epb_processid_threadid option.
+ * @param ts The time at which the packet was captured, or NULL to ignore start times.
+ * @param file_off The file offset of the packet, or -1 to consider every block.
+ * @param pib_num Set to the ordinal number (0-based) of the block found.
+ * @return true if a block was found, false otherwise.
+ */
+WS_DLL_PUBLIC
+bool wtap_file_find_pib(wtap *wth, uint32_t process_id, const nstime_t *ts, int64_t file_off, unsigned *pib_num);
 
 /**
  * @brief Adds a Decryption Secrets Block to the open wiretap session.
@@ -2802,6 +2901,17 @@ WS_DLL_PUBLIC
 void wtap_dump_params_discard_decryption_secrets(wtap_dump_params *params);
 
 /**
+ * @brief Remove any process information from the per-file information;
+ * used if we're stripping process information as we write the file.
+ * The process information in the packets themselves is separate.
+ *
+ * @param params The parameters for wtap_dump_* from which to remove the
+ * process information blocks.
+ */
+WS_DLL_PUBLIC
+void wtap_dump_params_discard_process_info(wtap_dump_params *params);
+
+/**
  * @brief Free memory associated with the wtap_dump_params when it is no longer in
  * use by wtap_dumper.
  *
@@ -2932,10 +3042,10 @@ int wtap_dump_file_type_subtype(const wtap_dumper *wdh);
  * @brief Get the number of bytes dumped by a packet capture.
  *
  * @param wdh Pointer to the wtap_dumper structure.
- * @return int64_t The number of bytes dumped.
+ * @return uint64_t The number of bytes dumped.
  */
 WS_DLL_PUBLIC
-int64_t wtap_get_bytes_dumped(const wtap_dumper *wdh);
+uint64_t wtap_get_bytes_dumped(const wtap_dumper *wdh);
 
 /**
  * @brief Set the number of bytes dumped by a capture file.
@@ -2944,7 +3054,7 @@ int64_t wtap_get_bytes_dumped(const wtap_dumper *wdh);
  * @param bytes_dumped The number of bytes that have been dumped.
  */
 WS_DLL_PUBLIC
-void wtap_set_bytes_dumped(wtap_dumper *wdh, int64_t bytes_dumped);
+void wtap_set_bytes_dumped(wtap_dumper *wdh, uint64_t bytes_dumped);
 
 struct addrinfo;
 

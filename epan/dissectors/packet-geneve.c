@@ -84,6 +84,7 @@ static const range_string class_id_names[] = {
 #define GENEVE_GCP_TIMESTAMP 0x01320F
 #define GENEVE_GCP_NETWORK_STABLE_ID 0x013210
 #define GENEVE_GCP_PRIMARY_IP4 0x013211
+#define GENEVE_GCP_FOPIC_TIMESTAMP 0x013213
 #define GENEVE_CILIUM_SERVICE   0x014B81
 #define GENEVE_CPACKET_METADATA  0x016400
 
@@ -94,6 +95,7 @@ static const val64_string option_names[] = {
   { GENEVE_GCP_TIMESTAMP, "GCP Timestamp" },
   { GENEVE_GCP_NETWORK_STABLE_ID, "GCP Network Stable ID" },
   { GENEVE_GCP_PRIMARY_IP4, "GCP Primary IPv4 Address" },
+  { GENEVE_GCP_FOPIC_TIMESTAMP, "GCP FOPiC Timestamp" },
   { GENEVE_CILIUM_SERVICE,    "Cilium Service IP" },
   { GENEVE_CPACKET_METADATA,  "cPacket Meta-data" },
   { 0, NULL }
@@ -131,6 +133,7 @@ static int hf_geneve_opt_gcp_timestamp;
 static int hf_geneve_opt_gcp_project_number;
 static int hf_geneve_opt_gcp_network_id;
 static int hf_geneve_opt_gcp_primary_ip4;
+static int hf_geneve_opt_gcp_fopic_timestamp;
 static int hf_geneve_opt_cilium_service_ipv4;
 static int hf_geneve_opt_cilium_service_ipv6;
 static int hf_geneve_opt_cilium_service_port;
@@ -180,6 +183,26 @@ format_option_name(wmem_allocator_t *scope, uint16_t opt_class, uint8_t opt_type
     return name;
 }
 
+/* Smallest option data length (octets) the fixed-size decoding needs. */
+static uint32_t
+geneve_min_data_len(uint32_t vendor_no)
+{
+    switch (vendor_no) {
+        case GENEVE_GCP_VNID:
+        case GENEVE_GCP_PRIMARY_IP4:
+            return 4;
+        case GENEVE_GCP_TIMESTAMP:
+        case GENEVE_GCP_FOPIC_TIMESTAMP:
+            return 8;
+        case GENEVE_GCP_NETWORK_STABLE_ID:
+            return 16;
+        case GENEVE_CPACKET_METADATA:
+            return 24;
+        default:
+            return 0;
+    }
+}
+
 static void
 dissect_option(packet_info *pinfo, tvbuff_t *tvb, proto_tree *opts_tree, int offset,
                geneve_option_t *geneve_option)
@@ -223,14 +246,22 @@ dissect_option(packet_info *pinfo, tvbuff_t *tvb, proto_tree *opts_tree, int off
 
     tvbuff_t   *opt_tvb;
     uint32_t vendor_no = ((uint32_t)geneve_option->opt_class << 8) | geneve_option->opt_type;
-    opt_tvb = tvb_new_subset_length(tvb, offset, geneve_option->opt_len);
+    opt_tvb = tvb_new_subset_length(tvb, offset, geneve_option->opt_len - 4);
 
     // Find a per-vendor dissector or fallback to the generic-dissector.
     if (!dissector_try_uint_with_data(geneve_vendor_dissector_table, vendor_no, opt_tvb, pinfo, opt_tree, true, geneve_option)) {
       proto_item_set_text(opt_item, "%s (%s)",
               format_option_name(pinfo->pool, geneve_option->opt_class, geneve_option->opt_type),
               geneve_option->critical);
-      switch (vendor_no) {
+      uint32_t dispatch_no = vendor_no;
+      if ((uint32_t)geneve_option->opt_len - 4 < geneve_min_data_len(vendor_no)) {
+          /* Too short for the fixed-size decoding: show it as raw data. */
+          expert_add_info_format(pinfo, opt_item, &ei_geneve_opt_len_invalid,
+                                 "Option length of %u is too short for this option",
+                                 geneve_option->opt_len);
+          dispatch_no = 0xFFFFFFFF;
+      }
+      switch (dispatch_no) {
           case GENEVE_GCP_VNID:
               proto_tree_add_bits_item(opt_tree, hf_geneve_opt_gcp_vnid, tvb, offset * 8,
                                       28, ENC_BIG_ENDIAN);
@@ -244,8 +275,13 @@ dissect_option(packet_info *pinfo, tvbuff_t *tvb, proto_tree *opts_tree, int off
                                   geneve_option->opt_len - 4, ENC_NA);
               break;
           case GENEVE_GCP_PROFILE:
-              proto_tree_add_item(opt_tree, hf_geneve_opt_gcp_profile, tvb, offset,
-                                  geneve_option->opt_len - 4, ENC_BIG_ENDIAN);
+              if (geneve_option->opt_len - 4 == 8) {
+                  proto_tree_add_item(opt_tree, hf_geneve_opt_gcp_profile, tvb, offset,
+                                      8, ENC_BIG_ENDIAN);
+              } else {
+                  proto_tree_add_item(opt_tree, hf_geneve_opt_unknown_data, tvb, offset,
+                                      geneve_option->opt_len - 4, ENC_NA);
+              }
               break;
           case GENEVE_GCP_TIMESTAMP:
               {
@@ -265,6 +301,15 @@ dissect_option(packet_info *pinfo, tvbuff_t *tvb, proto_tree *opts_tree, int off
           case GENEVE_GCP_PRIMARY_IP4:
               proto_tree_add_item(opt_tree, hf_geneve_opt_gcp_primary_ip4, tvb, offset,
                                   4, ENC_BIG_ENDIAN);
+              break;
+          case GENEVE_GCP_FOPIC_TIMESTAMP:
+              {
+                  uint64_t ns = tvb_get_ntoh64(tvb, offset);
+                  nstime_t ts;
+                  ts.secs = (time_t)(ns / 1000000000);
+                  ts.nsecs = (int)(ns % 1000000000);
+                  proto_tree_add_time(opt_tree, hf_geneve_opt_gcp_fopic_timestamp, tvb, offset, 8, &ts);
+              }
               break;
           case GENEVE_CILIUM_SERVICE:
               switch (geneve_option->opt_len) {
@@ -592,6 +637,11 @@ proto_register_geneve(void)
             FT_IPv4, BASE_NONE, NULL, 0x00,
             NULL, HFILL }
         },
+        { &hf_geneve_opt_gcp_fopic_timestamp,
+          { "GCP FOPiC Timestamp", "geneve.option.gcp.fopic_timestamp",
+            FT_ABSOLUTE_TIME, ABSOLUTE_TIME_UTC, NULL, 0x00,
+            "Timestamp in nanoseconds since epoch", HFILL }
+        },
         { &hf_geneve_opt_cilium_service_ipv4,
           { "Cilium Service IPv4", "geneve.option.cilium.service.ipv4",
             FT_IPv4, BASE_NONE, NULL, 0x00,
@@ -693,7 +743,7 @@ proto_register_geneve(void)
     proto_register_field_array(proto_geneve, hf, array_length(hf));
     proto_register_subtree_array(ett, array_length(ett));
 
-    geneve_vendor_dissector_table = register_dissector_table("geneve.vendor_opts", "Genenve Vendor OPTs", proto_geneve, FT_UINT32, BASE_DEC);
+    geneve_vendor_dissector_table = register_dissector_table("geneve.vendor_opts", "Geneve Vendor OPTs", proto_geneve, FT_UINT32, BASE_DEC);
 
     expert_geneve = expert_register_protocol(proto_geneve);
     expert_register_field_array(expert_geneve, ei, array_length(ei));

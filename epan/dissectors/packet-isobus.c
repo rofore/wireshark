@@ -13,10 +13,12 @@
 #include "config.h"
 
 #include <epan/packet.h>
+#include <epan/tvbuff.h>
 #include <epan/reassemble.h>
 #include "packet-socketcan.h"
 #include <epan/wmem_scopes.h>
 #include <epan/expert.h>
+#include <epan/proto_data.h>
 #include "packet-isobus.h"
 #include "data-isobus.h"
 
@@ -49,6 +51,15 @@ static int hf_isobus_datetime_day;
 static int hf_isobus_datetime_month;
 static int hf_isobus_datetime_year;
 static int hf_isobus_datetime_utc_offset;
+
+static int hf_isobus_ecu_identification_information;
+static int hf_isobus_ecu_part_number;
+static int hf_isobus_ecu_serial_number;
+static int hf_isobus_ecu_location;
+static int hf_isobus_ecu_type;
+static int hf_isobus_ecu_manufacturer_name;
+static int hf_isobus_ecu_hardware_id;
+static int hf_isobus_ecu_identification_additional;
 
 static int hf_isobus_ack_response;
 static int hf_isobus_ack_control_byte;
@@ -88,6 +99,25 @@ static int hf_isobus_transportprotocol_broadcastannouncemessage_totalsize;
 static int hf_isobus_transportprotocol_broadcastannouncemessage_numberofpackets;
 static int hf_isobus_transportprotocol_broadcastannouncemessage_pgn;
 static int hf_isobus_transportprotocol_reserved;
+static int hf_isobus_transportprotocol_sequence_number;
+static int hf_isobus_transportprotocol_data;
+
+static int hf_isobus_extendedtransportprotocol_controlbyte;
+static int hf_isobus_extendedtransportprotocol_requesttosend_totalsize;
+static int hf_isobus_extendedtransportprotocol_requesttosend_pgn;
+static int hf_isobus_extendedtransportprotocol_cleartosend_numberofpackets;
+static int hf_isobus_extendedtransportprotocol_cleartosend_nextpacketnumber;
+static int hf_isobus_extendedtransportprotocol_cleartosend_pgn;
+static int hf_isobus_extendedtransportprotocol_datapacketoffset_numberofpackets;
+static int hf_isobus_extendedtransportprotocol_datapacketoffset_packetoffset;
+static int hf_isobus_extendedtransportprotocol_datapacketoffset_pgn;
+static int hf_isobus_extendedtransportprotocol_endofmsgack_totalsize;
+static int hf_isobus_extendedtransportprotocol_endofmsgack_pgn;
+static int hf_isobus_extendedtransportprotocol_connabort_abortreason;
+static int hf_isobus_extendedtransportprotocol_connabort_pgn;
+static int hf_isobus_extendedtransportprotocol_reserved;
+static int hf_isobus_extendedtransportprotocol_sequence_number;
+static int hf_isobus_extendedtransportprotocol_data;
 
 static int hf_msg_fragments;
 static int hf_msg_fragment;
@@ -103,10 +133,10 @@ static int hf_msg_reassembled_data;
 
 static expert_field ei_isobus_ack_msg_reserved;
 
+static void dissect_isobus_ecu_identification_information(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree);
+
 /* Desegmentation of isobus transport protocol streams */
 static reassembly_table isobus_reassembly_table;
-static unsigned int reassembly_total_size;
-static unsigned int reassembly_current_size;
 
 #define VT_TO_ECU 230
 #define ECU_TO_VT 231
@@ -216,6 +246,38 @@ static const value_string transport_protocol_control_byte[] = {
     { 0, NULL }
 };
 
+static const value_string extended_transport_protocol_control_byte[] = {
+    { 20, "Request To Send" },
+    { 21, "Clear To Send" },
+    { 22, "Data Packet Offset" },
+    { 23, "End of Message Acknowledgment" },
+    { 255, "Connection Abort" },
+    { 0, NULL }
+};
+
+static const range_string extended_connection_abort_reasons[] = {
+    { 0, 0, "Reserved" },
+    { 1, 1, "Already in one or more connection-managed sessions and cannot support another" },
+    { 2, 2, "System resources were needed for another task so this connection managed session was terminated" },
+    { 3, 3, "A timeout occurred and this is the connection abort to close the session" },
+    { 4, 4, "CTS messages received when data transfer is in progress" },
+    { 5, 5, "Maximum retransmit request limit reached" },
+    { 6, 6, "Unexpected data transfer packet" },
+    { 7, 7, "Bad sequence number" },
+    { 8, 8, "Duplicate sequence number" },
+    { 9, 9, "Unexpected EDP0 packet" },
+    { 10, 10, "Unexpected EDP0 PGN" },
+    { 11, 11, "EDP0 number of packets is greater than CTS" },
+    { 12, 12, "Bad EDP0 offset" },
+    { 13, 13, "Reserved" },
+    { 14, 14, "Unexpected clear to send PGN" },
+    { 15, 15, "Number of clear to send packets exceeds message size" },
+    { 16, 249, "Reserved" },
+    { 250, 250, "Any other error" },
+    { 251, 255, "According to ISO 11783-7 definitions" },
+    { 0, 0, NULL }
+};
+
 typedef enum {
   ACK = 0,
   NACK = 1,
@@ -273,6 +335,7 @@ static int ett_isobus_fragment;
 static int ett_isobus_fragments;
 static int ett_isobus_datetime_response;
 static int ett_isobus_ack_response;
+static int ett_isobus_ecu_identification_information;
 
 static const fragment_items isobus_frag_items = {
     &ett_isobus_fragment,
@@ -304,6 +367,8 @@ struct reassemble_identifier {
     uint32_t startFrameId;
     uint32_t endFrameId;
     uint32_t identifier;
+    unsigned total_size;
+    unsigned current_size;
 };
 
 struct address_reassemble_table {
@@ -313,19 +378,34 @@ struct address_reassemble_table {
 
 static wmem_map_t *addressIdentifierTable;
 
-static struct reassemble_identifier * findIdentifierFor(wmem_list_t *reassembleIdentifierTable, uint32_t frameIndex) {
-    wmem_list_frame_t *currentItem = wmem_list_head(reassembleIdentifierTable);
+/* Entries are appended in frame order, so on the first pass only the
+ * last one can match; later passes use what the first pass stored. */
+static struct reassemble_identifier *
+findIdentifierFor(wmem_list_t *reassembleIdentifierTable, packet_info *pinfo) {
+    struct reassemble_identifier *found = NULL;
 
-    while (currentItem != NULL) {
-        struct reassemble_identifier *currentData = (struct reassemble_identifier *)wmem_list_frame_data(currentItem);
-        if (frameIndex <= currentData->endFrameId && frameIndex >= currentData->startFrameId)
-        {
-            return currentData;
-        } else {
-            currentItem = wmem_list_frame_next(currentItem);
+    if (PINFO_FD_VISITED(pinfo)) {
+        return (struct reassemble_identifier *)p_get_proto_data(wmem_file_scope(), pinfo, proto_isobus, 0);
+    }
+
+    wmem_list_frame_t *tail = wmem_list_tail(reassembleIdentifierTable);
+    if (tail != NULL) {
+        struct reassemble_identifier *currentData = (struct reassemble_identifier *)wmem_list_frame_data(tail);
+        if (pinfo->num <= currentData->endFrameId && pinfo->num >= currentData->startFrameId) {
+            found = currentData;
         }
     }
-    return NULL;
+    if (found != NULL && p_get_proto_data(wmem_file_scope(), pinfo, proto_isobus, 0) == NULL) {
+        p_add_proto_data(wmem_file_scope(), pinfo, proto_isobus, 0, found);
+    }
+    return found;
+}
+
+static void
+rememberIdentifierFor(packet_info *pinfo, struct reassemble_identifier *identifier) {
+    if (!PINFO_FD_VISITED(pinfo) && p_get_proto_data(wmem_file_scope(), pinfo, proto_isobus, 0) == NULL) {
+        p_add_proto_data(wmem_file_scope(), pinfo, proto_isobus, 0, identifier);
+    }
 }
 
 static gboolean
@@ -347,19 +427,18 @@ address_combination_hash(const void *p) {
 }
 
 static struct address_reassemble_table * findAddressIdentifierFor(uint8_t src_address, uint8_t dst_address) {
-    struct address_combination *addrCombi = wmem_new(wmem_file_scope(), struct address_combination);
+    struct address_combination lookupKey = { src_address, dst_address };
     struct address_reassemble_table *foundItem;
 
-    addrCombi->src_address = src_address;
-    addrCombi->dst_address = dst_address;
-
-    foundItem = (struct address_reassemble_table *)wmem_map_lookup(addressIdentifierTable, addrCombi);
+    foundItem = (struct address_reassemble_table *)wmem_map_lookup(addressIdentifierTable, &lookupKey);
 
     if (foundItem != NULL) {
         return foundItem;
     } else {
         /* nothing found so create a new one */
+        struct address_combination *addrCombi = wmem_new(wmem_file_scope(), struct address_combination);
         struct address_reassemble_table *newItem;
+        *addrCombi = lookupKey;
         newItem = wmem_new(wmem_file_scope(), struct address_reassemble_table);
         newItem->identifierCounter = 0;
         newItem->reassembleIdentifierTable = wmem_list_new(wmem_file_scope());
@@ -415,6 +494,66 @@ call_isobus_subdissector(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, co
     return dissector_try_uint_with_data(subdissector_table_pdu_format, pdu_format, tvb, pinfo, tree, add_proto_name, &isobus_info);
 }
 
+static void
+dissect_etp_connection_management(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
+{
+    uint32_t control_byte;
+
+    proto_tree_add_item_ret_uint(tree, hf_isobus_extendedtransportprotocol_controlbyte, tvb, 0, 1, ENC_LITTLE_ENDIAN, &control_byte);
+
+    switch (control_byte) {
+    case 20: { /* ETP.CM_RTS */
+        uint32_t total_size;
+
+        proto_tree_add_item_ret_uint(tree, hf_isobus_extendedtransportprotocol_requesttosend_totalsize, tvb, 1, 4, ENC_LITTLE_ENDIAN, &total_size);
+        proto_tree_add_item(tree, hf_isobus_extendedtransportprotocol_requesttosend_pgn, tvb, 5, 3, ENC_LITTLE_ENDIAN);
+        col_append_fstr(pinfo->cinfo, COL_INFO, "Request to send message of %u bytes", total_size);
+        break;
+    }
+    case 21: { /* ETP.CM_CTS */
+        uint32_t number_of_packets;
+        uint32_t next_packet_number;
+
+        proto_tree_add_item_ret_uint(tree, hf_isobus_extendedtransportprotocol_cleartosend_numberofpackets, tvb, 1, 1, ENC_LITTLE_ENDIAN, &number_of_packets);
+        proto_tree_add_item_ret_uint(tree, hf_isobus_extendedtransportprotocol_cleartosend_nextpacketnumber, tvb, 2, 3, ENC_LITTLE_ENDIAN, &next_packet_number);
+        proto_tree_add_item(tree, hf_isobus_extendedtransportprotocol_cleartosend_pgn, tvb, 5, 3, ENC_LITTLE_ENDIAN);
+        col_append_fstr(pinfo->cinfo, COL_INFO, "Clear to send, can receive %u packets, next packet is %u", number_of_packets, next_packet_number);
+        break;
+    }
+    case 22: { /* ETP.CM_DPO */
+        uint32_t number_of_packets;
+        uint32_t packet_offset;
+
+        proto_tree_add_item_ret_uint(tree, hf_isobus_extendedtransportprotocol_datapacketoffset_numberofpackets, tvb, 1, 1, ENC_LITTLE_ENDIAN, &number_of_packets);
+        proto_tree_add_item_ret_uint(tree, hf_isobus_extendedtransportprotocol_datapacketoffset_packetoffset, tvb, 2, 3, ENC_LITTLE_ENDIAN, &packet_offset);
+        proto_tree_add_item(tree, hf_isobus_extendedtransportprotocol_datapacketoffset_pgn, tvb, 5, 3, ENC_LITTLE_ENDIAN);
+        col_append_fstr(pinfo->cinfo, COL_INFO, "Data packet offset, %u packets at offset %u", number_of_packets, packet_offset);
+        break;
+    }
+    case 23: { /* ETP.CM_EOMA */
+        uint32_t total_size;
+
+        proto_tree_add_item_ret_uint(tree, hf_isobus_extendedtransportprotocol_endofmsgack_totalsize, tvb, 1, 4, ENC_LITTLE_ENDIAN, &total_size);
+        proto_tree_add_item(tree, hf_isobus_extendedtransportprotocol_endofmsgack_pgn, tvb, 5, 3, ENC_LITTLE_ENDIAN);
+        col_append_fstr(pinfo->cinfo, COL_INFO, "End of Message Acknowledgment, %u bytes sent", total_size);
+        break;
+    }
+    case 255: { /* ETP.CM_Abort */
+        uint32_t abort_reason;
+
+        proto_tree_add_item_ret_uint(tree, hf_isobus_extendedtransportprotocol_connabort_abortreason, tvb, 1, 1, ENC_LITTLE_ENDIAN, &abort_reason);
+        proto_tree_add_item(tree, hf_isobus_extendedtransportprotocol_reserved, tvb, 2, 3, ENC_NA);
+        proto_tree_add_item(tree, hf_isobus_extendedtransportprotocol_connabort_pgn, tvb, 5, 3, ENC_LITTLE_ENDIAN);
+        col_append_fstr(pinfo->cinfo, COL_INFO, "Connection Abort, %s", rval_to_str_const(abort_reason, extended_connection_abort_reasons, "unknown reason"));
+        break;
+    }
+    default:
+        col_append_fstr(pinfo->cinfo, COL_INFO, "Unknown control byte 0x%02x", control_byte);
+        proto_tree_add_item(tree, hf_isobus_extendedtransportprotocol_data, tvb, 1, -1, ENC_NA);
+        break;
+    }
+}
+
 /* Code to actually dissect the packets */
 static int
 dissect_isobus(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data) {
@@ -440,7 +579,8 @@ dissect_isobus(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data) 
     struct reassemble_identifier *identifier = NULL;
     struct address_reassemble_table *address_reassemble_table_item = NULL;
 
-    DISSECTOR_ASSERT(data);
+    if (!data)
+        return 0;
     can_info = *((struct can_info*)data);
 
     if ((can_info.id & (CAN_ERR_FLAG | CAN_RTR_FLAG)) || !(can_info.id & CAN_EFF_FLAG)) {
@@ -556,7 +696,7 @@ dissect_isobus(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data) 
             address_reassemble_table_item = findAddressIdentifierFor(src_addr, pdu_specific);
         }
 
-        identifier = findIdentifierFor(address_reassemble_table_item->reassembleIdentifierTable, pinfo->num);
+        identifier = findIdentifierFor(address_reassemble_table_item->reassembleIdentifierTable, pinfo);
     }
 
     if (pdu_format == TP_DATA_MANAGEMENT) {
@@ -587,13 +727,20 @@ dissect_isobus(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data) 
                 reassembleIdentifierTableEntry->startFrameId = pinfo->num;
                 reassembleIdentifierTableEntry->endFrameId = pinfo->num;
 
+                reassembleIdentifierTableEntry->total_size = 0;
+                reassembleIdentifierTableEntry->current_size = 0;
+
                 wmem_list_append(address_reassemble_table_item->reassembleIdentifierTable, reassembleIdentifierTableEntry);
+                rememberIdentifierFor(pinfo, reassembleIdentifierTableEntry);
+                identifier = reassembleIdentifierTableEntry;
             }
 
-            fragment_add_seq(&isobus_reassembly_table, tvb, 5, pinfo, seqnr, NULL, 0, 3, true, 0);
-            fragment_set_tot_len(&isobus_reassembly_table, pinfo, seqnr, NULL, number_of_packets);
-            reassembly_current_size = 3;
-            reassembly_total_size = total_size + 3;
+            if (!PINFO_FD_VISITED(pinfo)) {
+                fragment_add_seq(&isobus_reassembly_table, tvb, 5, pinfo, seqnr, NULL, 0, 3, true, 0);
+                fragment_set_tot_len(&isobus_reassembly_table, pinfo, seqnr, NULL, number_of_packets);
+                identifier->current_size = 3;
+                identifier->total_size = total_size + 3;
+            }
 
             col_append_fstr(pinfo->cinfo, COL_INFO, "Request to send message of %u bytes in %u fragments", total_size, number_of_packets);
         } else if (control_byte == 17) {
@@ -661,19 +808,31 @@ dissect_isobus(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data) 
                 reassembleIdentifierTableEntry->startFrameId = pinfo->num;
                 reassembleIdentifierTableEntry->endFrameId = pinfo->num;
 
+                reassembleIdentifierTableEntry->total_size = 0;
+                reassembleIdentifierTableEntry->current_size = 0;
+
                 wmem_list_append(address_reassemble_table_item->reassembleIdentifierTable, reassembleIdentifierTableEntry);
+                rememberIdentifierFor(pinfo, reassembleIdentifierTableEntry);
+                identifier = reassembleIdentifierTableEntry;
             }
 
-            fragment_add_seq(&isobus_reassembly_table, tvb, 5, pinfo, seqnr, NULL, 0, 3, true, 0);
-            fragment_set_tot_len(&isobus_reassembly_table, pinfo, seqnr, NULL, number_of_packets);
-            reassembly_current_size = 3;
-            reassembly_total_size = total_size + 3;
+            if (!PINFO_FD_VISITED(pinfo)) {
+                fragment_add_seq(&isobus_reassembly_table, tvb, 5, pinfo, seqnr, NULL, 0, 3, true, 0);
+                fragment_set_tot_len(&isobus_reassembly_table, pinfo, seqnr, NULL, number_of_packets);
+                identifier->current_size = 3;
+                identifier->total_size = total_size + 3;
+            }
 
             col_append_fstr(pinfo->cinfo, COL_INFO, "Broadcast Announcement Message, %u bytes sent in %u packets", total_size, number_of_packets);
+        } else {
+            col_append_fstr(pinfo->cinfo, COL_INFO, "Unknown control byte 0x%02x", control_byte);
+            proto_tree_add_item(isobus_tree, hf_isobus_payload, tvb, 1, -1, ENC_NA);
         }
+    } else if (pdu_format == ETP_DATA_MANAGEMENT) {
+        dissect_etp_connection_management(tvb, pinfo, isobus_tree);
     }
 
-    /* if reassemble has not started yet don't parse the message */
+    /* Decode every TP.DT packet even when no matching CM packet was captured. */
     else if (pdu_format == TP_DATA_TRANSFER && address_reassemble_table_item->reassembleIdentifierTable != NULL)
     {
         tvbuff_t *reassembled_data;
@@ -682,6 +841,9 @@ dissect_isobus(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data) 
         uint8_t sequenceId = tvb_get_uint8(tvb, 0);
         fragment_head *fg_head;
 
+        proto_tree_add_item(isobus_tree, hf_isobus_transportprotocol_sequence_number, tvb, 0, 1, ENC_LITTLE_ENDIAN);
+        proto_tree_add_item(isobus_tree, hf_isobus_transportprotocol_data, tvb, 1, -1, ENC_NA);
+
         if (identifier == NULL) {
             wmem_list_frame_t *lastItem = wmem_list_tail(address_reassemble_table_item->reassembleIdentifierTable);
 
@@ -689,39 +851,59 @@ dissect_isobus(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data) 
                 struct reassemble_identifier *lastIdentifier = (struct reassemble_identifier *)wmem_list_frame_data(lastItem);
                 lastIdentifier->endFrameId = pinfo->num;
                 identifier = lastIdentifier;
+                rememberIdentifierFor(pinfo, identifier);
             }
         }
 
         if (identifier != NULL) {
-            if (reassembly_total_size > reassembly_current_size + 7) {
-                fragment_size = 7;
-                lastPacket = false;
-            } else {
-                fragment_size = reassembly_total_size - reassembly_current_size;
-                lastPacket = true;
+            /* The size of each fragment depends on the bytes seen so far;
+             * work it out on the first pass and keep it for later passes. */
+            struct isobus_dt_size {
+                uint16_t size;
+                bool last;
+            } *dt_size = (struct isobus_dt_size *)p_get_proto_data(wmem_file_scope(), pinfo, proto_isobus, 1);
+            if (dt_size == NULL) {
+                dt_size = wmem_new(wmem_file_scope(), struct isobus_dt_size);
+                if (identifier->total_size > identifier->current_size + 7) {
+                    dt_size->size = 7;
+                    dt_size->last = false;
+                } else {
+                    dt_size->size = (identifier->total_size > identifier->current_size) ?
+                        (uint16_t)(identifier->total_size - identifier->current_size) : 0;
+                    dt_size->last = true;
+                }
+                if (!PINFO_FD_VISITED(pinfo)) {
+                    identifier->current_size += dt_size->size;
+                    p_add_proto_data(wmem_file_scope(), pinfo, proto_isobus, 1, dt_size);
+                }
             }
+            fragment_size = dt_size->size;
+            lastPacket = dt_size->last;
 
             fg_head = fragment_add_seq(&isobus_reassembly_table, tvb, 1, pinfo, identifier->identifier, NULL, sequenceId, fragment_size, !lastPacket, 0);
-            reassembly_current_size += fragment_size;
 
             reassembled_data = process_reassembled_data(tvb, 0, pinfo, "Reassembled data", fg_head, &isobus_frag_items, NULL, isobus_tree);
 
             if (reassembled_data) {
-                uint32_t id_reassembled = tvb_get_uint24(reassembled_data, 0, ENC_BIG_ENDIAN);
-                uint8_t pdu_format_reassembled = (uint8_t)((id_reassembled >> 8) & 0xff);
+                uint32_t pgn_reassembled = tvb_get_uint24(reassembled_data, 0, ENC_LITTLE_ENDIAN);
+                uint8_t pdu_format_reassembled = (uint8_t)((pgn_reassembled >> 8) & 0xff);
 
-                uint32_t pgn_reassembled;
-                if (pdu_format < 240) {
-                    pgn_reassembled = id_reassembled & 0x03ff00;
+                if (pdu_format_reassembled < 240) {
+                    pgn_reassembled &= 0x03ff00;
                 } else {
-                    pgn_reassembled = id_reassembled & 0x03ffff;
+                    pgn_reassembled &= 0x03ffff;
                 }
 
                 proto_tree_add_uint(isobus_tree, hf_isobus_pgn, reassembled_data, 0, 3, pgn_reassembled);
 
-                if (call_isobus_subdissector(tvb_new_subset_remaining(reassembled_data, 3), pinfo, isobus_tree, false, 0, pdu_format_reassembled,
+                tvbuff_t *reassembled_payload = tvb_new_subset_remaining(reassembled_data, 3);
+                if (call_isobus_subdissector(reassembled_payload, pinfo, isobus_tree, false, 0, pdu_format_reassembled,
                     pgn_reassembled, src_addr, data) == 0) {
-                    col_append_str(pinfo->cinfo, COL_INFO, "Protocol not yet supported");
+                    if (pgn_reassembled == 64965) {
+                        dissect_isobus_ecu_identification_information(reassembled_payload, pinfo, isobus_tree);
+                    } else {
+                        col_append_str(pinfo->cinfo, COL_INFO, "Protocol not yet supported");
+                    }
                 }
             } else {
                 col_append_fstr(pinfo->cinfo, COL_INFO, "Fragment number %u", sequenceId);
@@ -729,6 +911,12 @@ dissect_isobus(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data) 
         } else {
             col_append_str(pinfo->cinfo, COL_INFO, "ERROR: Transport protocol was not initialized");
         }
+    } else if (pdu_format == ETP_DATA_TRANSFER) {
+        uint8_t sequence_number = tvb_get_uint8(tvb, 0);
+
+        proto_tree_add_item(isobus_tree, hf_isobus_extendedtransportprotocol_sequence_number, tvb, 0, 1, ENC_LITTLE_ENDIAN);
+        proto_tree_add_item(isobus_tree, hf_isobus_extendedtransportprotocol_data, tvb, 1, -1, ENC_NA);
+        col_append_fstr(pinfo->cinfo, COL_INFO, "Data transfer packet, sequence number %u", sequence_number);
     } else if (pdu_format == REQUEST) {
         uint32_t req_pgn;
         proto_tree_add_item_ret_uint(isobus_tree, hf_isobus_req_requested_pgn, tvb, 0, 3, ENC_LITTLE_ENDIAN, &req_pgn);
@@ -778,7 +966,9 @@ dissect_isobus(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data) 
             col_append_fstr(pinfo->cinfo, COL_INFO, "Address claimed %u", address_claimed);
         }
     } else if (call_isobus_subdissector(tvb, pinfo, isobus_tree, false, priority, pdu_format, pgn, src_addr, data) == 0) {
-        if (pgn == 65254) {
+        if (pgn == 64965) {
+            dissect_isobus_ecu_identification_information(tvb, pinfo, isobus_tree);
+        } else if (pgn == 65254) {
             // Time/Date response
             uint16_t year = tvb_get_uint8(tvb, 5) + 1985;
             uint8_t day = (uint8_t)(tvb_get_uint8(tvb, 4) * 0.25f);
@@ -866,6 +1056,42 @@ static void isobus_print_datetime_day_or_sec(char* s, uint32_t v)
     snprintf(s, ITEM_LABEL_LENGTH, "%u", (uint8_t)(v * 0.25f));
 }
 
+static void dissect_isobus_ecu_identification_information(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
+{
+    static int * const fields[] = {
+        &hf_isobus_ecu_part_number,
+        &hf_isobus_ecu_serial_number,
+        &hf_isobus_ecu_location,
+        &hf_isobus_ecu_type,
+        &hf_isobus_ecu_manufacturer_name,
+        &hf_isobus_ecu_hardware_id
+    };
+    proto_item *ti;
+    proto_tree *ecu_tree;
+    unsigned offset = 0;
+    unsigned field_number = 0;
+    const unsigned length = tvb_captured_length(tvb);
+
+    ti = proto_tree_add_item(tree, hf_isobus_ecu_identification_information, tvb, 0, length, ENC_NA);
+    ecu_tree = proto_item_add_subtree(ti, ett_isobus_ecu_identification_information);
+
+    while (offset < length) {
+        unsigned delimiter_offset;
+        bool delimiter_found = tvb_find_uint8_length(tvb, offset, length - offset, '*', &delimiter_offset);
+        unsigned field_length = delimiter_found ? delimiter_offset - offset : length - offset;
+        int *field = field_number < array_length(fields) ? fields[field_number] : &hf_isobus_ecu_identification_additional;
+
+        proto_tree_add_item(ecu_tree, *field, tvb, offset, field_length, ENC_ASCII);
+        field_number++;
+        offset += field_length;
+        if (!delimiter_found)
+            break;
+        offset++; /* ASCII '*' field delimiter */
+    }
+
+    col_append_str(pinfo->cinfo, COL_INFO, "ECU Identification Information");
+}
+
 static void isobus_print_datetime_utc_offset(char* s, uint32_t v)
 {
     snprintf(s, ITEM_LABEL_LENGTH, "%d hour", (int8_t)(((v >> 8) & 0xFF) - 125));
@@ -930,6 +1156,23 @@ proto_register_isobus(void) {
             "Second", "isobus.datetime.second", FT_UINT8, BASE_CUSTOM, CF_FUNC(isobus_print_datetime_day_or_sec), 0x0, NULL, HFILL } },
         { &hf_isobus_datetime_utc_offset, {
             "Local time - UTC offset", "isobus.datetime.utc_offset", FT_UINT16, BASE_CUSTOM, CF_FUNC(isobus_print_datetime_utc_offset), 0x0, NULL, HFILL } },
+
+        { &hf_isobus_ecu_identification_information, {
+            "ECU Identification Information", "isobus.ecu_identification_information", FT_PROTOCOL, BASE_NONE, NULL, 0x0, NULL, HFILL } },
+        { &hf_isobus_ecu_part_number, {
+            "ECU Part Number", "isobus.ecu_identification_information.part_number", FT_STRING, BASE_NONE, NULL, 0x0, NULL, HFILL } },
+        { &hf_isobus_ecu_serial_number, {
+            "ECU Serial Number", "isobus.ecu_identification_information.serial_number", FT_STRING, BASE_NONE, NULL, 0x0, NULL, HFILL } },
+        { &hf_isobus_ecu_location, {
+            "ECU Location", "isobus.ecu_identification_information.location", FT_STRING, BASE_NONE, NULL, 0x0, NULL, HFILL } },
+        { &hf_isobus_ecu_type, {
+            "ECU Type", "isobus.ecu_identification_information.type", FT_STRING, BASE_NONE, NULL, 0x0, NULL, HFILL } },
+        { &hf_isobus_ecu_manufacturer_name, {
+            "ECU Manufacturer Name", "isobus.ecu_identification_information.manufacturer_name", FT_STRING, BASE_NONE, NULL, 0x0, NULL, HFILL } },
+        { &hf_isobus_ecu_hardware_id, {
+            "ECU Hardware ID", "isobus.ecu_identification_information.hardware_id", FT_STRING, BASE_NONE, NULL, 0x0, NULL, HFILL } },
+        { &hf_isobus_ecu_identification_additional, {
+            "Additional ECU Identification Field", "isobus.ecu_identification_information.additional", FT_STRING, BASE_NONE, NULL, 0x0, NULL, HFILL } },
 
         { &hf_isobus_ack_response, {"ACK", "isobus.ack_response", FT_PROTOCOL, BASE_NONE, NULL, 0x0, NULL, HFILL } },
         { &hf_isobus_ack_control_byte, {"Control byte", "isobus.ack_response.control_byte", FT_UINT8, BASE_DEC, VALS(acknowledgement_control_byte), 0x0, NULL, HFILL } },
@@ -1002,6 +1245,43 @@ proto_register_isobus(void) {
             "PGN", "isobus.transport_protocol.broadcast_announce_message.pgn", FT_UINT24, BASE_HEX | BASE_EXT_STRING, &isobus_pgn_names_ext, 0x0, NULL, HFILL } },
         { &hf_isobus_transportprotocol_reserved, {
             "Reserved", "isobus.transport_protocol.reserved", FT_BYTES, BASE_NONE, NULL, 0x0, NULL, HFILL } },
+        { &hf_isobus_transportprotocol_sequence_number, {
+            "Sequence Number", "isobus.transport_protocol.data_transfer.sequence_number", FT_UINT8, BASE_DEC, NULL, 0x0, NULL, HFILL } },
+        { &hf_isobus_transportprotocol_data, {
+            "Data", "isobus.transport_protocol.data_transfer.data", FT_BYTES, BASE_NONE, NULL, 0x0, NULL, HFILL } },
+
+        { &hf_isobus_extendedtransportprotocol_controlbyte, {
+            "Control Byte", "isobus.extended_transport_protocol.control_byte", FT_UINT8, BASE_DEC, VALS(extended_transport_protocol_control_byte), 0x0, NULL, HFILL } },
+        { &hf_isobus_extendedtransportprotocol_requesttosend_totalsize, {
+            "Total Message Size", "isobus.extended_transport_protocol.request_to_send.total_size", FT_UINT32, BASE_DEC, NULL, 0x0, NULL, HFILL } },
+        { &hf_isobus_extendedtransportprotocol_requesttosend_pgn, {
+            "PGN", "isobus.extended_transport_protocol.request_to_send.pgn", FT_UINT24, BASE_HEX | BASE_EXT_STRING, &isobus_pgn_names_ext, 0x0, NULL, HFILL } },
+        { &hf_isobus_extendedtransportprotocol_cleartosend_numberofpackets, {
+            "Number of packets that can be sent", "isobus.extended_transport_protocol.clear_to_send.number_of_packets_that_can_be_sent", FT_UINT8, BASE_DEC, NULL, 0x0, NULL, HFILL } },
+        { &hf_isobus_extendedtransportprotocol_cleartosend_nextpacketnumber, {
+            "Next Packet Number", "isobus.extended_transport_protocol.clear_to_send.next_packet_number", FT_UINT24, BASE_DEC, NULL, 0x0, NULL, HFILL } },
+        { &hf_isobus_extendedtransportprotocol_cleartosend_pgn, {
+            "PGN", "isobus.extended_transport_protocol.clear_to_send.pgn", FT_UINT24, BASE_HEX | BASE_EXT_STRING, &isobus_pgn_names_ext, 0x0, NULL, HFILL } },
+        { &hf_isobus_extendedtransportprotocol_datapacketoffset_numberofpackets, {
+            "Number of Packets", "isobus.extended_transport_protocol.data_packet_offset.number_of_packets", FT_UINT8, BASE_DEC, NULL, 0x0, NULL, HFILL } },
+        { &hf_isobus_extendedtransportprotocol_datapacketoffset_packetoffset, {
+            "Packet Offset", "isobus.extended_transport_protocol.data_packet_offset.packet_offset", FT_UINT24, BASE_DEC, NULL, 0x0, NULL, HFILL } },
+        { &hf_isobus_extendedtransportprotocol_datapacketoffset_pgn, {
+            "PGN", "isobus.extended_transport_protocol.data_packet_offset.pgn", FT_UINT24, BASE_HEX | BASE_EXT_STRING, &isobus_pgn_names_ext, 0x0, NULL, HFILL } },
+        { &hf_isobus_extendedtransportprotocol_endofmsgack_totalsize, {
+            "Total Message Size", "isobus.extended_transport_protocol.end_of_message_acknowledgement.total_size", FT_UINT32, BASE_DEC, NULL, 0x0, NULL, HFILL } },
+        { &hf_isobus_extendedtransportprotocol_endofmsgack_pgn, {
+            "PGN", "isobus.extended_transport_protocol.end_of_message_acknowledgement.pgn", FT_UINT24, BASE_HEX | BASE_EXT_STRING, &isobus_pgn_names_ext, 0x0, NULL, HFILL } },
+        { &hf_isobus_extendedtransportprotocol_connabort_abortreason, {
+            "Connection Abort Reason", "isobus.extended_transport_protocol.connection_abort.abort_reason", FT_UINT8, BASE_DEC | BASE_RANGE_STRING, RVALS(extended_connection_abort_reasons), 0x0, NULL, HFILL } },
+        { &hf_isobus_extendedtransportprotocol_connabort_pgn, {
+            "PGN", "isobus.extended_transport_protocol.connection_abort.pgn", FT_UINT24, BASE_HEX | BASE_EXT_STRING, &isobus_pgn_names_ext, 0x0, NULL, HFILL } },
+        { &hf_isobus_extendedtransportprotocol_reserved, {
+            "Reserved", "isobus.extended_transport_protocol.reserved", FT_BYTES, BASE_NONE, NULL, 0x0, NULL, HFILL } },
+        { &hf_isobus_extendedtransportprotocol_sequence_number, {
+            "Sequence Number", "isobus.extended_transport_protocol.data_transfer.sequence_number", FT_UINT8, BASE_DEC, NULL, 0x0, NULL, HFILL } },
+        { &hf_isobus_extendedtransportprotocol_data, {
+            "Data", "isobus.extended_transport_protocol.data_transfer.data", FT_BYTES, BASE_NONE, NULL, 0x0, NULL, HFILL } },
 
         { &hf_msg_fragments, {
             "Message fragments", "isobus.fragments", FT_NONE, BASE_NONE, NULL, 0x00, NULL, HFILL } },
@@ -1034,7 +1314,8 @@ proto_register_isobus(void) {
         &ett_isobus_fragment,
         &ett_isobus_fragments,
         &ett_isobus_datetime_response,
-        &ett_isobus_ack_response
+        &ett_isobus_ack_response,
+        &ett_isobus_ecu_identification_information
     };
 
     /* Register protocol init routine */

@@ -27,26 +27,34 @@
 #include <string.h>
 
 #include <epan/wmem_scopes.h>
+#include <epan/addr_resolv.h>
+#include <epan/charsets.h>
 #include <epan/conversation_table.h>
 #include <epan/decode_as.h>
 #include <epan/exceptions.h>
 #include <epan/expert.h>
+#include <epan/follow.h>
 #include <epan/packet.h>
 #include <epan/proto_data.h>
 #include <epan/reassemble.h>
 #include <epan/to_str.h>
 #include <epan/uat.h>
 
+#include <epan/dissectors/packet-http3.h>
 #include <epan/dissectors/packet-http.h> /* for getting status reason-phrase */
+#include <epan/dissectors/packet-http-capsule.h>
+#include <epan/dissectors/packet-media-type.h>
 #include <epan/dissectors/packet-quic.h>
+#include <epan/dissectors/packet-udp.h>
 
 #include <wsutil/pint.h>
+#include <wsutil/str_util.h>
 #include <wsutil/ws_assert.h>
-
-#include "charsets.h"
+#include <wsutil/zlib_compat.h>
 
 #ifdef HAVE_NGHTTP3
 #include <nghttp3/nghttp3.h>
+#include <epan/export_object.h>
 #endif
 
 void proto_reg_handoff_http3(void);
@@ -54,22 +62,69 @@ void proto_register_http3(void);
 
 static dissector_handle_t http3_handle;
 static dissector_handle_t http3_datagram_handle;
+static dissector_handle_t http3_capsule_handle;
+
+/*
+ * WebTransport application protocols (the negotiated WT-Protocol, e.g.
+ * "moqt-17"), for WebTransport streams and for datagrams.
+ */
+static dissector_table_t http3_wt_protocol_table;
+static dissector_table_t http3_wt_protocol_datagram_table;
+
+static int http3_follow_tap;
+
+#ifdef HAVE_NGHTTP3
+static reassembly_table http3_body_reassembly_table;
+
+static dissector_table_t media_type_dissector_table;
+
+static dissector_handle_t media_handle;
+
+static int http_eo_tap;
+
+/*
+ * Decompression of content-encoded entities.
+ */
+#if defined(HAVE_ZLIB) || defined(HAVE_ZLIBNG) || defined(HAVE_BROTLI) || defined(HAVE_ZSTD)
+static bool http3_decompress_body = true;
+#else
+static bool http3_decompress_body;
+#endif
+
+#endif /* HAVE_NGHTTP3 */
 
 #define PROTO_DATA_KEY_HEADER 0
 #define PROTO_DATA_KEY_QPACK 1
+#define PROTO_DATA_KEY_BUDGET 2
 
 static int proto_http3;
 static int hf_http3_stream_uni;
 static int hf_http3_stream_uni_type;
 static int hf_http3_stream_bidi;
+static int hf_http3_stream_id;
 static int hf_http3_push_id;
 static int hf_http3_frame;
-static int hf_http3_frame_streamid;
 static int hf_http3_frame_type;
 static int hf_http3_frame_length;
 static int hf_http3_frame_payload;
 
+static int hf_http3_time;
+static int hf_http3_request_in;
+static int hf_http3_response_in;
+
 static int hf_http3_data;
+static int hf_http3_encoded_entity;
+static int hf_http3_body_fragments;
+static int hf_http3_body_fragment;
+static int hf_http3_body_fragment_overlap;
+static int hf_http3_body_fragment_overlap_conflicts;
+static int hf_http3_body_fragment_multiple_tails;
+static int hf_http3_body_fragment_too_long_fragment;
+static int hf_http3_body_fragment_error;
+static int hf_http3_body_fragment_count;
+static int hf_http3_body_reassembled_in;
+static int hf_http3_body_reassembled_length;
+static int hf_http3_body_reassembled_data;
 
 static int hf_http3_headers_count;
 static int hf_http3_header;
@@ -180,9 +235,14 @@ static int hf_http3_datagram;
 static int hf_http3_datagram_quarter_stream_id;
 static int hf_http3_datagram_request_stream_id;
 static int hf_http3_datagram_payload;
+static int hf_http3_wt_signal;
+static int hf_http3_wt_session_id;
+static int hf_http3_wt_protocol;
+static int hf_http3_wt_data;
 
 static expert_field ei_http3_qpack_failed;
 static expert_field ei_http3_prefix_int_failed;
+static expert_field ei_http3_huffman_failed;
 /* HTTP3 dissection EIs */
 static expert_field ei_http3_unknown_stream_type;
 /* Encoded data EIs */
@@ -192,6 +252,9 @@ static expert_field ei_http3_header_decoding_failed;
 static expert_field ei_http3_header_decoding_blocked;
 static expert_field ei_http3_header_decoding_no_output;
 static expert_field ei_http3_header_size;
+static expert_field ei_http3_header_transfer_encoding;
+/* HTTP3 body decoding EIs */
+static expert_field ei_http3_body_decompression_failed;
 /* HTTP3 datagram prefix EIs */
 static expert_field ei_http3_datagram_invalid_stream_id;
 
@@ -200,6 +263,9 @@ static int ett_http3;
 static int ett_http3_stream_uni;
 static int ett_http3_stream_bidi;
 static int ett_http3_frame;
+static int ett_http3_body_fragment;
+static int ett_http3_body_fragments;
+static int ett_http3_encoded_entity;
 static int ett_http3_settings;
 static int ett_http3_headers;
 static int ett_http3_headers_qpack_blocked;
@@ -208,6 +274,27 @@ static int ett_http3_qpack_opcode;
 static int ett_http3_datagram;
 static int ett_http3_datagram_stream_id;
 
+#ifdef HAVE_NGHTTP3
+static const fragment_items http3_body_fragment_items = {
+    /* Fragment subtrees */
+    &ett_http3_body_fragment,
+    &ett_http3_body_fragments,
+    /* Fragment fields */
+    &hf_http3_body_fragments,
+    &hf_http3_body_fragment,
+    &hf_http3_body_fragment_overlap,
+    &hf_http3_body_fragment_overlap_conflicts,
+    &hf_http3_body_fragment_multiple_tails,
+    &hf_http3_body_fragment_too_long_fragment,
+    &hf_http3_body_fragment_error,
+    &hf_http3_body_fragment_count,
+    &hf_http3_body_reassembled_in,
+    &hf_http3_body_reassembled_length,
+    &hf_http3_body_reassembled_data,
+    "Body fragments"
+};
+#endif
+
 /**
  * HTTP3 header constants.
  * The below constants are used for dissecting the
@@ -215,6 +302,7 @@ static int ett_http3_datagram_stream_id;
  */
 #define HTTP3_HEADER_NAME_CONTENT_ENCODING  "content-encoding"
 #define HTTP3_HEADER_NAME_CONTENT_TYPE      "content-type"
+#define HTTP3_HEADER_NAME_CONTENT_LENGTH    "content-length"
 #define HTTP3_HEADER_NAME_TRANSFER_ENCODING "transfer-encoding"
 #define HTTP3_HEADER_NAME_AUTHORITY         ":authority"
 #define HTTP3_HEADER_NAME_METHOD            ":method"
@@ -222,6 +310,10 @@ static int ett_http3_datagram_stream_id;
 #define HTTP3_HEADER_NAME_PROTOCOL          ":protocol"
 #define HTTP3_HEADER_NAME_SCHEME            ":scheme"
 #define HTTP3_HEADER_NAME_STATUS            ":status"
+#define HTTP3_HEADER_NAME_CAPSULE_PROTOCOL  "capsule-protocol"
+/* draft-ietf-webtrans-http3-16 and later, Section 3.3. */
+#define HTTP3_HEADER_NAME_WT_AVAILABLE      "wt-available-protocols"
+#define HTTP3_HEADER_NAME_WT_PROTOCOL       "wt-protocol"
 
 #define HTTP3_HEADER_METHOD_CONNECT         "CONNECT"
 #define HTTP3_HEADER_STATUS_PARTIAL_CONTENT "206"
@@ -288,7 +380,7 @@ static const val64_string http3_frame_types[] = {
     { HTTP3_MAX_PUSH_ID, "MAX_PUSH_ID" },
     { 0x0e, "Reserved" }, // "DUPLICATE_PUSH" in draft-26 and before
     /* 0x40 - 0x3FFFFFFFFFFFFFFF Assigned via Specification Required policy */
-    { HTTP3_WEBTRANSPORT_BISTREAM, "WEBTRANSPORT_BISTREAM" }, // draft-ietf-webtrans-http3-03
+    { HTTP3_WEBTRANSPORT_BISTREAM, "WEBTRANSPORT_STREAM" }, // draft-ietf-webtrans-http3
     { HTTP3_PRIORITY_UPDATE_REQUEST_STREAM, "PRIORITY_UPDATE" }, // RFC 9218
     { HTTP3_PRIORITY_UPDATE_PUSH_STREAM, "PRIORITY_UPDATE" }, // RFC 9218
     { 0, NULL }
@@ -305,6 +397,14 @@ static const val64_string http3_frame_types[] = {
 #define HTTP3_H3_DATAGRAM                       0x33        /* rfc9297 */
 #define HTTP3_H3_DATAGRAM_DRAFT04               0xffd277    /* draft-ietf-masque-h3-datagram-04 */
 #define HTTP3_WEBTRANSPORT                      0x2b603742  /* draft-ietf-webtrans-http3-03 */
+/* draft-ietf-webtrans-http3, Section 9.2. */
+#define HTTP3_WT_INITIAL_MAX_DATA               0x2b61
+#define HTTP3_WT_INITIAL_MAX_STREAMS_UNI        0x2b64
+#define HTTP3_WT_INITIAL_MAX_STREAMS_BIDI       0x2b65
+#define HTTP3_WT_MAX_SESSIONS                   0x14e9cd29  /* drafts 13 and 14 */
+#define HTTP3_WEBTRANSPORT_MAX_SESSIONS         0xc671706a  /* draft 12 and earlier */
+#define HTTP3_WT_ENABLED_DRAFT16                0x2c7cf000  /* drafts 15 and 16 */
+#define HTTP3_WT_ENABLED                        0x20b8933b  /* draft 17 */
 
 static const val64_string http3_settings_vals[] = {
     { HTTP3_QPACK_MAX_TABLE_CAPACITY, "Max Table Capacity" },
@@ -312,6 +412,13 @@ static const val64_string http3_settings_vals[] = {
     { HTTP3_QPACK_BLOCKED_STREAMS, "Blocked Streams" },
     { HTTP3_EXTENDED_CONNECT, "Extended CONNECT" },
     { HTTP3_WEBTRANSPORT, "Enable WebTransport" },
+    { HTTP3_WT_INITIAL_MAX_DATA, "WT Initial Max Data" },
+    { HTTP3_WT_INITIAL_MAX_STREAMS_UNI, "WT Initial Max Streams Uni" },
+    { HTTP3_WT_INITIAL_MAX_STREAMS_BIDI, "WT Initial Max Streams Bidi" },
+    { HTTP3_WT_MAX_SESSIONS, "WT Max Sessions" },
+    { HTTP3_WEBTRANSPORT_MAX_SESSIONS, "WebTransport Max Sessions" },
+    { HTTP3_WT_ENABLED_DRAFT16, "WT Enabled (draft 15/16)" },
+    { HTTP3_WT_ENABLED, "WT Enabled" },
     { HTTP3_H3_DATAGRAM, "Enable Datagram" },
     { HTTP3_H3_DATAGRAM_DRAFT04, "Enable Datagram Draft04" },
     { 0, NULL }
@@ -351,6 +458,39 @@ typedef enum _http3_stream_dir {
  * HTTP3 streams roughly correspond to QUIC streams, with the
  * HTTP3 Server Push being an exception to the rule.
  */
+
+/* HTTP/3 pseudo-header fields.
+ *
+ * This is a convenience structure that is used
+ * to collect the values of the HTTP/3 pseudo-headers
+ * while constructing the protocol tree,
+ * and to construct the column info afterwards.
+ * Pseudo-header fields defined for requests MUST NOT appear in responses;
+ * pseudo-header fields defined for responses MUST NOT appear in requests.
+ * Pseudo-header fields MUST NOT appear in trailer sections.
+ * https://www.rfc-editor.org/rfc/rfc9114.html#name-http-control-data
+ *
+ * Therefore, we can store these at the bidirectional stream level.
+ */
+typedef struct _http3_pseudo_header_fields {
+    const char      *authority;
+    const char      *method;
+    const char      *path;
+    const char      *protocol;
+    const char      *reason_phrase;    /**< "pseudo" pseudo-header. */
+    const char      *scheme;
+    const char      *status;
+} http3_pseudo_header_fields_t;
+
+#define HTTP3_PSEUDO_HEADERS_INITIALIZER (http3_pseudo_header_fields_t){    \
+    .authority      = NULL,                                                 \
+    .method         = NULL,                                                 \
+    .path           = NULL,                                                 \
+    .protocol       = NULL,                                                 \
+    .reason_phrase  = NULL,                                                 \
+    .scheme         = NULL,                                                 \
+    .status         = NULL,                                                 \
+}
 typedef struct _http3_stream_info {
     uint64_t             id;                   /**< HTTP3 stream id */
     uint64_t             uni_stream_type;      /**< Unidirectional stream type */
@@ -361,6 +501,22 @@ typedef struct _http3_stream_info {
     const char          *protocol;             /**< Protocol from extended CONNECT */
     dissector_handle_t   next_handle;	       /**< Dissector for extended CONNECT protocol */
     http_upgrade_info_t *upgrade_info;         /**< Data for new protocol */
+    nstime_t             request_ts;           /**< Timestamp of request first HEADERS frame */
+    uint32_t             request_frame_num;    /**< Frame number of request first HEADERS frame */
+    uint32_t             response_frame_num;   /**< Frame number of response first HEADERS frame */
+    bool                 is_connect;           /**< Method is CONNECT (plain or extended) */
+    http3_pseudo_header_fields_t pseudo_headers;
+    /* Extended CONNECT streams. */
+    bool                 capsule_protocol;     /**< Message content is a sequence of capsules */
+    const char          *wt_protocol;          /**< Negotiated WT-Protocol */
+    const char          *wt_offered;           /**< First WT-Available-Protocols entry */
+    unsigned             wt_offered_count;
+    /* WebTransport streams (unidirectional type 0x54, or signal 0x41). */
+    bool                 is_wt_stream;
+    bool                 wt_opener_is_server;
+    uint64_t             wt_session_id;        /**< Stream ID of the CONNECT request */
+    uint64_t             wt_data_start;        /**< Stream offset of the opener's application data */
+    void                *wt_slots[2];          /**< Application protocol stream state, by direction */
 } http3_stream_info_t;
 
 /**
@@ -407,6 +563,7 @@ static http3_session_info_t *http3_session_lookup_or_create(packet_info *pinfo);
  * https://stackoverflow.com/questions/3326210/can-http-headers-be-too-big-for-browsers
  */
 #define QPACK_MAX_HEADER_SIZE   1048576 /**< Max size of decompressed headers (1 MiB) */
+#define QPACK_MAX_PACKET_SIZE   1048576 /**< Max size of decompressed headers per packet, all header blocks together (1 MiB) */
 
 /**
  * Header caching scheme
@@ -503,33 +660,6 @@ typedef struct _http3_header_data {
 
 
 #ifdef HAVE_NGHTTP3
-/* HTTP/3 pseudo-header fields.
- *
- * This is a convenience structure that is used
- * to collect the values of the HTTP/3 pseudo-headers
- * while constructing the protocol tree,
- * and to construct the column info afterwards.
- * https://www.ietf.org/archive/id/draft-ietf-quic-http-34.html#name-pseudo-header-fields
- */
-typedef struct _http3_pseudo_header_fields {
-    const char      *authority;
-    const char      *method;
-    const char      *path;
-    const char      *protocol;
-    const char      *reason_phrase;    /**< "pseudo" pseudo-header. */
-    const char      *scheme;
-    const char      *status;
-} http3_pseudo_header_fields_t;
-
-#define HTTP3_PSEUDO_HEADERS_INITIALIZER (http3_pseudo_header_fields_t){    \
-    .authority      = NULL,                                                 \
-    .method         = NULL,                                                 \
-    .path           = NULL,                                                 \
-    .protocol       = NULL,                                                 \
-    .reason_phrase  = NULL,                                                 \
-    .scheme         = NULL,                                                 \
-    .status         = NULL,                                                 \
-}
 #endif /* HAVE_NGHTTP3 */
 
 /* HTTP3 QPACK encoder state
@@ -663,8 +793,40 @@ static inline http3_stream_dir
 http3_packet_get_direction(quic_stream_info *stream_info)
 {
     return stream_info->from_server
-        ? FROM_CLIENT_TO_SERVER
-        : FROM_SERVER_TO_CLIENT;
+        ? FROM_SERVER_TO_CLIENT
+        : FROM_CLIENT_TO_SERVER;
+}
+
+uint64_t*
+http3_get_stream_id(packet_info *pinfo)
+{
+    return p_get_proto_data(pinfo->pool, pinfo, hf_http3_stream_id, 0);
+}
+
+static const char*
+http3_get_request_full_uri(packet_info *pinfo, http3_stream_info_t *http3_stream)
+{
+    const char* uri = NULL;
+    if (http3_stream->pseudo_headers.authority) {
+        /* "All HTTP/3 requests MUST include exactly one value for the :method,
+         * :scheme, and :path pseudo-header fields, unless the request is a
+         * CONNECT request[.]"
+         * https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1-3
+         */
+        if (http3_stream->is_connect && !http3_stream->protocol) {
+            /* Both plain CONNECT and CONNECT-UDP use only the `:authority' header.
+             * https://www.rfc-editor.org/rfc/rfc9114.html#connect */
+            uri = wmem_strdup(pinfo->pool, http3_stream->pseudo_headers.authority);
+        } else {
+            /* The Extended CONNECT uses the standard URL construction
+             * https://www.rfc-editor.org/rfc/rfc8441.html#section-4 */
+            uri = wmem_strdup_printf(pinfo->pool, "%s://%s%s",
+                http3_stream->pseudo_headers.scheme ? http3_stream->pseudo_headers.scheme : "",
+                http3_stream->pseudo_headers.authority,
+                http3_stream->pseudo_headers.path ? http3_stream->pseudo_headers.path : "");
+        }
+    }
+    return uri;
 }
 
 /**
@@ -864,8 +1026,8 @@ http3_get_qpack_encoder_state(packet_info *pinfo, tvbuff_t *tvb, unsigned offset
 }
 
 static proto_item *
-try_add_named_header_field(proto_tree *tree, tvbuff_t *tvb, int offset, uint32_t length, const char *header_name,
-                           const char *header_value)
+try_add_named_header_field(proto_tree *tree, packet_info *pinfo, tvbuff_t *tvb, int offset, uint32_t length,
+                           const char *header_name, const char *header_value)
 {
     int                hf_id;
     header_field_info *hfi;
@@ -893,6 +1055,9 @@ try_add_named_header_field(proto_tree *tree, tvbuff_t *tvb, int offset, uint32_t
         }
     } else {
         ti = proto_tree_add_item(tree, hf_id, tvb, offset, length, ENC_BIG_ENDIAN);
+    }
+    if (hf_id == hf_http3_headers_path) {
+        http_add_path_components_to_tree(tvb, pinfo, ti, offset, length);
     }
     return ti;
 }
@@ -993,9 +1158,130 @@ http3_get_header_value(packet_info *pinfo, const char* name, bool the_other_dire
     return NULL;
 }
 
+/*
+ * Parse a Structured Fields String Item or List of Strings (RFC 9651), as
+ * used by WT-Protocol and WT-Available-Protocols. Returns the first string
+ * (file scope) and the number of list members, ignoring any parameters.
+ */
+static const char *
+http3_parse_sf_strings(const char *value, unsigned *count)
+{
+    const char *first = NULL;
+    const char *p = value;
+
+    *count = 0;
+    while (*p) {
+        const char *start, *end;
+
+        while (*p == ' ' || *p == '\t' || *p == ',') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        if (*p == '"') {
+            start = ++p;
+            while (*p && *p != '"') {
+                p += (*p == '\\' && p[1]) ? 2 : 1;
+            }
+            end = p;
+            if (*p == '"') {
+                p++;
+            }
+        } else {
+            /* Not a String; tolerate a bare token. */
+            start = p;
+            while (*p && *p != ',' && *p != ';' && *p != ' ') {
+                p++;
+            }
+            end = p;
+        }
+        if (first == NULL) {
+            first = wmem_strndup(wmem_file_scope(), start, end - start);
+        }
+        (*count)++;
+        /* Skip parameters. */
+        while (*p && *p != ',') {
+            p++;
+        }
+    }
+    return first;
+}
+
+static void
+populate_http3_header_tracking(packet_info *pinfo _U_, http3_stream_info_t *http3_stream,
+    const char *header_name, const char *header_value)
+{
+    /* HTTP/3 header tracking is simpler than HTTP/2 in that the header
+     * section is sent as a single HEADERS frame, and the trailer section
+     * as a single HEADERS frame.
+     * https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1-4
+     * CONTINUATION frames do not exist:
+     * https://www.rfc-editor.org/rfc/rfc9114.html#appendix-A.2.5-1.20.1
+     * Headers may also be carried on PUSH PROMISE frames, which reference
+     * a push ID instead of a server-initiated stream ID. If PUSH_PROMISE
+     * is used, if the same push ID occurs in multiple frames, the "header
+     * sets MUST contain the same fields in the same order, and both the
+     * name and the value in each field MUST be exact matches." Server push
+     * is not handled yet.
+     *
+     * Thus, we could do some more error checking regarding those conditions.
+     */
+
+    /* There are pseudo-header and header values we wish to save to the
+     * bidirectional stream for access across frames, and values we wish
+     * to save on a per-direction basis. Right now we don't do the latter,
+     * only retrieving them from the full header list, but it might be
+     * worth the optimization to pre-process here.
+     */
+    if (strcmp(header_name, HTTP3_HEADER_NAME_METHOD) == 0) {
+        http3_stream->pseudo_headers.method = wmem_strdup(wmem_file_scope(), header_value);
+        if (strcmp(header_value, "CONNECT") == 0) {
+            /* This is a variant of CONNECT method.
+             * Supported variants:
+             * 1. "Plain CONNECT"
+             *    https://www.rfc-editor.org/rfc/rfc7231#section-4.3.6
+             * 2. "Extended CONNECT"
+             *     https://www.rfc-editor.org/rfc/rfc9298.html#section-2
+             *     https://www.rfc-editor.org/rfc/rfc9298.html#section-3.4
+             *     https://www.rfc-editor.org/rfc/rfc8441.html#section-4
+             *
+             * "Plain CONNECT" utilizes the `:authority' pseudo-header as
+             * the connection target.
+             * The "Extended CONNECT" uses the pseudo-headers
+             * in the same way as other HTTP methods. */
+            http3_stream->is_connect = true;
+        }
+    } else if (strcmp(header_name, HTTP3_HEADER_NAME_PROTOCOL) == 0) {
+        http3_stream->pseudo_headers.protocol = wmem_strdup(wmem_file_scope(), header_value);
+    } else if (strcmp(header_name, HTTP3_HEADER_NAME_PATH) == 0) {
+        http3_stream->pseudo_headers.path = wmem_strdup(wmem_file_scope(), header_value);
+    } else if (strcmp(header_name, HTTP3_HEADER_NAME_AUTHORITY) == 0) {
+        http3_stream->pseudo_headers.authority = wmem_strdup(wmem_file_scope(), header_value);
+    } else if (strcmp(header_name, HTTP3_HEADER_NAME_SCHEME) == 0) {
+        http3_stream->pseudo_headers.scheme = wmem_strdup(wmem_file_scope(), header_value);
+    } else if (strcmp(header_name, HTTP3_HEADER_NAME_CAPSULE_PROTOCOL) == 0) {
+        /* RFC 9297, Section 3.4: a Structured Fields Boolean. */
+        http3_stream->capsule_protocol = strcmp(header_value, "?1") == 0;
+    } else if (strcmp(header_name, HTTP3_HEADER_NAME_WT_PROTOCOL) == 0) {
+        unsigned count;
+
+        http3_stream->wt_protocol = http3_parse_sf_strings(header_value, &count);
+    } else if (strcmp(header_name, HTTP3_HEADER_NAME_WT_AVAILABLE) == 0) {
+        http3_stream->wt_offered = http3_parse_sf_strings(header_value,
+                                                         &http3_stream->wt_offered_count);
+    } else if (strcmp(header_name, HTTP3_HEADER_NAME_STATUS) == 0) {
+        unsigned status_code;
+
+        status_code             = (unsigned)strtoul(header_value, NULL, 10);
+        http3_stream->pseudo_headers.status   = wmem_strdup(wmem_file_scope(), header_value);
+        http3_stream->pseudo_headers.reason_phrase = val_to_str_const(status_code, vals_http_status_code, "Unknown");
+    }
+}
+
 static int
-dissect_http3_headers(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned tvb_offset, unsigned offset,
-                      quic_stream_info *stream_info, http3_stream_info_t *http3_stream)
+decode_http3_headers(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned tvb_offset, unsigned offset,
+                     quic_stream_info *stream_info, http3_stream_info_t *http3_stream)
 {
     http3_header_data_t           *header_data;         /* The decoded header data block; populated on the first pass. */
     http3_session_info_t          *http3_session;       /* The corresponding HTTP/3 session. */
@@ -1030,9 +1316,18 @@ dissect_http3_headers(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsig
 
         DISSECTOR_ASSERT(decoder);
         DISSECTOR_ASSERT(header_data);
-        DISSECTOR_ASSERT(header_data->encoded.bytes == NULL);
-        DISSECTOR_ASSERT(header_data->encoded.len == 0);
-        DISSECTOR_ASSERT(header_data->header_fields == NULL);
+        if (header_data->encoded.bytes != NULL || header_data->encoded.len != 0 ||
+            header_data->header_fields != NULL) {
+            /* The header data block was already used by another frame. */
+            proto_tree_add_expert_format(tree, pinfo, &ei_http3_header_decoding_failed, tvb, tvb_offset, 0,
+                "HTTP3 header data block already in use");
+            return tvb_offset;
+        }
+        unsigned *packet_used = (unsigned *)p_get_proto_data(pinfo->pool, pinfo, proto_http3, PROTO_DATA_KEY_BUDGET);
+        if (packet_used == NULL) {
+            packet_used = wmem_new0(pinfo->pool, unsigned);
+            p_add_proto_data(pinfo->pool, pinfo, proto_http3, PROTO_DATA_KEY_BUDGET, packet_used);
+        }
 
         header_data->encoded.bytes = tvb_memdup(wmem_file_scope(), tvb, tvb_offset, length);
         header_data->encoded.pos   = 0;
@@ -1056,7 +1351,7 @@ dissect_http3_headers(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsig
             nghttp3_qpack_nv nv;
             uint8_t          flags;
 
-            if (header_len >= QPACK_MAX_HEADER_SIZE) {
+            if (header_len >= QPACK_MAX_HEADER_SIZE || *packet_used + header_len >= QPACK_MAX_PACKET_SIZE) {
                 header_data->header_size_exceeded = true;
                 break;
             }
@@ -1082,13 +1377,10 @@ dissect_http3_headers(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsig
              * Check whether the QPACK decoder is blocked on QPACK encoder stream.
              */
             if (flags & NGHTTP3_QPACK_DECODE_FLAG_BLOCKED) {
-                uint64_t wicnt, ricnt;
-
                 header_data->state  = HTTP3_HD_DECODER_BLOCKED;
-                ricnt               = nghttp3_qpack_stream_context_get_ricnt(sctx);
-                wicnt               = nghttp3_qpack_decoder_get_icnt(decoder);
                 ws_debug("Early return nread=%d blocked=%" PRIu8 " ricnt=%" PRIu64 " wicnt=%" PRIu64,
-                    nread, flags, ricnt, wicnt);
+                    nread, flags, nghttp3_qpack_stream_context_get_ricnt(sctx),
+                    nghttp3_qpack_decoder_get_icnt(decoder));
                 break;
             }
 
@@ -1134,6 +1426,7 @@ dissect_http3_headers(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsig
             HEADER_BLOCK_ENC_ITER_INC(header_data, nread);
         }
         nghttp3_qpack_stream_context_del(sctx);
+        *packet_used += header_len;
 
         if (stream_info->from_server) {
             if (!http3_stream->response_header_data) {
@@ -1168,6 +1461,9 @@ dissect_http3_headers(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsig
     }
 
     if ((header_data->header_fields == NULL) || (wmem_array_get_count(header_data->header_fields) == 0)) {
+        if (header_data->header_size_exceeded) {
+            proto_tree_add_expert(tree, pinfo, &ei_http3_header_size, tvb, tvb_offset, 0);
+        }
         return tvb_offset;
     }
 
@@ -1202,9 +1498,11 @@ dissect_http3_headers(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsig
                              wmem_array_get_count(header_data->header_fields));
     proto_item_set_generated(ti);
 
+    wmem_strbuf_t *headers_buf = wmem_strbuf_create(pinfo->pool);
+    wmem_strbuf_t *header_buf;
+
     for (unsigned i = 0; i < wmem_array_get_count(header_data->header_fields); ++i) {
         http3_header_field_t    *in;
-        proto_item              *ti_named_field;
         proto_item              *header;
         proto_tree              *header_tree;
         uint32_t                header_name_length;
@@ -1239,22 +1537,34 @@ dissect_http3_headers(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsig
         proto_tree_add_item_ret_string(header_tree, hf_http3_header_value, header_tvb, hoffset, header_value_length,
                                        ENC_ASCII | ENC_NA, pinfo->pool, (const uint8_t**)&header_value);
 
-        ti_named_field = try_add_named_header_field(header_tree, header_tvb, hoffset, header_value_length, header_name,
-                                                    header_value);
+        try_add_named_header_field(header_tree, pinfo, header_tvb, hoffset, header_value_length,
+                                   header_name, header_value);
 
         hoffset += header_value_length;
 
-        proto_item_append_text(header, ": %s: %s", header_name, header_value);
+        /* Create a buffer of one header name and value per line to resemble
+         * text-based HTTP for adding to Follow Stream. The header_tvb already
+         * created has the string lengths and lacks newlines. */
+        header_buf = wmem_strbuf_new(pinfo->pool, header_name);
+        wmem_strbuf_append_printf(header_buf, ": %s", header_value);
+        proto_item_append_text(header, ": %s", wmem_strbuf_get_str(header_buf));
+        wmem_strbuf_append_printf(headers_buf, "%s\n", wmem_strbuf_finalize(header_buf));
 
-        /* Collect the pseudo-header values to be used later. */
+        /* Track pseudo-header and header values stored persistently. */
+        if (!PINFO_FD_VISITED(pinfo)) {
+            populate_http3_header_tracking(pinfo, http3_stream,
+                header_name, header_value);
+        }
+
+        /* Add special values to the tree for certain pseudo-headers
+         * and headers, and collect the values for later processing,
+         * as some depend on each other. */
         if (strcmp(header_name, HTTP3_HEADER_NAME_METHOD) == 0) {
             pseudo_headers.method = header_value;
         } else if (strcmp(header_name, HTTP3_HEADER_NAME_PROTOCOL) == 0) {
             pseudo_headers.protocol = header_value;
         } else if (strcmp(header_name, HTTP3_HEADER_NAME_PATH) == 0) {
             pseudo_headers.path = header_value;
-            http_add_path_components_to_tree(header_tvb, pinfo, ti_named_field, hoffset - header_value_length,
-                                             header_value_length);
         } else if (strcmp(header_name, HTTP3_HEADER_NAME_AUTHORITY) == 0) {
             pseudo_headers.authority = header_value;
         } else if (strcmp(header_name, HTTP3_HEADER_NAME_SCHEME) == 0) {
@@ -1265,74 +1575,71 @@ dissect_http3_headers(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsig
             status_code             = (unsigned)strtoul(header_value, NULL, 10);
             pseudo_headers.status   = header_value;
             pseudo_headers.reason_phrase = val_to_str_const(status_code, vals_http_status_code, "Unknown");
-            proto_item_append_text(header_tree, " %s", pseudo_headers.reason_phrase);
-            proto_item_append_text(tree, ", %s %s", pseudo_headers.status, pseudo_headers.reason_phrase);
+            proto_item_append_text(header, " %s", pseudo_headers.reason_phrase);
+            proto_item_append_text(proto_item_get_parent(header), ", %s %s", pseudo_headers.status, pseudo_headers.reason_phrase);
+        } else if (strcmp(header_name, HTTP3_HEADER_NAME_TRANSFER_ENCODING) == 0) {
+            /* The Transfer-Encoding header field MUST NOT be used.
+             * https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1-11 */
+            expert_add_info(pinfo, header, &ei_http3_header_transfer_encoding);
         }
 
         tvb_offset += in->encoded.len;
     }
 
+    if (have_tap_listener(http3_follow_tap)) {
+        quic_follow_tap_data_t *follow_data = wmem_new0(pinfo->pool, quic_follow_tap_data_t);
+
+        wmem_strbuf_append(headers_buf, "\n");
+        follow_data->tvb = tvb_new_child_real_data(header_tvb,
+            (const uint8_t*)wmem_strbuf_get_str(headers_buf),
+            (unsigned)wmem_strbuf_get_len(headers_buf),
+            (unsigned)wmem_strbuf_get_len(headers_buf));
+        follow_data->stream_id = http3_stream->id;
+        follow_data->from_server = stream_info->from_server;
+
+        tap_queue_packet(http3_follow_tap, pinfo, follow_data);
+    }
+
     /* We have finished constructing the tree for the header fields.
      * Proceed to determine whether this is a variant of the CONNECT
-     * method and to update the `hf_http3_header_request_full_uri'
-     * and the info column display accordingly.
+     * method and to update the info column display accordingly.
+     *
+     * We do this here, because while pseudo-headers must appear before
+     * regular headers, there is no guarantee of their internal ordering
+     * (although some implementations may assume that), and we want to
+     * add to COL_INFO in a particular order, and only can determine
+     * the CONNECT variant with both ":protocol" and ":method", etc.
      */
     if (pseudo_headers.method != NULL) {
-        proto_item   *ti_url;
-        char         *uri;
-        bool         authority_contains_target = false;
+        const char   *uri;
 
-        if (strcmp(pseudo_headers.method, "CONNECT") == 0) {
-            /* This is a variant of CONNECT method.
-             * Supported variants:
-             * 1. "Plain CONNECT"
-             *    https://www.rfc-editor.org/rfc/rfc7231#section-4.3.6
-             * 2. "Extended CONNECT"
-             *     https://www.rfc-editor.org/rfc/rfc9298.html#section-2
-             *     https://www.rfc-editor.org/rfc/rfc9298.html#section-3.4
-             *     https://www.rfc-editor.org/rfc/rfc8441.html#section-4
-             *
-             * "Plain CONNECT" utilizes the `:authority' pseudo-header as
-             * the connection target.
-             * The "Extended CONNECT" uses the pseudo-headers
-             * in the same way as other HTTP methods.
-             */
-            if (pseudo_headers.protocol == NULL) {
-                /* This is the plain CONNECT method
-                 * https://www.rfc-editor.org/rfc/rfc7231#section-4.3.6
-                 *
-                 * Pseudo-header semantics:
-                 * `:method' contains "CONNECT"
-                 * `:authority' contains the target host and port
-                 * `:scheme' and `:path' MUST be empty
-                 */
-                 authority_contains_target = true;
-            } else {
+        if (!PINFO_FD_VISITED(pinfo)) {
+            if (http3_stream->is_connect && pseudo_headers.protocol) {
                 http3_stream->protocol = wmem_strdup(wmem_file_scope(), pseudo_headers.protocol);
                 http3_stream->next_handle = http_upgrade_dissector(http3_stream->protocol);
                 http3_stream->upgrade_info = wmem_new0(wmem_file_scope(), http_upgrade_info_t);
                 http3_stream->upgrade_info->server_port = pinfo->destport;
                 http3_stream->upgrade_info->http_version = 3;
                 http3_stream->upgrade_info->get_header_value = http3_get_header_value;
+                /*
+                 * WebTransport (draft-ietf-webtrans-http3) and MASQUE
+                 * (RFC 9298, RFC 9484, connect-ethernet) use the Capsule
+                 * Protocol whether or not Capsule-Protocol is sent.
+                 */
+                if (strcmp(http3_stream->protocol, "webtransport") == 0 ||
+                    strcmp(http3_stream->protocol, "webtransport-h3") == 0 ||
+                    strcmp(http3_stream->protocol, "connect-udp") == 0 ||
+                    strcmp(http3_stream->protocol, "connect-ip") == 0 ||
+                    strcmp(http3_stream->protocol, "connect-ethernet") == 0) {
+                    http3_stream->capsule_protocol = true;
+                }
             }
         }
 
-        if (authority_contains_target) {
-            /* Both plain CONNECT and CONNECT-UDP use only the `:authority' header.
-             */
-            uri = wmem_strdup(pinfo->pool, pseudo_headers.authority);
-        } else {
-            /* The Extended CONNECT uses the standard URL construction
-             */
-            uri = wmem_strdup_printf(pinfo->pool, "%s://%s%s",
-                pseudo_headers.scheme, pseudo_headers.authority, pseudo_headers.path);
-        }
-
+        /* HTTP/1.1 and HTTP/2 only add the method and path here */
+        uri = http3_get_request_full_uri(pinfo, http3_stream);
         col_append_sep_fstr(pinfo->cinfo, COL_INFO, ": ", "%s %s",
-            pseudo_headers.method, uri);
-        ti_url = proto_tree_add_string(tree, hf_http3_header_request_full_uri, tvb, 0, 0, uri);
-        proto_item_set_url(ti_url);
-        proto_item_set_generated(ti_url);
+            pseudo_headers.method, uri ? uri : (pseudo_headers.path ? pseudo_headers.path : ""));
     } else if (pseudo_headers.status != NULL) {
         DISSECTOR_ASSERT(pseudo_headers.reason_phrase); /* Must be filled together with `:status' */
         /* append the status code and the reason phrase (for example, HEADERS: 200 OK) */
@@ -1394,6 +1701,7 @@ http3_session_lookup_or_create(packet_info *pinfo)
     return http3_session;
 }
 
+#ifdef HAVE_NGHTTP3
 
 static conversation_t *
 http3_find_inner_conversation(packet_info *pinfo, quic_stream_info *stream_info, http3_stream_info_t *http3_stream, void **ctx)
@@ -1450,24 +1758,340 @@ http3_reset_inner_conversation(packet_info *pinfo, void *ctx)
     }
 }
 
+enum body_decompression {
+    BODY_DECOMPRESSION_NONE,
+    BODY_DECOMPRESSION_ZLIB,
+    BODY_DECOMPRESSION_BROTLI,
+    BODY_DECOMPRESSION_ZSTD,
+    BODY_DECOMPRESSION_FAIL
+};
+
+static enum body_decompression
+get_body_decompression_info(packet_info *pinfo)
+{
+    const char *content_encoding = http3_get_header_value(pinfo, HTTP3_HEADER_NAME_CONTENT_ENCODING, false);
+    const char *status = http3_get_header_value(pinfo, HTTP3_HEADER_NAME_STATUS, false);
+    if (content_encoding == NULL) {
+        return BODY_DECOMPRESSION_NONE;
+    }
+    if (!http3_decompress_body || g_strcmp0(status, HTTP3_HEADER_STATUS_PARTIAL_CONTENT) == 0) {
+        return BODY_DECOMPRESSION_FAIL;
+    }
+#ifdef USE_ZLIB_OR_ZLIBNG
+    if (strncmp(content_encoding, "gzip", 4) == 0 || strncmp(content_encoding, "deflate", 7) == 0) {
+        return BODY_DECOMPRESSION_ZLIB;
+    }
+#endif
+#ifdef HAVE_BROTLI
+    if (strncmp(content_encoding, "br", 2) == 0) {
+        return BODY_DECOMPRESSION_BROTLI;
+    }
+#endif
+#ifdef HAVE_ZSTD
+    if (strncmp(content_encoding, "zstd", 4) == 0) {
+        return BODY_DECOMPRESSION_ZSTD;
+    }
+#endif
+
+    return BODY_DECOMPRESSION_FAIL;
+}
+
+static void
+dissect_http3_body_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *body_tree, http3_stream_info_t *http3_stream, bool decompression_success)
+{
+    unsigned length = tvb_reported_length(tvb);
+    http_eo_t *eo_info;
+    const char *content_type = http3_get_header_value(pinfo, HTTP3_HEADER_NAME_CONTENT_TYPE, false);
+
+    proto_tree_add_item(body_tree, hf_http3_data, tvb, 0, length, ENC_NA);
+
+    if (have_tap_listener(http3_follow_tap)) {
+        quic_follow_tap_data_t *follow_data = wmem_new0(pinfo->pool, quic_follow_tap_data_t);
+
+        follow_data->tvb = tvb;
+        follow_data->stream_id = http3_stream->id;
+        follow_data->from_server = http3_stream->direction;
+
+        tap_queue_packet(http3_follow_tap, pinfo, follow_data);
+    }
+
+    if (have_tap_listener(http_eo_tap)) {
+        eo_info = wmem_new0(pinfo->pool, http_eo_t);
+
+        eo_info->filename = http3_stream->pseudo_headers.path;
+        eo_info->hostname = http3_stream->pseudo_headers.authority;
+        eo_info->content_type = content_type;
+        eo_info->payload = tvb;
+
+        tap_queue_packet(http_eo_tap, pinfo, eo_info);
+    }
+
+    /* If we couldn't, or wouldn't, decompress the data, stop here. */
+    if (!decompression_success)
+        return;
+
+    if (content_type != NULL) {
+        const char *semicolon = ws_strchrnul(content_type, ';');
+        char *media_type = wmem_ascii_strdown(pinfo->pool, content_type, semicolon - content_type);
+        char *media_type_parameters = NULL;
+        while (*semicolon && *semicolon == ';' && g_ascii_isspace(*semicolon)) {
+            ++semicolon;
+        }
+        if (*semicolon) {
+            media_type_parameters = wmem_strdup(pinfo->pool, semicolon);
+        }
+        media_content_info_t media_type_metadata = { MEDIA_CONTAINER_HTTP_OTHERS, media_type_parameters, NULL, NULL};
+        if (!dissector_try_string_with_data(media_type_dissector_table, media_type,
+            tvb, pinfo, proto_tree_get_root(body_tree), true, &media_type_metadata)) {
+
+            const char *saved_match_string = pinfo->match_string;
+            pinfo->match_string = media_type;
+            call_dissector_with_data(media_handle, tvb, pinfo, proto_tree_get_root(body_tree), &media_type_metadata);
+            pinfo->match_string = saved_match_string;
+        }
+    }
+}
+
+static void
+dissect_http3_data_full_body(tvbuff_t *tvb, packet_info *pinfo, proto_tree *http3_tree, http3_stream_info_t *http3_stream)
+{
+    unsigned datalen = tvb_reported_length(tvb);
+    proto_tree *body_tree = http3_tree;
+    tvbuff_t *next_tvb = tvb;
+
+    const char *content_encoding = http3_get_header_value(pinfo, HTTP3_HEADER_NAME_CONTENT_ENCODING, false);
+    enum body_decompression decompression = get_body_decompression_info(pinfo);
+    bool decompression_success = true;
+
+    if (decompression != BODY_DECOMPRESSION_NONE) {
+        proto_item *compressed_ti = NULL;
+
+        tvbuff_t *decompressed_tvb = NULL;
+        switch (decompression) {
+        case BODY_DECOMPRESSION_ZLIB:
+            decompressed_tvb = tvb_child_uncompress_zlib(tvb, tvb, 0, datalen);
+            break;
+        case BODY_DECOMPRESSION_BROTLI:
+            decompressed_tvb = tvb_child_uncompress_brotli(tvb, tvb, 0, datalen);
+            break;
+        case BODY_DECOMPRESSION_ZSTD:
+            decompressed_tvb = tvb_child_uncompress_zstd(tvb, tvb, 0, datalen);
+            break;
+        default:
+            break;
+        }
+
+        compressed_ti = proto_tree_add_none_format(http3_tree,
+            hf_http3_encoded_entity, tvb, 0, datalen,
+            "Content-encoded entity body (%s): %u bytes",
+            content_encoding == NULL ? "unknown" : content_encoding, datalen);
+
+        if (decompressed_tvb) {
+            unsigned decompressed_length = tvb_reported_length(decompressed_tvb);
+            add_new_data_source(pinfo, decompressed_tvb, "Decompressed entity body");
+
+            proto_item_append_text(compressed_ti, " -> %u bytes", decompressed_length);
+            body_tree = proto_item_add_subtree(compressed_ti, ett_http3_encoded_entity);
+            next_tvb = decompressed_tvb;
+        } else {
+            expert_add_info(pinfo, compressed_ti, &ei_http3_body_decompression_failed);
+            decompression_success = false;
+        }
+    }
+
+    dissect_http3_body_data(next_tvb, pinfo, body_tree, http3_stream, decompression_success);
+}
+
+static void
+dissect_http3_data_partial_body(tvbuff_t *tvb, packet_info *pinfo, proto_tree *http3_tree, quic_stream_info *stream_info, http3_stream_info_t *http3_stream)
+{
+    unsigned length;
+    void    *saved_ctx = NULL;
+
+    if (http3_stream->is_connect) {
+        /* Part of a tunneled CONNECT method. */
+        proto_item_append_text(http3_tree, " (tunneled data)");
+    } else {
+        /* Not part of CONNECT, frame that should be reassembled later. */
+        proto_item_append_text(http3_tree, " (partial entity body)");
+    }
+
+    length = tvb_reported_length(tvb);
+    /* Adding this seems redundant with http3.frame_payload. */
+    proto_tree_add_item(http3_tree, hf_http3_data, tvb, 0, length, ENC_NA);
+
+    if (http3_stream->next_handle) {
+        /* Extended CONNECT */
+        /* inner_conv = */ http3_find_inner_conversation(pinfo, stream_info, http3_stream, &saved_ctx);
+        http3_stream->upgrade_info->from_server = http3_stream->direction;
+        call_dissector_only(http3_stream->next_handle, tvb, pinfo, proto_tree_get_root(http3_tree), http3_stream->upgrade_info);
+        http3_reset_inner_conversation(pinfo, saved_ctx);
+    }
+}
+
+static bool
+should_attempt_to_reassemble_data_content(http3_stream_info_t *http3_stream)
+{
+    /* If this data frame is part of a CONNECT tunnel, don't try to reassemble.
+     * XXX - This is what HTTP/2 does, but perhaps CONNECT data should also
+     * use the streaming reassembly mode, once that is implemented.
+     */
+    if (http3_stream->is_connect) {
+        return false;
+    }
+
+    return true;
+}
+
+static tvbuff_t*
+reassemble_http3_data_into_full_content(tvbuff_t *tvb, packet_info *pinfo, proto_tree *http3_tree, unsigned offset, quic_stream_info *stream_info, http3_stream_info_t *http3_stream, bool fin)
+{
+    if (!should_attempt_to_reassemble_data_content(http3_stream)) {
+        return NULL;
+    }
+
+    fragment_head *head = NULL;
+    unsigned remaining = tvb_captured_length_remaining(tvb, offset);
+    unsigned content_length;
+    bool content_length_set = false;
+
+    /* We can re-use the QUIC reassembly functions; we only have one body
+     * reassembly per request/response (since we only reassemble at FIN
+     * or when reaching the content-length), so the QUIC stream_info
+     * has all the necessary information to make the reassembly unique. */
+
+    /* Are we starting the body defragmentation? */
+    if (!PINFO_FD_VISITED(pinfo) && !fragment_get(&http3_body_reassembly_table, pinfo, 0, stream_info)) {
+        /* If so, do we know the content length */
+        const char *content_length_str = http3_get_header_value(pinfo, HTTP3_HEADER_NAME_CONTENT_LENGTH, false);
+        if (content_length_str && ws_strtou(content_length_str, NULL, &content_length)) {
+            content_length_set = true;
+            /* Is this DATA frame the entire content-length? */
+            if (remaining == content_length) {
+                /* Yes; there are no more DATA frames. If FIN isn't set, that
+                 * is because a later QUIC frame with no DATA will have FIN.
+                 * Let's go ahead and desegment now. The reassembly head isn't
+                 * created, so we can't use fragment_set_tot_len, which will
+                 * handle this in the other cases.
+                 *
+                 * XXX - Would it be simpler to have something like
+                 * fragment_start_seq_check?
+                 */
+                fin = true;
+            }
+        }
+    }
+
+    /* We might want a fragment_add_next instead of fragment_add_check_next so
+     * that we can get reassembly errors when the segment is too long instead
+     * of creating a new reassembly. */
+    head = fragment_add_check_next(&http3_body_reassembly_table, tvb, offset, pinfo, 0, stream_info, remaining, !fin);
+    if (content_length_set) {
+        fragment_set_tot_len(&http3_body_reassembly_table, pinfo, 0, stream_info, content_length);
+    }
+
+    if (head) {
+        if (!PINFO_FD_VISITED(pinfo)) {
+            /* XXX - Remember that we dissected via DATA frames so we don't need
+             * to dissect at FIN in a non-DATA frame, e.g. HEADERS or GREASE. */
+        }
+        /* The Info column information is less useful when dissected in the
+         * same capture file frame, even in a different HTTP/3 DATA frame. */
+        if (pinfo->num != head->reassembled_in) {
+            col_append_frame_number(pinfo, COL_INFO, " [HTTP/3 reassembled in #%u]",
+                head->reassembled_in);
+        }
+        /* This should work now (layer numbers are more stable), but check
+         * to see if we need to do what HTTP/2 does. */
+        return process_reassembled_data(tvb, offset, pinfo, "Reassembled body",
+            head, &http3_body_fragment_items, NULL, http3_tree);
+
+#if 0
+        proto_tree_add_uint(http3_tree, hf_http3_body_reassembled_in, tvb, 0,
+            0, head->reassembled_in);
+#endif
+    }
+
+    return NULL;
+}
+
 static int
 dissect_http3_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *http3_tree, unsigned offset _U_,
-                   quic_stream_info *stream_info, http3_stream_info_t *http3_stream)
+                   quic_stream_info *stream_info, http3_stream_info_t *http3_stream, bool fin)
 {
-    void                *saved_ctx = NULL;
-    int                 remaining;
-    conversation_t      *inner_conv _U_;
-    proto_item          *ti_data _U_;
+    /* Padding is not defined in HTTP/3 DATA Frames
+     * https://www.rfc-editor.org/rfc/rfc9114.html#name-comparison-of-http-2-and-ht
+     */
 
-    remaining = tvb_reported_length(tvb);
-    inner_conv = http3_find_inner_conversation(pinfo, stream_info, http3_stream, &saved_ctx);
-    ti_data    = proto_tree_add_item(http3_tree, hf_http3_data, tvb, offset, remaining, ENC_NA);
-    if (http3_stream->next_handle) {
-        http3_stream->upgrade_info->from_server = http3_stream->direction;
-        call_dissector_only(http3_stream->next_handle, tvb_new_subset_remaining(tvb, offset), pinfo, proto_tree_get_parent_tree(proto_tree_get_parent_tree(proto_tree_get_parent_tree(http3_tree))), http3_stream->upgrade_info);
+    /* XXX - HTTP/2 supports fake headers for a stream here */
+
+    /* "Because some messages are large or unbounded, endpoints SHOULD begin
+     * processing partial HTTP messages once enough of the message has been
+     * received to make progress."
+     * https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1-14
+     * Not all possible media type subdissectors support defragmentation via
+     * setting desegment_offset and desegment_len in pinfo, and the necessary
+     * hooks are not in this dissector. For now, just reassemble everything
+     * into the full content.
+     *
+     * XXX - Cf. what the HTTP/2 dissector does for the streaming reassembly
+     * mode.
+     */
+
+    tvbuff_t *data_tvb = reassemble_http3_data_into_full_content(tvb, pinfo, http3_tree, offset, stream_info, http3_stream, fin);
+    if (data_tvb) {
+        dissect_http3_data_full_body(data_tvb, pinfo, http3_tree, http3_stream);
+    } else {
+        dissect_http3_data_partial_body(tvb, pinfo, http3_tree, stream_info, http3_stream);
     }
-    http3_reset_inner_conversation(pinfo, saved_ctx);
 
+    return tvb_reported_length(tvb);
+}
+#else
+static int
+dissect_http3_data(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *http3_tree, unsigned offset _U_,
+                   quic_stream_info *stream_info _U_, http3_stream_info_t *http3_stream _U_, bool fin _U_)
+{
+    unsigned length = tvb_reported_length(tvb);
+    /* Adding this seems redundant with http3.frame_payload. */
+    proto_tree_add_item(http3_tree, hf_http3_data, tvb, 0, length, ENC_NA);
+
+    return length;
+}
+#endif /* HAVE_NGHTTP3 */
+
+static unsigned
+#ifdef HAVE_NGHTTP3
+dissect_http3_headers(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned tvb_offset, unsigned offset,
+                      quic_stream_info *stream_info, http3_stream_info_t *http3_stream)
+#else
+dissect_http3_headers(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree _U_, unsigned tvb_offset _U_, unsigned offset _U_,
+                      quic_stream_info *stream_info _U_, http3_stream_info_t *http3_stream)
+#endif
+{
+    if (http3_stream->direction == FROM_CLIENT_TO_SERVER) {
+        if (http3_stream->request_frame_num == 0) {
+            http3_stream->request_frame_num = pinfo->num;
+            http3_stream->request_ts = pinfo->abs_ts;
+        }
+    } else {
+        if (http3_stream->response_frame_num == 0) {
+            http3_stream->response_frame_num = pinfo->num;
+        }
+    }
+#ifdef HAVE_NGHTTP3
+    decode_http3_headers(tvb, pinfo, tree, tvb_offset, offset, stream_info, http3_stream);
+#else
+    if (have_tap_listener(http3_follow_tap)) {
+        quic_follow_tap_data_t *follow_data = wmem_new0(pinfo->pool, quic_follow_tap_data_t);
+
+        follow_data->tvb = tvb;
+        follow_data->stream_id = http3_stream->id;
+        follow_data->from_server = stream_info->from_server;
+
+        tap_queue_packet(http3_follow_tap, pinfo, follow_data);
+    }
+#endif
     return tvb_reported_length(tvb);
 }
 
@@ -1476,7 +2100,7 @@ static int
 dissect_http3_settings(tvbuff_t *tvb, packet_info *pinfo, proto_tree *http3_tree, unsigned offset)
 {
     uint64_t    settingsid, value;
-    int         lenvar;
+    unsigned    lenvar;
     proto_item  *ti_settings, *pi;
     proto_tree  *settings_tree;
 
@@ -1549,37 +2173,204 @@ dissect_http3_settings(tvbuff_t *tvb, packet_info *pinfo, proto_tree *http3_tree
  */
 static int
 dissect_http3_priority_update(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *http3_tree, unsigned offset,
-                              uint64_t frame_length)
+                              http3_stream_info_t *http3_stream)
 {
-    uint64_t priority_field_value_len;
-    int     lenvar;
+    uint64_t element_id;
+    unsigned priority_field_value_len;
+    unsigned lenvar;
 
     proto_tree_add_item_ret_varint(http3_tree, hf_http3_priority_update_element_id, tvb, offset, -1, ENC_VARINT_QUIC,
-                                   NULL, &lenvar);
+                                   &element_id, &lenvar);
     offset += lenvar;
-    priority_field_value_len = frame_length - lenvar;
+    priority_field_value_len = tvb_reported_length_remaining(tvb, offset);
 
-    proto_tree_add_item(http3_tree, hf_http3_priority_update_field_value, tvb, offset, (int)priority_field_value_len,
+    proto_tree_add_item(http3_tree, hf_http3_priority_update_field_value, tvb, offset, priority_field_value_len,
                         ENC_ASCII);
-    offset += (int)priority_field_value_len;
+
+    if (have_tap_listener(http3_follow_tap)) {
+        quic_follow_tap_data_t *follow_data = wmem_new0(pinfo->pool, quic_follow_tap_data_t);
+
+        wmem_strbuf_t *priority_buf = wmem_strbuf_new(pinfo->pool, "priority: ");
+        tvbuff_t *priority_tvb = tvb_new_composite();
+        tvb_composite_append(priority_tvb,
+                             tvb_new_child_real_data(tvb,
+                                (const uint8_t*)wmem_strbuf_get_str(priority_buf),
+                                (unsigned)wmem_strbuf_get_len(priority_buf),
+                                (unsigned)wmem_strbuf_get_len(priority_buf)));
+        tvb_composite_append(priority_tvb, tvb_new_subset_length(tvb, offset, priority_field_value_len));
+        priority_buf = wmem_strbuf_create(pinfo->pool);
+        wmem_strbuf_append_printf(priority_buf, " [Prioritized Element ID %" PRIu64 "]\n", element_id);
+        tvb_composite_append(priority_tvb,
+                             tvb_new_child_real_data(tvb,
+                                (const uint8_t*)wmem_strbuf_get_str(priority_buf),
+                                (unsigned)wmem_strbuf_get_len(priority_buf),
+                                (unsigned)wmem_strbuf_get_len(priority_buf)));
+        tvb_composite_finalize(priority_tvb);
+        follow_data->tvb = priority_tvb;
+        follow_data->stream_id = http3_stream->id;
+        follow_data->from_server = http3_stream->direction;
+
+        tap_queue_packet(http3_follow_tap, pinfo, follow_data);
+    }
+
+    offset += priority_field_value_len;
 
     return offset;
+}
+
+/* The request stream with the given ID, if HTTP/3 has seen it. */
+static http3_stream_info_t *
+http3_lookup_request_stream(packet_info *pinfo, struct quic_info_data *quic_info, uint64_t stream_id)
+{
+    quic_stream_info request = {
+        .stream_id = stream_id,
+        .quic_info = quic_info,
+        .from_server = false,   /* Both directions share the client's state. */
+    };
+
+    if (QUIC_STREAM_TYPE(stream_id) != QUIC_STREAM_CLIENT_BIDI) {
+        return NULL;
+    }
+    return (http3_stream_info_t *)quic_stream_get_proto_data(pinfo, &request);
+}
+
+/*
+ * The WebTransport application protocol of a session: the server's
+ * WT-Protocol, or else the only protocol the client offered.
+ */
+static const char *
+http3_wt_session_protocol(const http3_stream_info_t *session)
+{
+    if (session == NULL) {
+        return NULL;
+    }
+    if (session->wt_protocol) {
+        return session->wt_protocol;
+    }
+    return session->wt_offered_count == 1 ? session->wt_offered : NULL;
+}
+
+static void
+http3_dissect_capsules(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
+                       quic_stream_info *stream_info, http3_stream_info_t *http3_stream)
+{
+    http_capsule_info_t info = {
+        .protocol = http3_stream->protocol,
+        .from_server = stream_info->from_server,
+    };
+    const char *wt_protocol = http3_wt_session_protocol(http3_stream);
+
+    /* A DATAGRAM capsule carries what an HTTP Datagram would (RFC 9297). */
+    if (wt_protocol) {
+        info.datagram_handle = dissector_get_string_handle(http3_wt_protocol_datagram_table,
+                                                           wt_protocol);
+    }
+    call_dissector_with_data(http3_capsule_handle, tvb, pinfo, tree, &info);
+}
+
+/*
+ * Hand the application data of a WebTransport stream, from offset on, to the
+ * session's application protocol. The subdissector sees stream offsets that
+ * start at its own data, and keeps its stream state apart from HTTP/3's.
+ */
+static void
+http3_dissect_wt_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                      quic_stream_info *stream_info, http3_stream_info_t *http3_stream)
+{
+    http3_stream_info_t *session;
+    const char          *protocol;
+    proto_item          *ti;
+    tvbuff_t            *next_tvb;
+    quic_stream_info     wt_info;
+    bool                 from_opener;
+
+    session = http3_lookup_request_stream(pinfo, stream_info->quic_info, http3_stream->wt_session_id);
+    protocol = http3_wt_session_protocol(session);
+    if (protocol) {
+        ti = proto_tree_add_string(tree, hf_http3_wt_protocol, tvb, offset, 0, protocol);
+        proto_item_set_generated(ti);
+    }
+    if (tvb_reported_length_remaining(tvb, offset) <= 0) {
+        return;
+    }
+
+    next_tvb = tvb_new_subset_remaining(tvb, offset);
+    from_opener = stream_info->from_server == http3_stream->wt_opener_is_server;
+    wt_info = *stream_info;
+    wt_info.offset = stream_info->offset + offset -
+                     (uint32_t)(from_opener ? http3_stream->wt_data_start : 0);
+    wt_info.subdissector_slots = http3_stream->wt_slots;
+
+    if (protocol) {
+        uint32_t saved_desegment_len = pinfo->desegment_len;
+        uint16_t saved_can_desegment = pinfo->can_desegment;
+        int      handled;
+
+        /*
+         * QUIC reassembles for HTTP/3, so let the application protocol ask
+         * for more stream data as if QUIC had called it directly.
+         */
+        if (pinfo->can_desegment > 0) {
+            pinfo->can_desegment = 2;
+        }
+        pinfo->desegment_len = 0;
+        handled = dissector_try_string_with_data(http3_wt_protocol_table, protocol, next_tvb,
+                                                 pinfo, proto_tree_get_root(tree), true, &wt_info);
+        pinfo->can_desegment = saved_can_desegment;
+        if (handled) {
+            if (pinfo->desegment_len) {
+                /* The subdissector's offsets are relative to its own data. */
+                pinfo->desegment_offset += offset;
+            } else {
+                pinfo->desegment_len = saved_desegment_len;
+            }
+            return;
+        }
+        pinfo->desegment_len = saved_desegment_len;
+    }
+    proto_tree_add_item(tree, hf_http3_wt_data, next_tvb, 0, -1, ENC_NA);
+}
+
+/* Session ID, at the start of a WebTransport stream after its type or signal. */
+static bool
+http3_dissect_wt_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int *offset,
+                        quic_stream_info *stream_info, http3_stream_info_t *http3_stream)
+{
+    uint64_t session_id;
+    int      lenvar;
+
+    if (!try_get_quic_varint(tvb, *offset, &session_id, &lenvar)) {
+        if (pinfo->can_desegment && !stream_info->fin) {
+            pinfo->desegment_offset = 0;
+            pinfo->desegment_len = DESEGMENT_ONE_MORE_SEGMENT;
+        }
+        return false;
+    }
+    proto_tree_add_uint64(tree, hf_http3_wt_session_id, tvb, *offset, lenvar, session_id);
+    *offset += lenvar;
+    if (!PINFO_FD_VISITED(pinfo)) {
+        http3_stream->is_wt_stream = true;
+        http3_stream->wt_session_id = session_id;
+        http3_stream->wt_opener_is_server = stream_info->from_server;
+        http3_stream->wt_data_start = stream_info->offset + (uint64_t)*offset;
+    }
+    col_append_sep_fstr(pinfo->cinfo, COL_INFO, ", ", "WebTransport (session %" PRIu64 ")",
+                        session_id);
+    return true;
 }
 
 static int
 dissect_http3_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, quic_stream_info *stream_info, http3_stream_info_t *http3_stream)
 {
     uint64_t    frame_type, frame_length;
-    int         type_length_size, lenvar, payload_length;
-    proto_item  *ti_ft, *ti_ft_type, *ti_streamid;
+    unsigned    type_length_size, lenvar, payload_length, total_length;
+    proto_item  *ti_ft, *ti_ft_type;
     proto_tree  *ft_tree;
     const char *ft_display_name;
+    bool        fin = false;
 
     ti_ft = proto_tree_add_item(tree, hf_http3_frame, tvb, offset, -1, ENC_NA);
     ft_tree = proto_item_add_subtree(ti_ft, ett_http3_frame);
-
-    ti_streamid = proto_tree_add_uint64(ft_tree, hf_http3_frame_streamid, tvb, offset, 0, http3_stream->id);
-    proto_item_set_generated(ti_streamid);
 
     ti_ft_type = proto_tree_add_item_ret_varint(ft_tree, hf_http3_frame_type, tvb, offset, -1, ENC_VARINT_QUIC, &frame_type,
                                         &lenvar);
@@ -1598,52 +2389,96 @@ dissect_http3_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int off
     offset += lenvar;
     type_length_size += lenvar;
 
-    if (frame_length >= (uint64_t)(INT32_MAX - type_length_size)) {
+    if (ckd_add(&total_length, type_length_size, frame_length)) {
         // There is no way for us to correctly handle these sizes. Most likely
         // it is garbage.
         return INT32_MAX;
     }
 
-    payload_length = (int)frame_length;
-    proto_item_set_len(ti_ft, type_length_size + payload_length);
+    proto_item_set_len(ti_ft, total_length);
+    payload_length = (unsigned)frame_length;
     if (payload_length == 0) {
         return offset;
     }
 
+    if (stream_info->fin && tvb_reported_length_remaining(tvb, offset) == frame_length) {
+        // If the QUIC stream is at FIN, then finish reassembly iff this
+        // is the last HTTP/3 frame within the QUIC STREAM frame.
+        fin = true;
+    }
     proto_tree_add_item(ft_tree, hf_http3_frame_payload, tvb, offset, payload_length, ENC_NA);
 
     switch (frame_type) {
     case HTTP3_DATA: { /* TODO: dissect Data Frame */
         tvbuff_t *next_tvb = tvb_new_subset_length(tvb, offset, payload_length);
-        dissect_http3_data(next_tvb, pinfo, ft_tree, 0, stream_info, http3_stream);
+        if (http3_stream->capsule_protocol && http3_capsule_handle) {
+            http3_dissect_capsules(next_tvb, pinfo, ft_tree, stream_info, http3_stream);
+        } else {
+            dissect_http3_data(next_tvb, pinfo, ft_tree, 0, stream_info, http3_stream, fin);
+        }
+        fin = false;
     } break;
     case HTTP3_HEADERS: {
-#ifdef HAVE_NGHTTP3
         tvbuff_t *next_tvb = tvb_new_subset_length(tvb, offset, payload_length);
-        dissect_http3_headers(next_tvb, pinfo, ft_tree, 0, offset, stream_info, http3_stream);
-#endif /* HAVE_NGHTTP3 */
+        dissect_http3_headers(next_tvb, pinfo, ft_tree, 0, 0, stream_info, http3_stream);
     } break;
-    case HTTP3_CANCEL_PUSH: /* TODO: dissect Cancel_Push Frame */
-        break;
+    case HTTP3_CANCEL_PUSH: {
+        uint64_t push_id;
+        proto_tree_add_item_ret_varint(ft_tree, hf_http3_push_id, tvb, offset, -1,
+                                       ENC_VARINT_QUIC, &push_id, NULL);
+        proto_item_append_text(ti_ft, " Push ID=%" PRIu64, push_id);
+    } break;
     case HTTP3_SETTINGS: { /* Settings Frame */
         tvbuff_t *next_tvb = tvb_new_subset_length(tvb, offset, payload_length);
         dissect_http3_settings(next_tvb, pinfo, ft_tree, 0);
     } break;
-    case HTTP3_PUSH_PROMISE: /* TODO: dissect Push_Promise_Frame */
-        break;
-    case HTTP3_GOAWAY: /* TODO: dissect Goaway Frame */
-        break;
-    case HTTP3_MAX_PUSH_ID: /* TODO: dissect Max_Push_ID Frame */
-        break;
+    case HTTP3_PUSH_PROMISE: {
+        uint64_t push_id;
+        unsigned push_id_len;
+        proto_tree_add_item_ret_varint(ft_tree, hf_http3_push_id, tvb, offset, -1,
+                                       ENC_VARINT_QUIC, &push_id, &push_id_len);
+        proto_item_append_text(ti_ft, " Push ID=%" PRIu64, push_id);
+        if (payload_length > push_id_len) {
+            tvbuff_t *next_tvb = tvb_new_subset_length(tvb, offset + push_id_len, payload_length - push_id_len);
+            dissect_http3_headers(next_tvb, pinfo, ft_tree, 0, 0, stream_info, http3_stream);
+        }
+    } break;
+    case HTTP3_GOAWAY: {
+        uint64_t stream_id;
+        proto_tree_add_item_ret_varint(ft_tree, hf_http3_stream_id, tvb, offset, -1,
+                                       ENC_VARINT_QUIC, &stream_id, NULL);
+        proto_item_append_text(ti_ft, " Stream ID=%" PRIu64, stream_id);
+    } break;
+    case HTTP3_MAX_PUSH_ID: {
+        uint64_t push_id;
+        proto_tree_add_item_ret_varint(ft_tree, hf_http3_push_id, tvb, offset, -1,
+                                       ENC_VARINT_QUIC, &push_id, NULL);
+        proto_item_append_text(ti_ft, " Push ID=%" PRIu64, push_id);
+    } break;
     case HTTP3_PRIORITY_UPDATE_REQUEST_STREAM:
         /* FALLTHROUGH */
     case HTTP3_PRIORITY_UPDATE_PUSH_STREAM: { /* Priority_Update Frame */
         tvbuff_t *next_tvb = tvb_new_subset_length(tvb, offset, payload_length);
-        dissect_http3_priority_update(next_tvb, pinfo, ft_tree, 0, frame_length);
+        dissect_http3_priority_update(next_tvb, pinfo, ft_tree, 0, http3_stream);
     } break;
-    default: /* TODO: add expert_advise */
+    default: /* TODO: add expert advice (remember to treat GREASE differently) */
         break;
     }
+
+#ifdef HAVE_NGHTTP3
+    if (fin) {
+        fragment_head *head = NULL;
+        head = fragment_end_seq_next(&http3_body_reassembly_table, pinfo, 0, stream_info);
+
+        if (head) {
+            tvbuff_t *reassembled_data = process_reassembled_data(tvb, offset, pinfo, "Reassembled body",
+                head, &http3_body_fragment_items, NULL, ft_tree);
+            if (reassembled_data)
+                dissect_http3_data_full_body(reassembled_data, pinfo, ft_tree, http3_stream);
+        }
+    }
+#endif
+
     offset += payload_length;
     return offset;
 }
@@ -1742,7 +2577,7 @@ read_qpack_prefixed_integer(tvbuff_t *tvb, unsigned offset, unsigned prefix,
 
 static int
 dissect_http3_qpack_encoder_stream(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree,
-                                   int start_offset, http3_stream_info_t *http3_stream _U_, int *picnt)
+                                   int start_offset, http3_stream_info_t *http3_stream, int *picnt)
 {
     unsigned            end_offset;     /* Sentinel offset past the buffer. */
     tvbuff_t            *decoded_tvb;   /* TVB with the result of decoding the Huffman-encoding strings */
@@ -1754,13 +2589,15 @@ dissect_http3_qpack_encoder_stream(tvbuff_t *tvb, packet_info *pinfo _U_, proto_
     icnt            = 0;
     offset          = start_offset;
     end_offset      = start_offset + tvb_captured_length_remaining(tvb, start_offset);
+    wmem_strbuf_t  *follow_buf = wmem_strbuf_create(pinfo->pool);
+    wmem_strbuf_t  *instr_buf;
 
     while (offset < end_offset && can_continue) {
         int         inst_offset;        /* Starting offset of the currently parsed instruction in the tvb */
         int         inst_len;           /* Total length of the instruction */
         unsigned    varint_len;
 
-        proto_item  *opcode_ti;
+        proto_item  *opcode_ti = NULL, *huffman_ti;
         proto_tree  *opcode_tree;
 
         inst_offset     = offset;
@@ -1821,20 +2658,25 @@ dissect_http3_qpack_encoder_stream(tvbuff_t *tvb, packet_info *pinfo _U_, proto_
                     tvb, inst_offset, inst_len, name_idx);
 
                 if (val_huffman) {
-                    proto_tree_add_item(opcode_tree, hf_http3_qpack_encoder_opcode_insert_indexed_hval,
+                    huffman_ti = proto_tree_add_item(opcode_tree, hf_http3_qpack_encoder_opcode_insert_indexed_hval,
                         tvb, val_offset, (uint32_t)val_len, ENC_NA);
                     decoded_tvb = tvb_child_uncompress_hpack_huff(tvb, val_offset, (unsigned)val_len);
                     if (decoded_tvb) {
                         add_new_data_source(pinfo, decoded_tvb, "Decoded QPACK Value");
                         proto_tree_add_item_ret_string(opcode_tree, hf_http3_qpack_encoder_opcode_insert_indexed_val,
-                             decoded_tvb,0, tvb_captured_length(decoded_tvb), ENC_NA, pinfo->pool, &val_str);
+                             decoded_tvb, 0, tvb_captured_length(decoded_tvb), ENC_NA, pinfo->pool, &val_str);
+                    } else {
+                        expert_add_info(pinfo, huffman_ti, &ei_http3_huffman_failed);
+                        val_str = (const uint8_t*)"???";
                     }
                 } else {
                     proto_tree_add_item_ret_string(opcode_tree, hf_http3_qpack_encoder_opcode_insert_indexed_val,
-                        tvb,val_offset, (uint32_t)val_len, ENC_NA, pinfo->pool, &val_str);
+                        tvb, val_offset, (uint32_t)val_len, ENC_NA, pinfo->pool, &val_str);
                 }
-                proto_item_set_text(opcode_ti, "INSERT_INDEXED[%" PRIu64 "=%s]",
-                        name_idx, val_str);
+                instr_buf = wmem_strbuf_new(pinfo->pool, "INSERT_INDEXED");
+                wmem_strbuf_append_printf(instr_buf, "[%" PRIu64 "=%s]", name_idx, val_str);
+                proto_item_set_text(opcode_ti, "%s", wmem_strbuf_get_str(instr_buf));
+                wmem_strbuf_append_printf(follow_buf, "%s\n", wmem_strbuf_finalize(instr_buf));
             } else if (opcode & QPACK_OPCODE_INSERT) {
                 unsigned        name_offset     = 0;
                 uint64_t        name_len        = 0;
@@ -1889,13 +2731,16 @@ dissect_http3_qpack_encoder_stream(tvbuff_t *tvb, packet_info *pinfo _U_, proto_
                 opcode_tree = proto_item_add_subtree(opcode_ti, ett_http3_qpack_opcode);
 
                 if (name_huffman) {
-                    proto_tree_add_item(opcode_tree, hf_http3_qpack_encoder_opcode_insert_hname,
-                        tvb, name_offset,(uint32_t)name_len, ENC_NA);
+                    huffman_ti = proto_tree_add_item(opcode_tree, hf_http3_qpack_encoder_opcode_insert_hname,
+                        tvb, name_offset, (uint32_t)name_len, ENC_NA);
                     decoded_tvb = tvb_child_uncompress_hpack_huff(tvb, name_offset, (unsigned)name_len);
                     if (decoded_tvb) {
                         add_new_data_source(pinfo, decoded_tvb, "Decoded QPACK Name");
                         proto_tree_add_item_ret_string(opcode_tree, hf_http3_qpack_encoder_opcode_insert_name,
                              decoded_tvb, 0, tvb_captured_length(decoded_tvb), ENC_NA, pinfo->pool, &name_str);
+                    } else {
+                        expert_add_info(pinfo, huffman_ti, &ei_http3_huffman_failed);
+                        name_str = (const uint8_t*)"???";
                     }
                 } else {
                     proto_tree_add_item_ret_string(opcode_tree, hf_http3_qpack_encoder_opcode_insert_name,
@@ -1903,20 +2748,26 @@ dissect_http3_qpack_encoder_stream(tvbuff_t *tvb, packet_info *pinfo _U_, proto_
                 }
 
                 if (val_huffman) {
-                    proto_tree_add_item(opcode_tree, hf_http3_qpack_encoder_opcode_insert_hval,
+                    huffman_ti = proto_tree_add_item(opcode_tree, hf_http3_qpack_encoder_opcode_insert_hval,
                         tvb, val_offset,(uint32_t)val_len, ENC_NA);
                     decoded_tvb = tvb_child_uncompress_hpack_huff(tvb, val_offset, (unsigned)val_len);
                     if (decoded_tvb) {
                         add_new_data_source(pinfo, decoded_tvb, "Decoded QPACK Value");
                         proto_tree_add_item_ret_string(opcode_tree, hf_http3_qpack_encoder_opcode_insert_val,
                              decoded_tvb, 0, tvb_captured_length(decoded_tvb), ENC_NA, pinfo->pool, &val_str);
+                    } else {
+                        expert_add_info(pinfo, huffman_ti, &ei_http3_huffman_failed);
+                        val_str = (const uint8_t*)"???";
                     }
                 } else {
                     proto_tree_add_item_ret_string(opcode_tree, hf_http3_qpack_encoder_opcode_insert_val,
                         tvb, val_offset,(uint32_t)val_len, ENC_NA, pinfo->pool, &val_str);
                 }
 
-                proto_item_set_text(opcode_ti, "INSERT[%s=%s]", name_str, val_str);
+                instr_buf = wmem_strbuf_new(pinfo->pool, "INSERT");
+                wmem_strbuf_append_printf(instr_buf, "[%s=%s]", name_str, val_str);
+                proto_item_set_text(opcode_ti, "%s", wmem_strbuf_get_str(instr_buf));
+                wmem_strbuf_append_printf(follow_buf, "%s\n", wmem_strbuf_finalize(instr_buf));
             } else if (opcode & QPACK_OPCODE_SET_DTABLE_CAP) {
                 uint64_t dynamic_capacity = 0;
 
@@ -1945,7 +2796,10 @@ dissect_http3_qpack_encoder_stream(tvbuff_t *tvb, packet_info *pinfo _U_, proto_
                 proto_tree_add_uint64(opcode_tree, hf_http3_qpack_encoder_opcode_dtable_cap_val,
                     tvb, inst_offset, inst_len,dynamic_capacity);
 
-                proto_item_set_text(opcode_ti, "DTABLE_CAP[%" PRIu64 "]", dynamic_capacity);
+                instr_buf = wmem_strbuf_new(pinfo->pool, "DTABLE_CAP");
+                wmem_strbuf_append_printf(instr_buf, "[%" PRIu64 "]", dynamic_capacity);
+                proto_item_set_text(opcode_ti, "%s", wmem_strbuf_get_str(instr_buf));
+                wmem_strbuf_append_printf(follow_buf, "%s\n", wmem_strbuf_finalize(instr_buf));
             } else if (opcode == QPACK_OPCODE_DUPLICATE) {
                 uint64_t duplicate_of = 0;
 
@@ -1970,6 +2824,11 @@ dissect_http3_qpack_encoder_stream(tvbuff_t *tvb, packet_info *pinfo _U_, proto_
                 /* Add the protocol tree items */
                 proto_tree_add_item(tree, hf_http3_qpack_encoder_opcode_duplicate,
                         tvb, inst_offset, inst_len, ENC_NA);
+
+                instr_buf = wmem_strbuf_new(pinfo->pool, "DUPLICATE");
+                wmem_strbuf_append_printf(instr_buf, "[%" PRIu64 "]", duplicate_of);
+                proto_item_set_text(opcode_ti, "%s", wmem_strbuf_get_str(instr_buf));
+                wmem_strbuf_append_printf(follow_buf, "%s\n", wmem_strbuf_finalize(instr_buf));
             } else {
                 ws_debug("Opcode=%" PRIu8 ": UNKNOWN", opcode);
                 can_continue = false;
@@ -1996,6 +2855,19 @@ dissect_http3_qpack_encoder_stream(tvbuff_t *tvb, packet_info *pinfo _U_, proto_
             can_continue = false;
         }
         ENDTRY;
+    }
+
+    if (icnt && have_tap_listener(http3_follow_tap)) {
+        quic_follow_tap_data_t *follow_data = wmem_new0(pinfo->pool, quic_follow_tap_data_t);
+
+        follow_data->tvb = tvb_new_child_real_data(tvb,
+            (const uint8_t*)wmem_strbuf_get_str(follow_buf),
+            (unsigned)wmem_strbuf_get_len(follow_buf),
+            (unsigned)wmem_strbuf_get_len(follow_buf));
+        follow_data->stream_id = http3_stream->id;
+        follow_data->from_server = http3_stream->direction;
+
+        tap_queue_packet(http3_follow_tap, pinfo, follow_data);
     }
 
     *picnt = icnt;
@@ -2106,7 +2978,7 @@ dissect_http3_qpack_enc(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int
 
 static int
 dissect_http3_qpack_decoder_stream(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree,
-                                   int start_offset, http3_stream_info_t *http3_stream _U_, int *picnt)
+                                   int start_offset, http3_stream_info_t *http3_stream, int *picnt)
 {
     unsigned            end_offset;     /* Sentinel offset past the buffer. */
     volatile bool       can_continue;   /* Flag to indicate that we can parse the next QPACK instruction */
@@ -2117,6 +2989,9 @@ dissect_http3_qpack_decoder_stream(tvbuff_t *tvb, packet_info *pinfo _U_, proto_
     icnt            = 0;
     offset          = start_offset;
     end_offset      = start_offset + tvb_captured_length_remaining(tvb, start_offset);
+
+    wmem_strbuf_t  *follow_buf = wmem_strbuf_create(pinfo->pool);
+    wmem_strbuf_t  *instr_buf;
 
     while (offset < end_offset && can_continue) {
         int         inst_offset;        /* Starting offset of the currently parsed instruction in the tvb */
@@ -2129,105 +3004,127 @@ dissect_http3_qpack_decoder_stream(tvbuff_t *tvb, packet_info *pinfo _U_, proto_
         TRY {
             uint8_t opcode;             /* The instruction opcode */
             unsigned varint_len;
+            bool bad_integer = false;
 
             opcode = tvb_get_uint8(tvb, inst_offset) & QPACK_OPCODE_MASK;
 
             ws_noisy("Decoding opcode=%" PRIu8 " decoded=%d start=%d current=%d end=%d",
                 opcode, (offset - start_offset), start_offset, offset, end_offset);
 
-            if (opcode & QPACK_OPCODE_SECTION_ACK) {
-                uint64_t stream_id = 0;
+            /* A break below must not leave the TRY block, or ENDTRY
+             * would not pop the exception handler. */
+            do {
+                if (opcode & QPACK_OPCODE_SECTION_ACK) {
+                    uint64_t stream_id = 0;
 
-                /* https://datatracker.ietf.org/doc/html/rfc9204#section-4.4.1
-                 *
-                 *   0   1   2   3   4   5   6   7
-                 * +---+---+---+---+---+---+---+---+
-                 * | 1 |  Stream ID (7+)           |
-                 * +---+---------------------------+
-                 */
+                    /* https://datatracker.ietf.org/doc/html/rfc9204#section-4.4.1
+                     *
+                     *   0   1   2   3   4   5   6   7
+                     * +---+---+---+---+---+---+---+---+
+                     * | 1 |  Stream ID (7+)           |
+                     * +---+---------------------------+
+                     */
 
-                /* Read the 7-encoded name stream ID */
-                varint_len = read_qpack_prefixed_integer(tvb, offset, 7, &stream_id, NULL);
-                if (varint_len == 0) {
-                    offset = end_offset;
-                    break;
+                    /* Read the 7-encoded name stream ID */
+                    varint_len = read_qpack_prefixed_integer(tvb, offset, 7, &stream_id, NULL);
+                    if (varint_len == 0) {
+                        offset = end_offset;
+                        bad_integer = true;
+                        break;
+                    }
+                    offset       += varint_len;
+
+                    /* Update the instruction length */
+                    inst_len    = offset - inst_offset;
+
+                    /* Add the protocol tree items */
+                    opcode_ti   = proto_tree_add_item(tree, hf_http3_qpack_decoder_opcode_section_ack,
+                            tvb, inst_offset, inst_len, ENC_NA);
+                    opcode_tree = proto_item_add_subtree(opcode_ti, ett_http3_qpack_opcode);
+                    proto_tree_add_uint64(opcode_tree, hf_http3_qpack_decoder_opcode_section_ack_stream_id,
+                            tvb, inst_offset, inst_len, stream_id);
+
+                    instr_buf = wmem_strbuf_new(pinfo->pool, "SECTION_ACK");
+                    wmem_strbuf_append_printf(instr_buf, "[id=%" PRIu64 "]", stream_id);
+                    proto_item_set_text(opcode_ti, "%s", wmem_strbuf_get_str(instr_buf));
+                    wmem_strbuf_append_printf(follow_buf, "%s\n", wmem_strbuf_finalize(instr_buf));
+                } else if (opcode & QPACK_OPCODE_STREAM_CANCEL) {
+                    uint64_t stream_id      = 0;
+
+                    /* https://datatracker.ietf.org/doc/html/rfc9204#section-4.4.2
+                     *
+                     *   0   1   2   3   4   5   6   7
+                     * +---+---+---+---+---+---+---+---+
+                     * | 0 | 1 | Stream ID (6+)        |
+                     * +---+---+---+-------------------+
+                     */
+
+                    /* Read the 6-encoded name stream ID */
+                    varint_len = read_qpack_prefixed_integer(tvb, offset, 6, &stream_id, NULL);
+                    if (varint_len == 0) {
+                        offset = end_offset;
+                        bad_integer = true;
+                        break;
+                    }
+                    offset       += varint_len;
+
+                    /* Update the instruction length */
+                    inst_len  = offset - inst_offset;
+
+                    /* Add the protocol tree items */
+                    opcode_ti = proto_tree_add_item(tree, hf_http3_qpack_decoder_opcode_cancel_stream,
+                            tvb, inst_offset, inst_len, ENC_NA);
+                    opcode_tree = proto_item_add_subtree(opcode_ti, ett_http3_qpack_opcode);
+                    proto_tree_add_uint64(opcode_tree, hf_http3_qpack_decoder_opcode_cancel_stream_id,
+                            tvb, inst_offset, inst_len,stream_id);
+
+                    instr_buf = wmem_strbuf_new(pinfo->pool, "STREAM_CANCEL");
+                    wmem_strbuf_append_printf(instr_buf, "[id=%" PRIu64 "]", stream_id);
+                    proto_item_set_text(opcode_ti, "%s", wmem_strbuf_get_str(instr_buf));
+                    wmem_strbuf_append_printf(follow_buf, "%s\n", wmem_strbuf_finalize(instr_buf));
+                } else if (opcode == QPACK_OPCODE_ICNT_INCREMENT) {
+                    uint64_t icnt_inc      = 0;
+
+                    /* https://datatracker.ietf.org/doc/html/rfc9204#section-4.4.3
+                     *
+                     *   0   1   2   3   4   5   6   7
+                     * +---+---+---+---+---+---+---+---+
+                     * | 0 | 0 |  Increment (6+)       |
+                     * +---+---+-----------------------+
+                     */
+
+                    /* Read the 6-encoded instruction count increment */
+                    varint_len = read_qpack_prefixed_integer(tvb, offset, 6, &icnt_inc, NULL);
+                    if (varint_len == 0) {
+                        offset = end_offset;
+                        bad_integer = true;
+                        break;
+                    }
+                    offset       += varint_len;
+
+                    /* Update the instruction length */
+                    inst_len   = offset - inst_offset;
+                    /* Add the protocol tree items */
+
+                    opcode_ti   = proto_tree_add_item(tree, hf_http3_qpack_decoder_opcode_icnt_increment,
+                            tvb, inst_offset, inst_len, ENC_NA);
+                    opcode_tree = proto_item_add_subtree(opcode_ti, ett_http3_qpack_opcode);
+                    proto_tree_add_uint64(opcode_tree, hf_http3_qpack_decoder_opcode_icnt_increment_value,
+                            tvb, inst_offset, inst_len,icnt_inc);
+
+                    instr_buf = wmem_strbuf_new(pinfo->pool, "ICNT_INC");
+                    wmem_strbuf_append_printf(instr_buf, "[%" PRIu64 "]", icnt_inc);
+                    proto_item_set_text(opcode_ti, "%s", wmem_strbuf_get_str(instr_buf));
+                    wmem_strbuf_append_printf(follow_buf, "%s\n", wmem_strbuf_finalize(instr_buf));
+                } else {
+                    ws_debug("Opcode=%" PRIu8 ": UNKNOWN", opcode);
+                    can_continue = false;
                 }
-                offset       += varint_len;
-
-                /* Update the instruction length */
-                inst_len    = offset - inst_offset;
-
-                /* Add the protocol tree items */
-                opcode_ti   = proto_tree_add_item(tree, hf_http3_qpack_decoder_opcode_section_ack,
-                        tvb, inst_offset, inst_len, ENC_NA);
-                opcode_tree = proto_item_add_subtree(opcode_ti, ett_http3_qpack_opcode);
-                proto_tree_add_uint64(opcode_tree, hf_http3_qpack_decoder_opcode_section_ack_stream_id,
-                        tvb, inst_offset, inst_len,stream_id);
-                proto_item_set_text(opcode_ti, "SECTION_ACK[id=%" PRIu64 "]", stream_id);
-            } else if (opcode & QPACK_OPCODE_STREAM_CANCEL) {
-                uint64_t stream_id      = 0;
-
-                /* https://datatracker.ietf.org/doc/html/rfc9204#section-4.4.2
-                 *
-                 *   0   1   2   3   4   5   6   7
-                 * +---+---+---+---+---+---+---+---+
-                 * | 0 | 1 | Stream ID (6+)        |
-                 * +---+---+---+-------------------+
-                 */
-
-                /* Read the 6-encoded name stream ID */
-                varint_len = read_qpack_prefixed_integer(tvb, offset, 6, &stream_id, NULL);
-                if (varint_len == 0) {
-                    offset = end_offset;
-                    break;
-                }
-                offset       += varint_len;
-
-                /* Update the instruction length */
-                inst_len  = offset - inst_offset;
-
-                /* Add the protocol tree items */
-                opcode_ti = proto_tree_add_item(tree, hf_http3_qpack_decoder_opcode_cancel_stream,
-                        tvb, inst_offset, inst_len, ENC_NA);
-                opcode_tree = proto_item_add_subtree(opcode_ti, ett_http3_qpack_opcode);
-                proto_tree_add_uint64(opcode_tree, hf_http3_qpack_decoder_opcode_cancel_stream_id,
-                        tvb, inst_offset, inst_len,stream_id);
-                proto_item_set_text(opcode_ti, "STREAM_CANCEL[id=%" PRIu64 "]", stream_id);
-            } else if (opcode == QPACK_OPCODE_ICNT_INCREMENT) {
-                uint64_t icnt_inc      = 0;
-
-                /* https://datatracker.ietf.org/doc/html/rfc9204#section-4.4.3
-                 *
-                 *   0   1   2   3   4   5   6   7
-                 * +---+---+---+---+---+---+---+---+
-                 * | 0 | 0 |  Increment (6+)       |
-                 * +---+---+-----------------------+
-                 */
-
-                /* Read the 6-encoded instruction count increment */
-                varint_len = read_qpack_prefixed_integer(tvb, offset, 6, &icnt_inc, NULL);
-                if (varint_len == 0) {
-                    offset = end_offset;
-                    break;
-                }
-                offset       += varint_len;
-
-                /* Update the instruction length */
-                inst_len   = offset - inst_offset;
-                /* Add the protocol tree items */
-
-                opcode_ti   = proto_tree_add_item(tree, hf_http3_qpack_decoder_opcode_icnt_increment,
-                        tvb, inst_offset, inst_len, ENC_NA);
-                opcode_tree = proto_item_add_subtree(opcode_ti, ett_http3_qpack_opcode);
-                proto_tree_add_uint64(opcode_tree, hf_http3_qpack_decoder_opcode_icnt_increment_value,
-                        tvb, inst_offset, inst_len,icnt_inc);
-                proto_item_set_text(opcode_ti, "ICNT_INC[%" PRIu64 "]", icnt_inc);
-            } else {
-                ws_debug("Opcode=%" PRIu8 ": UNKNOWN", opcode);
-                can_continue = false;
-            }
+            } while (0);
             /* Increment the instruction count */
-            icnt ++;
+            if (!bad_integer) {
+                icnt ++;
+            }
         }
         CATCH(ReportedBoundsError) {
             /* We could not parse the last instruction, hence roll back `parsing_offset' . */
@@ -2237,6 +3134,19 @@ dissect_http3_qpack_decoder_stream(tvbuff_t *tvb, packet_info *pinfo _U_, proto_
             can_continue = false;
         }
         ENDTRY;
+    }
+
+    if (icnt && have_tap_listener(http3_follow_tap)) {
+        quic_follow_tap_data_t *follow_data = wmem_new0(pinfo->pool, quic_follow_tap_data_t);
+
+        follow_data->tvb = tvb_new_child_real_data(tvb,
+            (const uint8_t*)wmem_strbuf_get_str(follow_buf),
+            (unsigned)wmem_strbuf_get_len(follow_buf),
+            (unsigned)wmem_strbuf_get_len(follow_buf));
+        follow_data->stream_id = http3_stream->id;
+        follow_data->from_server = http3_stream->direction;
+
+        tap_queue_packet(http3_follow_tap, pinfo, follow_data);
     }
 
     *picnt = icnt;
@@ -2293,17 +3203,44 @@ static int
 dissect_http3_client_bidi_stream(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
                                  quic_stream_info *stream_info, http3_stream_info_t *http3_stream)
 {
-    proto_item *ti_stream;
+    proto_item *ti_stream, *ti_stream_id;
     proto_tree *stream_tree;
 
     ti_stream = proto_tree_add_item(tree, hf_http3_stream_bidi, tvb, offset, 1, ENC_NA);
     stream_tree = proto_item_add_subtree(ti_stream, ett_http3_stream_bidi);
 
+    ti_stream_id = proto_tree_add_uint64(stream_tree, hf_http3_stream_id, tvb, offset, 0, http3_stream->id);
+    proto_item_set_generated(ti_stream_id);
+
     while (tvb_reported_length_remaining(tvb, offset)) {
         if (!http3_check_frame_size(tvb, pinfo, offset)) {
-            return tvb_captured_length(tvb);
+            offset = tvb_captured_length(tvb);
+            break;
         }
         offset = dissect_http3_frame(tvb, pinfo, stream_tree, offset, stream_info, http3_stream);
+    }
+
+    const char *uri = http3_get_request_full_uri(pinfo, http3_stream);
+    if (uri) {
+        proto_item *ti_url = proto_tree_add_string(stream_tree, hf_http3_header_request_full_uri, tvb, 0, 0, uri);
+        proto_item_set_url(ti_url);
+        proto_item_set_generated(ti_url);
+    }
+
+    if (http3_stream->direction == FROM_CLIENT_TO_SERVER) {
+        if (http3_stream->response_frame_num != 0) {
+            proto_item_set_generated(proto_tree_add_uint(stream_tree, hf_http3_response_in, tvb, 0, 0, http3_stream->response_frame_num));
+        }
+    } else {
+        if (http3_stream->request_frame_num != 0) {
+            if (!nstime_is_unset(&http3_stream->request_ts)) {
+                nstime_t delta;
+
+                nstime_delta(&delta, &pinfo->abs_ts, &http3_stream->request_ts);
+                proto_item_set_generated(proto_tree_add_time(stream_tree, hf_http3_time, tvb, 0, 0, &delta));
+            }
+            proto_item_set_generated(proto_tree_add_uint(stream_tree, hf_http3_request_in, tvb, 0, 0, http3_stream->request_frame_num));
+        }
     }
 
     return offset;
@@ -2314,13 +3251,16 @@ dissect_http3_uni_stream(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, in
                          http3_stream_info_t *http3_stream)
 {
     uint64_t    stream_type;
-    int         lenvar;
-    proto_item *ti_stream, *ti_stream_type;
+    unsigned    lenvar;
+    proto_item *ti_stream, *ti_stream_id, *ti_stream_type;
     proto_tree *stream_tree;
     const char *stream_display_name;
 
     ti_stream = proto_tree_add_item(tree, hf_http3_stream_uni, tvb, offset, -1, ENC_NA);
     stream_tree = proto_item_add_subtree(ti_stream, ett_http3_stream_uni);
+
+    ti_stream_id = proto_tree_add_uint64(stream_tree, hf_http3_stream_id, tvb, offset, 0, http3_stream->id);
+    proto_item_set_generated(ti_stream_id);
 
     if (stream_info->offset == 0) {
         ti_stream_type = proto_tree_add_item_ret_varint(stream_tree, hf_http3_stream_uni_type, tvb, offset, -1, ENC_VARINT_QUIC, &stream_type,
@@ -2364,7 +3304,17 @@ dissect_http3_uni_stream(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, in
         offset = dissect_http3_qpack_dec(tvb, pinfo, stream_tree, offset, stream_info, http3_stream);
         break;
     case HTTP3_STREAM_TYPE_WEBTRANSPORT:
-        // TODO
+        /* draft-ietf-webtrans-http3, Section 4.2: Session ID, then data. */
+        if (stream_info->offset == 0) {
+            if (!http3_dissect_wt_header(tvb, pinfo, stream_tree, &offset, stream_info,
+                                         http3_stream)) {
+                return tvb_captured_length(tvb);
+            }
+        } else {
+            proto_item_set_generated(proto_tree_add_uint64(stream_tree, hf_http3_wt_session_id,
+                                                           tvb, 0, 0, http3_stream->wt_session_id));
+        }
+        http3_dissect_wt_data(tvb, pinfo, stream_tree, offset, stream_info, http3_stream);
         offset = tvb_captured_length(tvb);
         break;
     default:
@@ -2380,6 +3330,59 @@ dissect_http3_uni_stream(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, in
     }
 
     return offset;
+}
+
+/*
+ * A bidirectional stream opened with the WEBTRANSPORT_STREAM signal (0x41)
+ * and a Session ID (draft-ietf-webtrans-http3, Section 4.3). Only the opener
+ * sends the signal; the peer's data on the stream starts at offset 0.
+ */
+static bool
+http3_is_wt_bidi_stream(tvbuff_t *tvb, quic_stream_info *stream_info,
+                        http3_stream_info_t *http3_stream)
+{
+    uint64_t signal;
+    int      lenvar;
+    bool     opener_is_server = (stream_info->stream_id & 1) != 0;
+
+    if (http3_stream->is_wt_stream) {
+        return true;
+    }
+    return stream_info->offset == 0 && stream_info->from_server == opener_is_server &&
+           try_get_quic_varint(tvb, 0, &signal, &lenvar) &&
+           signal == HTTP3_WEBTRANSPORT_BISTREAM;
+}
+
+static void
+dissect_http3_wt_bidi_stream(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
+                             quic_stream_info *stream_info, http3_stream_info_t *http3_stream)
+{
+    proto_item *ti_stream;
+    proto_tree *stream_tree;
+    int         offset = 0;
+    bool        from_opener = stream_info->from_server == ((stream_info->stream_id & 1) != 0);
+
+    ti_stream = proto_tree_add_item(tree, hf_http3_stream_bidi, tvb, 0, -1, ENC_NA);
+    stream_tree = proto_item_add_subtree(ti_stream, ett_http3_stream_bidi);
+    proto_item_set_generated(proto_tree_add_uint64(stream_tree, hf_http3_stream_id, tvb, 0, 0,
+                                                   http3_stream->id));
+    proto_item_append_text(ti_stream, " (WebTransport)");
+
+    if (stream_info->offset == 0 && from_opener) {
+        unsigned lenvar;
+
+        proto_tree_add_item_ret_varint(stream_tree, hf_http3_wt_signal, tvb, 0, -1,
+                                       ENC_VARINT_QUIC, NULL, &lenvar);
+        offset += lenvar;
+        if (!http3_dissect_wt_header(tvb, pinfo, stream_tree, &offset, stream_info,
+                                     http3_stream)) {
+            return;
+        }
+    } else {
+        proto_item_set_generated(proto_tree_add_uint64(stream_tree, hf_http3_wt_session_id, tvb,
+                                                       0, 0, http3_stream->wt_session_id));
+    }
+    http3_dissect_wt_data(tvb, pinfo, stream_tree, offset, stream_info, http3_stream);
 }
 
 static proto_tree *
@@ -2410,10 +3413,41 @@ dissect_http3(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
         return 0;
     }
 
+    /* XXX - Handle implementations where QUIC signals FIN in a QUIC frame that
+     * has no HTTP/3 frames, and we don't get a Content-Length header either?
+     * Unlike HTTP/1.1, there might be nothing for QUIC itself to reassemble,
+     * since each HTTP/3 frame has a TPKT-like header with its own length.
+     * So tvb might be length 0 here. We also might want to handle the case
+     * where FIN is set but the length is too short for a frame. In that
+     * case, it is more likely that more DATA will be forthcoming, or would
+     * the QUIC stream just abruptly stop like a RESET_STREAM? For that matter,
+     * should we try to reassemble any leftover data on a RESET_STREAM? */
+
+    /*
+     * We need a single HTTP/3 stream for both directions of a bidirectional
+     * stream, kept with the direction of the endpoint that opened it.
+     */
+    bool is_bidi = QUIC_STREAM_TYPE(stream_info->stream_id) == QUIC_STREAM_CLIENT_BIDI ||
+                   QUIC_STREAM_TYPE(stream_info->stream_id) == QUIC_STREAM_SERVER_BIDI;
+    from_server = stream_info->from_server;
+    if (is_bidi) {
+        stream_info->from_server = (stream_info->stream_id & 1) != 0;
+    }
+    http3_stream = (http3_stream_info_t *)quic_stream_get_proto_data(pinfo, stream_info);
+    if (!http3_stream) {
+        http3_stream = wmem_new0(wmem_file_scope(), http3_stream_info_t);
+        nstime_set_unset(&http3_stream->request_ts);
+        quic_stream_add_proto_data(pinfo, stream_info, http3_stream);
+        http3_stream->id               = stream_info->stream_id;
+    }
+    stream_info->from_server = from_server;
+
+    bool is_wt_bidi = is_bidi && http3_is_wt_bidi_stream(tvb, stream_info, http3_stream);
+
     switch (QUIC_STREAM_TYPE(stream_info->stream_id)) {
     case QUIC_STREAM_CLIENT_BIDI:
         /* Used for HTTP requests and responses. */
-        if (!http3_check_frame_size(tvb, pinfo, offset)) {
+        if (!is_wt_bidi && !http3_check_frame_size(tvb, pinfo, offset)) {
             return tvb_captured_length(tvb);
         }
         break;
@@ -2428,28 +3462,23 @@ dissect_http3(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
 
     http3_tree = start_http3_tree(tvb, pinfo, tree);
 
-    /* We need a single HTTP/3 stream for both directions */
-    from_server = stream_info->from_server;
-    if (QUIC_STREAM_TYPE(stream_info->stream_id) == QUIC_STREAM_CLIENT_BIDI && from_server) {
-        stream_info->from_server = false;
-    }
-    http3_stream = (http3_stream_info_t *)quic_stream_get_proto_data(pinfo, stream_info);
-    if (!http3_stream) {
-        http3_stream = wmem_new0(wmem_file_scope(), http3_stream_info_t);
-        quic_stream_add_proto_data(pinfo, stream_info, http3_stream);
-        http3_stream->id               = stream_info->stream_id;
-    }
-    if (QUIC_STREAM_TYPE(stream_info->stream_id) == QUIC_STREAM_CLIENT_BIDI && from_server) {
-        stream_info->from_server = true;
-    }
-
     http3_session = http3_session_lookup_or_create(pinfo);
     http3_session->current_stream = http3_stream;
     http3_stream->direction = http3_packet_get_direction(stream_info);
 
+    uint64_t *stream_id = wmem_new(pinfo->pool, uint64_t);
+    *stream_id = http3_stream->id;
+    p_add_proto_data(pinfo->pool, pinfo, hf_http3_stream_id, 0, stream_id);
+
     // If a STREAM has unknown data, everything afterwards cannot be dissected.
     if (http3_stream->broken_from_offset && http3_stream->broken_from_offset <= stream_info->offset + offset) {
         report_unknown_stream_type(tvb, pinfo, tree, offset, stream_info, http3_stream);
+        return tvb_captured_length(tvb);
+    }
+
+    if (is_wt_bidi) {
+        /* WebTransport, on a client or server initiated stream. */
+        dissect_http3_wt_bidi_stream(tvb, pinfo, http3_tree, stream_info, http3_stream);
         return tvb_captured_length(tvb);
     }
 
@@ -2480,7 +3509,7 @@ dissect_http3_datagram(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void
     uint64_t             request_stream_id;
     proto_item         * ti;
     proto_tree         * http3_tree, * datragram_tree, * stream_id_tree;
-    int32_t              lenvar;
+    uint32_t             lenvar;
     int                  offset = 0;
 
     if (!datagram_info) {
@@ -2507,6 +3536,19 @@ dissect_http3_datagram(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void
     proto_item_set_generated(ti);
     offset += lenvar;
 
+    http3_stream_info_t *request = http3_lookup_request_stream(pinfo, datagram_info->quic_info,
+                                                               request_stream_id);
+    const char          *wt_protocol = http3_wt_session_protocol(request);
+    tvbuff_t            *payload_tvb = tvb_new_subset_remaining(tvb, offset);
+
+    if (wt_protocol) {
+        ti = proto_tree_add_string(datragram_tree, hf_http3_wt_protocol, tvb, offset, 0, wt_protocol);
+        proto_item_set_generated(ti);
+        if (dissector_try_string_with_data(http3_wt_protocol_datagram_table, wt_protocol,
+                                           payload_tvb, pinfo, tree, true, datagram_info)) {
+            return tvb_captured_length(tvb);
+        }
+    }
     proto_tree_add_item(datragram_tree, hf_http3_datagram_payload, tvb, offset, -1, ENC_NA);
 
     return tvb_captured_length(tvb);
@@ -2530,7 +3572,7 @@ register_static_headers(void)
         },
         { &hf_http3_headers_status,
           { ":status", "http3.headers.status",
-            FT_UINT16, BASE_DEC, NULL, 0x0,
+            FT_UINT16, BASE_DEC, VALS(vals_http_status_code), 0x0,
             NULL, HFILL }
         },
         { &hf_http3_headers_path,
@@ -2812,6 +3854,11 @@ proto_register_http3(void)
              FT_NONE, BASE_NONE, NULL, 0x0,
              NULL, HFILL }
         },
+        { &hf_http3_stream_id,
+          { "Stream ID", "http3.stream.id",
+            FT_UINT64, BASE_DEC, NULL, 0x0,
+            "62-bit value identical to the QUIC Stream ID", HFILL }
+        },
         { &hf_http3_push_id,
           { "Push ID", "http3.push_id",
             FT_UINT64, BASE_DEC, NULL, 0x0,
@@ -2827,11 +3874,6 @@ proto_register_http3(void)
             FT_UINT64, BASE_HEX|BASE_VAL64_STRING, VALS64(http3_frame_types), 0x0,
             "Frame Type", HFILL }
         },
-        { &hf_http3_frame_streamid,
-          { "Stream ID", "http3.frame_streamid",
-            FT_UINT64, BASE_DEC, NULL, 0x0,
-            "QUIC Stream id that this frame came in on", HFILL }
-        },
         { &hf_http3_frame_length,
           { "Length", "http3.frame_length",
             FT_UINT64, BASE_DEC, NULL, 0x0,
@@ -2843,11 +3885,89 @@ proto_register_http3(void)
             NULL, HFILL }
         },
 
+        /* Generated Fields */
+        { &hf_http3_time,
+          { "Time since request", "http3.time",
+            FT_RELATIVE_TIME, BASE_NONE, NULL, 0,
+            "Time since the request was sent", HFILL }
+        },
+        { &hf_http3_request_in,
+            { "Request in frame", "http3.request_in",
+              FT_FRAMENUM, BASE_NONE, FRAMENUM_TYPE(FT_FRAMENUM_REQUEST), 0x0,
+              "This frame is part of a response to a HTTP/3 request that began in this frame", HFILL }
+        },
+        { &hf_http3_response_in,
+            { "Response in frame", "http3.response_in",
+              FT_FRAMENUM, BASE_NONE, FRAMENUM_TYPE(FT_FRAMENUM_RESPONSE), 0x0,
+              "This frame is part of a request responded in the frame with this number", HFILL }
+        },
+
         /* Data */
         { &hf_http3_data,
           { "Data", "http3.data",
             FT_BYTES, BASE_NONE, NULL, 0x0,
             NULL, HFILL }
+        },
+        { &hf_http3_encoded_entity,
+          { "Content-encoded entity body", "http3.body.content_encoded",
+            FT_NONE, BASE_NONE, NULL, 0x0,
+            NULL, HFILL }
+        },
+        /* Body fragments */
+        { &hf_http3_body_fragments,
+            { "Body fragments", "http3.body.fragments",
+              FT_NONE, BASE_NONE, NULL, 0x0,
+              NULL, HFILL }
+        },
+        { &hf_http3_body_fragment,
+            { "Body fragment", "http3.body.fragment",
+              FT_FRAMENUM, BASE_NONE, NULL, 0x0,
+              NULL, HFILL }
+        },
+        { &hf_http3_body_fragment_overlap,
+            { "Body fragment overlap", "http3.body.fragment.overlap",
+              FT_BOOLEAN, BASE_NONE, NULL, 0x0,
+              NULL, HFILL }
+        },
+        { &hf_http3_body_fragment_overlap_conflicts,
+            { "Body fragment overlapping with conflicting data", "http3.body.fragment.overlap.conflicts",
+              FT_BOOLEAN, BASE_NONE, NULL, 0x0,
+              NULL, HFILL }
+        },
+        { &hf_http3_body_fragment_multiple_tails,
+            { "Body has multiple tail fragments", "http3.body.fragment.multiple_tails",
+              FT_BOOLEAN, BASE_NONE, NULL, 0x0,
+              NULL, HFILL }
+        },
+        { &hf_http3_body_fragment_too_long_fragment,
+            { "Body fragment too long", "http3.body.fragment.too_long_fragment",
+              FT_BOOLEAN, BASE_NONE, NULL, 0x0,
+              NULL, HFILL }
+        },
+        { &hf_http3_body_fragment_error,
+            { "Body defragment error", "http3.body.fragment.error",
+              FT_FRAMENUM, BASE_NONE, NULL, 0x0,
+              NULL, HFILL }
+        },
+        { &hf_http3_body_fragment_count,
+            { "Body fragment count", "http3.body.fragment.count",
+              FT_UINT32, BASE_DEC, NULL, 0x0,
+              NULL, HFILL }
+        },
+        { &hf_http3_body_reassembled_in,
+            { "Reassembled body in frame", "http3.body.reassembled.in",
+              FT_FRAMENUM, BASE_NONE, NULL, 0x0,
+              "Reassembled body in frame number", HFILL }
+        },
+        { &hf_http3_body_reassembled_length,
+            { "Reassembled body length", "http3.body.reassembled.length",
+               FT_UINT32, BASE_DEC, NULL, 0x0,
+              "Reassembled body in frame number", HFILL }
+        },
+        { &hf_http3_body_reassembled_data,
+            { "Reassembled body data", "http3.body.reassembled.data",
+               FT_BYTES, BASE_NONE, NULL, 0x0,
+              "Reassembled body data for multisegment PDU spanning across DATAs", HFILL }
         },
 
         /* Headers */
@@ -3104,12 +4224,35 @@ proto_register_http3(void)
               FT_BYTES, BASE_NONE, NULL, 0x0,
               NULL, HFILL }
         },
+        { &hf_http3_wt_signal,
+            { "Signal Value", "http3.webtransport.signal",
+              FT_UINT64, BASE_HEX | BASE_VAL64_STRING, VALS64(http3_frame_types), 0x0,
+              "WEBTRANSPORT_STREAM, which opens a bidirectional WebTransport stream", HFILL }
+        },
+        { &hf_http3_wt_session_id,
+            { "Session ID", "http3.webtransport.session_id",
+              FT_UINT64, BASE_DEC, NULL, 0x0,
+              "Stream ID of the extended CONNECT request that established the session", HFILL }
+        },
+        { &hf_http3_wt_protocol,
+            { "Application Protocol", "http3.webtransport.protocol",
+              FT_STRING, BASE_NONE, NULL, 0x0,
+              "WebTransport application protocol, from WT-Protocol", HFILL }
+        },
+        { &hf_http3_wt_data,
+            { "Stream Data", "http3.webtransport.data",
+              FT_BYTES, BASE_NONE, NULL, 0x0,
+              "WebTransport application data", HFILL }
+        },
     };
 
     static int *ett[] = {&ett_http3,
                           &ett_http3_stream_uni,
                           &ett_http3_stream_bidi,
                           &ett_http3_frame,
+                          &ett_http3_body_fragment,
+                          &ett_http3_body_fragments,
+                          &ett_http3_encoded_entity,
                           &ett_http3_settings,
                           &ett_http3_headers,
                           &ett_http3_headers_qpack_blocked,
@@ -3131,6 +4274,10 @@ proto_register_http3(void)
           { "http3.prefix_int.failed", PI_UNDECODED, PI_WARN,
             "Error decoding prefixed integer (too big)", EXPFILL }
         },
+        { &ei_http3_huffman_failed,
+          { "http3.huffman.failed", PI_UNDECODED, PI_WARN,
+            "Error in Huffman decoding", EXPFILL }
+        },
         { &ei_http3_header_encoded_state ,
           { "http3.expert.header.encoded_state", PI_DEBUG, PI_NOTE,
             "HTTP3 header encoded block", EXPFILL }
@@ -3148,10 +4295,18 @@ proto_register_http3(void)
             "Failed to decode HTTP3 header name/value (QPACK decoder no emission)", EXPFILL}
         },
         /* Stopping due to excessive headers is possibly PI_SECURITY
-         * (decompression bomb or other dangerous implemention). */
+         * (decompression bomb or other dangerous implementation). */
         { &ei_http3_header_size,
           { "http3.expert.header_decoding.header_size_exceeded", PI_UNDECODED, PI_WARN,
             "QPACK decompression stopped after " G_STRINGIFY(QPACK_MAX_HEADER_SIZE) " bytes", EXPFILL}
+        },
+        { &ei_http3_header_transfer_encoding,
+          { "http3.header.transfer_encoding", PI_PROTOCOL, PI_WARN,
+            "The Transfer-Encoding header field MUST NOT be used in HTTP/3", EXPFILL}
+        },
+        { &ei_http3_body_decompression_failed,
+          { "http3.body.content_encoded.failed", PI_UNDECODED, PI_WARN,
+            "Unable to decompress content-encoded entity", EXPFILL}
         },
         { &ei_http3_datagram_invalid_stream_id,
           { "http3.expert.datagram.invalid_stream_id", PI_UNDECODED, PI_WARN,
@@ -3171,15 +4326,52 @@ proto_register_http3(void)
 
     http3_handle = register_dissector("http3", dissect_http3, proto_http3);
     http3_datagram_handle = register_dissector("http3.datagram", dissect_http3_datagram, proto_http3);
+    http3_wt_protocol_table = register_dissector_table(
+        "http3.wt.protocol", "WebTransport application protocol (WT-Protocol)",
+        proto_http3, FT_STRING, STRING_CASE_SENSITIVE);
+    http3_wt_protocol_datagram_table = register_dissector_table(
+        "http3.wt.protocol.datagram", "WebTransport application protocol datagrams",
+        proto_http3, FT_STRING, STRING_CASE_SENSITIVE);
 #ifdef HAVE_NGHTTP3
     /* Fill hash table with static headers */
     register_static_headers();
+
+#if defined(HAVE_ZLIB) || defined(HAVE_ZLIBNG) || defined(HAVE_BROTLI) || defined(HAVE_ZSTD)
+    prefs_register_bool_preference(module_http3, "decompress_body",
+        "Decompress entity bodies",
+        "Whether to decompress entity bodies that are compressed "
+        "using \"Content-Encoding: \"",
+        &http3_decompress_body);
+#else
+    prefs_register_obsolete_preference(module_http3, "decompress_body");
 #endif
+
+    reassembly_table_register(&http3_body_reassembly_table,
+        &quic_reassembly_table_functions);
+#endif
+
+    http3_follow_tap = register_tap("http3_follow");
+
+    /* Just use the QUIC functions for now, since the IDs are the same.
+     * This may change once QUIC multipath is supported. */
+    register_follow_stream(proto_http3, "http3_follow", quic_follow_conv_filter, quic_follow_index_filter, udp_follow_address_filter, udp_port_to_display, follow_quic_tap_listener, get_quic_connections_count, quic_get_sub_stream_id);
 }
 
 void
 proto_reg_handoff_http3(void)
 {
+#ifdef HAVE_NGHTTP3
+    media_type_dissector_table = find_dissector_table("media_type");
+    media_handle = find_dissector_add_dependency("media", proto_http3);
+
+    register_eo_t *http_eo = get_eo_by_name("http");
+    if (http_eo) {
+        http_eo_tap = find_tap_id(get_eo_tap_listener_name(http_eo));
+    }
+#endif
+
+    http3_capsule_handle = find_dissector_add_dependency("capsule", proto_http3);
+
     dissector_add_string("quic.proto", "h3", http3_handle);
     dissector_add_string("quic.proto.datagram", "h3", http3_datagram_handle);
 }

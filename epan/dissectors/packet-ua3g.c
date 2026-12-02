@@ -1541,7 +1541,7 @@ decode_ip_device_routing(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo,
                 switch (parameter_id) {
                 case 0x00: /* Remote IP Address - Not for start listening rtp */
                 case 0x03: /* Remote IP Address Out - Not for start listening rtp */
-                    proto_tree_add_item(ua3g_param_tree, hf_ua3g_ip_device_routing_listen_rtp_parameter_ip, tvb, offset, 1, ENC_BIG_ENDIAN);
+                    proto_tree_add_item(ua3g_param_tree, hf_ua3g_ip_device_routing_listen_rtp_parameter_ip, tvb, offset, 4, ENC_BIG_ENDIAN);
                     break;
                 case 0x01: /* Remote UDP Port In - Not for start listening rtp */
                 case 0x02: /* Remote UDP Port Out - Not for start listening rtp */
@@ -2433,7 +2433,7 @@ decode_beep(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo,
                 length--;
 
                 while (length > 0) {
-                    uint8_t val;
+                    uint16_t val;
 
                     i++;
                     val = (tvb_get_uint8(tvb, offset) & 0x7F) * 10;
@@ -2465,11 +2465,10 @@ decode_beep(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo,
             }
         case 0x05:
             {
-                int i, nb_of_notes, beep_number;
+                uint8_t nb_of_notes, beep_number;
                 proto_tree* note_tree;
 
-                beep_number = tvb_get_uint8(tvb, offset);
-                proto_tree_add_item(ua3g_body_tree, hf_ua3g_beep_beep_number, tvb, offset, 1, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint8(ua3g_body_tree, hf_ua3g_beep_beep_number, tvb, offset, 1, ENC_BIG_ENDIAN, &beep_number);
                 offset++;
                 length--;
 
@@ -2478,13 +2477,12 @@ decode_beep(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo,
                 else
                     beep_number = 0xFF;
 
-                nb_of_notes = tvb_get_uint8(tvb, offset);
-                proto_tree_add_item(ua3g_body_tree, hf_ua3g_beep_number_of_notes, tvb, offset, 1, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint8(ua3g_body_tree, hf_ua3g_beep_number_of_notes, tvb, offset, 1, ENC_BIG_ENDIAN, &nb_of_notes);
                 offset++;
                 length--;
 
                 while (length > 0) {
-                    for (i = 1; i <= nb_of_notes; i++) {
+                    for (unsigned i = 1; i <= nb_of_notes; i++) {
                         note_tree = proto_tree_add_subtree_format(ua3g_body_tree, tvb, offset, 3,
                                         ett_ua3g_note, NULL, "Note %d", i);
                         proto_tree_add_uint_format(note_tree, hf_ua3g_beep_freq_sample, tvb, offset, 1, tvb_get_uint8(tvb, offset),
@@ -2539,7 +2537,7 @@ decode_sidetone(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo, unsigned of
 
     if (command == 0x01) {
         proto_tree_add_int(tree, hf_ua3g_sidetone_level, tvb, offset+1, 1,
-            (signed char)(tvb_get_uint8(tvb, offset+1) / 2));
+            (signed char)(tvb_get_uint8(tvb, offset+1)) / 2);
     }
 }
 
@@ -2621,7 +2619,7 @@ decode_feedback(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo,
 
     if (command == 0x01) {
         proto_tree_add_int(tree, hf_ua3g_feedback_level, tvb, offset, 1,
-            (signed char)(tvb_get_uint8(tvb, offset) / 2));
+            (signed char)(tvb_get_uint8(tvb, offset)) / 2);
         offset++;
         length--;
 
@@ -3720,7 +3718,7 @@ decode_unsolicited_msg(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo,
     case 0x01: /* Software Reset Acknowledge */
     case 0xFF: /* Opcode = 0x21 : Version Response */
         {
-            int link, vta_type;
+            uint8_t link, vta_type;
 
             proto_tree_add_item(ua3g_body_tree, hf_ua3g_unsolicited_msg_device_type, tvb, offset, 1, ENC_BIG_ENDIAN);
             offset++;
@@ -3736,9 +3734,7 @@ decode_unsolicited_msg(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo,
                 length--;
             }
 
-            vta_type = tvb_get_uint8(tvb, offset);
-
-            proto_tree_add_item(ua3g_body_tree, hf_ua3g_unsolicited_msg_vta_type, tvb, offset, 1, ENC_BIG_ENDIAN);
+            proto_tree_add_item_ret_uint8(ua3g_body_tree, hf_ua3g_unsolicited_msg_vta_type, tvb, offset, 1, ENC_BIG_ENDIAN, &vta_type);
             offset++;
             length--;
 
@@ -3780,8 +3776,7 @@ decode_unsolicited_msg(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo,
                 }
             default:
                 {
-                    link = tvb_get_uint8(tvb, offset);
-                    proto_tree_add_item(ua3g_body_tree, hf_ua3g_unsolicited_msg_other_information_1, tvb, offset, 1, ENC_BIG_ENDIAN);
+                    proto_tree_add_item_ret_uint8(ua3g_body_tree, hf_ua3g_unsolicited_msg_other_information_1, tvb, offset, 1, ENC_BIG_ENDIAN, &link);
                     offset++;
                     length--;
 
@@ -3950,7 +3945,7 @@ decode_key_number(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo _U_,
     if (length > 0) {
         proto_tree_add_uint_format_value(tree, hf_ua3g_key_number, tvb, offset, 1,
             tvb_get_uint8(tvb, offset), "Row %d, Column %d",
-            (tvb_get_uint8(tvb, offset) & 0xF0), (tvb_get_uint8(tvb, offset) & 0x0F));
+            (tvb_get_uint8(tvb, offset) & 0xF0) >> 4, (tvb_get_uint8(tvb, offset) & 0x0F));
     }
 }
 

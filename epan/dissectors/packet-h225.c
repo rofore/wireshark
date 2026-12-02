@@ -47,6 +47,7 @@
 #include "packet-h235.h"
 #include "packet-h245.h"
 #include "packet-h323.h"
+#include "packet-e212.h"
 #include "packet-q931.h"
 #include "packet-tls.h"
 
@@ -67,7 +68,11 @@ typedef struct _h225ras_call_t {
   nstime_t req_time;  /* arrival time of request */
   bool responded; /* true, if request has been responded */
   struct _h225ras_call_t *next_call; /* pointer to next ras request with same SequenceNumber and conversation handle */
+  struct _h225ras_call_t *tail; /* last item of the list, only valid in the first item */
 } h225ras_call_t;
+
+/* Key of the per frame proto data holding the matched RAS call */
+#define H225_RAS_CALL_PROTO_KEY 1
 
 
 /* Item of ras-request key list*/
@@ -83,7 +88,7 @@ static wmem_map_t *ras_calls[7];
 /* functions, needed using ras-request and halfcall matching*/
 static h225ras_call_t * find_h225ras_call(h225ras_call_info_key *h225ras_call_key ,int category);
 static h225ras_call_t * new_h225ras_call(h225ras_call_info_key *h225ras_call_key, packet_info *pinfo, e_guid_t *guid, int category);
-static h225ras_call_t * append_h225ras_call(h225ras_call_t *prev_call, packet_info *pinfo, e_guid_t *guid, int category);
+static h225ras_call_t * append_h225ras_call(h225ras_call_t *head_call, packet_info *pinfo, e_guid_t *guid, int category);
 
 
 static dissector_handle_t h225ras_handle;
@@ -410,7 +415,7 @@ static int hf_h225_pISNSpecificNumber;            /* NULL */
 static int hf_h225_localNumber;                   /* NULL */
 static int hf_h225_ansi_41_uim;                   /* ANSI_41_UIM */
 static int hf_h225_gsm_uim;                       /* GSM_UIM */
-static int hf_h225_imsi;                          /* TBCD_STRING_SIZE_3_16 */
+static int hf_h225_imsi;                          /* T_imsi */
 static int hf_h225_min;                           /* TBCD_STRING_SIZE_3_16 */
 static int hf_h225_mdn;                           /* TBCD_STRING_SIZE_3_16 */
 static int hf_h225_msisdn;                        /* TBCD_STRING_SIZE_3_16 */
@@ -424,6 +429,7 @@ static int hf_h225_systemAccessType;              /* OCTET_STRING_SIZE_1 */
 static int hf_h225_qualificationInformationCode;  /* OCTET_STRING_SIZE_1 */
 static int hf_h225_sesn;                          /* TBCD_STRING_SIZE_16 */
 static int hf_h225_soc;                           /* TBCD_STRING_SIZE_3_16 */
+static int hf_h225_imsi_01;                       /* T_imsi_01 */
 static int hf_h225_tmsi;                          /* OCTET_STRING_SIZE_1_4 */
 static int hf_h225_imei;                          /* TBCD_STRING_SIZE_15_16 */
 static int hf_h225_hplmn;                         /* TBCD_STRING_SIZE_1_4 */
@@ -1265,6 +1271,18 @@ static void h225_set_cs_type(packet_info *pinfo, h225_packet_info* h225_pi, h225
   }
 }
 
+/* Add the IMSI of an ANSI-41-UIM or GSM-UIM to the IMSI tap */
+static void
+h225_add_assoc_imsi(tvbuff_t *imsi_tvb, asn1_ctx_t *actx, proto_tree *tree)
+{
+  if (!imsi_tvb || tvb_reported_length(imsi_tvb) == 0)
+    return;
+
+  add_assoc_imsi_item(imsi_tvb, actx->pinfo, tree,
+                      (const char *)tvb_get_string_enc(actx->pinfo->pool, imsi_tvb, 0,
+                                                       tvb_reported_length(imsi_tvb), ENC_ASCII));
+}
+
 /*--- Cyclic dependencies ---*/
 
 /* EnumeratedParameter -> Content -> Content/compound -> EnumeratedParameter */
@@ -2031,6 +2049,20 @@ dissect_h225_TBCD_STRING(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx_t *act
 
 
 static unsigned
+dissect_h225_T_imsi(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
+  tvbuff_t *imsi_tvb = NULL;
+
+  offset = dissect_per_restricted_character_string(tvb, offset, actx, tree, hf_index,
+                                                      3, 16, false, "0123456789#*abc", 15,
+                                                      &imsi_tvb);
+  h225_add_assoc_imsi(imsi_tvb, actx, tree);
+
+  return offset;
+}
+
+
+
+static unsigned
 dissect_h225_TBCD_STRING_SIZE_3_16(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
   offset = dissect_per_size_constrained_type(tvb, offset, actx, tree, hf_index, dissect_h225_TBCD_STRING,
                                                 "TBCD_STRING", 3, 16, false);
@@ -2092,7 +2124,7 @@ dissect_h225_OCTET_STRING_SIZE_1(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ct
 
 
 static const per_sequence_t ANSI_41_UIM_sequence[] = {
-  { &hf_h225_imsi           , ASN1_EXTENSION_ROOT    , ASN1_OPTIONAL    , dissect_h225_TBCD_STRING_SIZE_3_16 },
+  { &hf_h225_imsi           , ASN1_EXTENSION_ROOT    , ASN1_OPTIONAL    , dissect_h225_T_imsi },
   { &hf_h225_min            , ASN1_EXTENSION_ROOT    , ASN1_OPTIONAL    , dissect_h225_TBCD_STRING_SIZE_3_16 },
   { &hf_h225_mdn            , ASN1_EXTENSION_ROOT    , ASN1_OPTIONAL    , dissect_h225_TBCD_STRING_SIZE_3_16 },
   { &hf_h225_msisdn         , ASN1_EXTENSION_ROOT    , ASN1_OPTIONAL    , dissect_h225_TBCD_STRING_SIZE_3_16 },
@@ -2111,6 +2143,20 @@ static unsigned
 dissect_h225_ANSI_41_UIM(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
   offset = dissect_per_sequence(tvb, offset, actx, tree, hf_index,
                                    ett_h225_ANSI_41_UIM, ANSI_41_UIM_sequence);
+
+  return offset;
+}
+
+
+
+static unsigned
+dissect_h225_T_imsi_01(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
+  tvbuff_t *imsi_tvb = NULL;
+
+  offset = dissect_per_restricted_character_string(tvb, offset, actx, tree, hf_index,
+                                                      3, 16, false, "0123456789#*abc", 15,
+                                                      &imsi_tvb);
+  h225_add_assoc_imsi(imsi_tvb, actx, tree);
 
   return offset;
 }
@@ -2137,7 +2183,7 @@ dissect_h225_TBCD_STRING_SIZE_15_16(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1
 
 
 static const per_sequence_t GSM_UIM_sequence[] = {
-  { &hf_h225_imsi           , ASN1_EXTENSION_ROOT    , ASN1_OPTIONAL    , dissect_h225_TBCD_STRING_SIZE_3_16 },
+  { &hf_h225_imsi_01        , ASN1_EXTENSION_ROOT    , ASN1_OPTIONAL    , dissect_h225_T_imsi_01 },
   { &hf_h225_tmsi           , ASN1_EXTENSION_ROOT    , ASN1_OPTIONAL    , dissect_h225_OCTET_STRING_SIZE_1_4 },
   { &hf_h225_msisdn         , ASN1_EXTENSION_ROOT    , ASN1_OPTIONAL    , dissect_h225_TBCD_STRING_SIZE_3_16 },
   { &hf_h225_imei           , ASN1_EXTENSION_ROOT    , ASN1_OPTIONAL    , dissect_h225_TBCD_STRING_SIZE_15_16 },
@@ -3222,7 +3268,11 @@ dissect_h225_FastStart_item(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx_t *
   /* Add to packet info */
   h225_pi = (h225_packet_info*)p_get_proto_data(actx->pinfo->pool, actx->pinfo, proto_h225, 0);
   if (h225_pi != NULL) {
-    h225_pi->frame_label = wmem_strdup_printf(actx->pinfo->pool, "%s %s", h225_pi->frame_label, codec_str);
+    /* Skip empty items and stop growing the label at 128 characters,
+     * otherwise N items allocate N^2 bytes. */
+    if (codec_str[0] != '\0' && strlen(h225_pi->frame_label) < 128) {
+      h225_pi->frame_label = wmem_strdup_printf(actx->pinfo->pool, "%s %s", h225_pi->frame_label, codec_str);
+    }
     h225_pi->is_faststart = true;
   }
   contains_faststart = true;
@@ -7677,6 +7727,7 @@ h225ras_call_t * new_h225ras_call(h225ras_call_info_key *h225ras_call_key, packe
   h225ras_call->requestSeqNum = h225ras_call_key->reqSeqNum;
   h225ras_call->responded = false;
   h225ras_call->next_call = NULL;
+  h225ras_call->tail = h225ras_call;
   h225ras_call->req_time=pinfo->abs_ts;
   h225ras_call->guid=*guid;
   /* store it */
@@ -7685,7 +7736,7 @@ h225ras_call_t * new_h225ras_call(h225ras_call_info_key *h225ras_call_key, packe
   return h225ras_call;
 }
 
-h225ras_call_t * append_h225ras_call(h225ras_call_t *prev_call, packet_info *pinfo, e_guid_t *guid, int category _U_)
+h225ras_call_t * append_h225ras_call(h225ras_call_t *head_call, packet_info *pinfo, e_guid_t *guid, int category _U_)
 {
   h225ras_call_t *h225ras_call = NULL;
 
@@ -7697,13 +7748,16 @@ h225ras_call_t * append_h225ras_call(h225ras_call_t *prev_call, packet_info *pin
   h225ras_call = wmem_new(wmem_file_scope(), h225ras_call_t);
   h225ras_call->req_num = pinfo->num;
   h225ras_call->rsp_num = 0;
-  h225ras_call->requestSeqNum = prev_call->requestSeqNum;
+  h225ras_call->requestSeqNum = head_call->requestSeqNum;
   h225ras_call->responded = false;
   h225ras_call->next_call = NULL;
+  h225ras_call->tail = NULL;
   h225ras_call->req_time=pinfo->abs_ts;
   h225ras_call->guid=*guid;
 
-  prev_call->next_call = h225ras_call;
+  /* Append in constant time through the tail pointer of the first item */
+  head_call->tail->next_call = h225ras_call;
+  head_call->tail = h225ras_call;
   return h225ras_call;
 }
 
@@ -7715,6 +7769,42 @@ h225_frame_end(void)
   tp_list = NULL;
 }
 
+/* A RAS message can be nested in a CS message (H.460.17) and the other
+ * way round. Give the nested message its own packet info and next_tvb
+ * lists and put the outer ones back afterwards. */
+typedef struct {
+  h225_packet_info *pi;
+  next_tvb_list_t *h245_list;
+  next_tvb_list_t *tp_list;
+} h225_outer_state_t;
+
+static void
+h225_enter(packet_info *pinfo, h225_outer_state_t *outer, h225_packet_info *h225_pi)
+{
+  outer->pi = (h225_packet_info *)p_get_proto_data(pinfo->pool, pinfo, proto_h225, 0);
+  outer->h245_list = h245_list;
+  outer->tp_list = tp_list;
+  if (outer->pi != NULL) {
+    p_remove_proto_data(pinfo->pool, pinfo, proto_h225, 0);
+  }
+  p_add_proto_data(pinfo->pool, pinfo, proto_h225, 0, h225_pi);
+
+  register_frame_end_routine(pinfo, h225_frame_end);
+  h245_list = next_tvb_list_new(pinfo->pool);
+  tp_list = next_tvb_list_new(pinfo->pool);
+}
+
+static void
+h225_leave(packet_info *pinfo, h225_outer_state_t *outer)
+{
+  if (outer->pi != NULL) {
+    p_remove_proto_data(pinfo->pool, pinfo, proto_h225, 0);
+    p_add_proto_data(pinfo->pool, pinfo, proto_h225, 0, outer->pi);
+  }
+  h245_list = outer->h245_list;
+  tp_list = outer->tp_list;
+}
+
 static int
 dissect_h225_H323UserInformation(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
@@ -7722,15 +7812,12 @@ dissect_h225_H323UserInformation(tvbuff_t *tvb, packet_info *pinfo, proto_tree *
   proto_tree *tr;
   int offset = 0;
   h225_packet_info* h225_pi;
+  h225_outer_state_t outer;
 
   /* Init struct for collecting h225_packet_info */
   h225_pi = create_h225_packet_info(pinfo);
   h225_pi->msg_type = H225_CS;
-  p_add_proto_data(pinfo->pool, pinfo, proto_h225, 0, h225_pi);
-
-  register_frame_end_routine(pinfo, h225_frame_end);
-  h245_list = next_tvb_list_new(pinfo->pool);
-  tp_list = next_tvb_list_new(pinfo->pool);
+  h225_enter(pinfo, &outer, h225_pi);
 
   col_set_str(pinfo->cinfo, COL_PROTOCOL, "H.225.0");
   col_clear(pinfo->cinfo, COL_INFO);
@@ -7748,6 +7835,8 @@ dissect_h225_H323UserInformation(tvbuff_t *tvb, packet_info *pinfo, proto_tree *
   next_tvb_call(h245_list, pinfo, tree, h245dg_handle, data_handle);
   next_tvb_call(tp_list, pinfo, tree, NULL, data_handle);
 
+  h225_leave(pinfo, &outer);
+
   tap_queue_packet(h225_tap, pinfo, h225_pi);
 
   return offset;
@@ -7758,15 +7847,12 @@ dissect_h225_h225_RasMessage(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree
   proto_tree *tr;
   uint32_t offset=0;
   h225_packet_info* h225_pi;
+  h225_outer_state_t outer;
 
   /* Init struct for collecting h225_packet_info */
   h225_pi = create_h225_packet_info(pinfo);
   h225_pi->msg_type = H225_RAS;
-  p_add_proto_data(pinfo->pool, pinfo, proto_h225, 0, h225_pi);
-
-  register_frame_end_routine(pinfo, h225_frame_end);
-  h245_list = next_tvb_list_new(pinfo->pool);
-  tp_list = next_tvb_list_new(pinfo->pool);
+  h225_enter(pinfo, &outer, h225_pi);
 
   col_set_str(pinfo->cinfo, COL_PROTOCOL, "H.225.0");
 
@@ -7779,6 +7865,8 @@ dissect_h225_h225_RasMessage(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree
 
   next_tvb_call(h245_list, pinfo, tree, h245dg_handle, data_handle);
   next_tvb_call(tp_list, pinfo, tree, NULL, data_handle);
+
+  h225_leave(pinfo, &outer);
 
   tap_queue_packet(h225_tap, pinfo, h225_pi);
 
@@ -9439,6 +9527,10 @@ void proto_register_h225(void) {
         "TBCD_STRING_SIZE_16", HFILL }},
     { &hf_h225_soc,
       { "soc", "h225.soc",
+        FT_STRING, BASE_NONE, NULL, 0,
+        "TBCD_STRING_SIZE_3_16", HFILL }},
+    { &hf_h225_imsi_01,
+      { "imsi", "h225.imsi",
         FT_STRING, BASE_NONE, NULL, 0,
         "TBCD_STRING_SIZE_3_16", HFILL }},
     { &hf_h225_tmsi,
@@ -11721,62 +11813,72 @@ static void ras_call_matching(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tre
   h225ras_call_t *h225ras_call = NULL;
   nstime_t delta;
   unsigned msg_category;
+  bool is_dup = false;
 
   if(pi->msg_type == H225_RAS && pi->msg_tag < 21) {
     /* make RAS request/response matching only for tags from 0 to 20 for now */
 
     msg_category = pi->msg_tag / 3;
     if(pi->msg_tag % 3 == 0) {    /* Request Message */
-      conversation = find_or_create_conversation(pinfo);
+      if (PINFO_FD_VISITED(pinfo)) {
+        /* Use the call matched in the first pass */
+        h225ras_call = (h225ras_call_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_h225, H225_RAS_CALL_PROTO_KEY);
+        if (h225ras_call != NULL && h225ras_call->req_num != pinfo->num) {
+          is_dup = true;
+        }
+      } else {
+        h225ras_call_t *head_call;
 
-      /* prepare the key data */
-      h225ras_call_key.reqSeqNum = pi->requestSeqNum;
-      h225ras_call_key.conversation = conversation;
+        conversation = find_or_create_conversation(pinfo);
 
-      /* look up the request */
-      h225ras_call = find_h225ras_call(&h225ras_call_key ,msg_category);
+        /* prepare the key data */
+        h225ras_call_key.reqSeqNum = pi->requestSeqNum;
+        h225ras_call_key.conversation = conversation;
 
-      if (h225ras_call != NULL) {
-        /* We've seen requests with this reqSeqNum, with the same
-           source and destination, before - do we have
-           *this* request already? */
-        /* Walk through list of ras requests with identical keys */
-        do {
+        /* look up the request */
+        head_call = find_h225ras_call(&h225ras_call_key ,msg_category);
+
+        if (head_call != NULL) {
+          /* We've seen requests with this reqSeqNum, with the same
+             source and destination, before. Only the last request of
+             the list of identical keys can match, so don't walk it. */
+          h225ras_call = head_call->tail;
           if (pinfo->num == h225ras_call->req_num) {
             /* We have seen this request before -> do nothing */
-            break;
+          } else if ( (pinfo->num > h225ras_call->rsp_num && h225ras_call->rsp_num != 0
+             && pinfo->abs_ts.secs > (h225ras_call->req_time.secs + THRESHOLD_REPEATED_RESPONDED_CALL) )
+             ||(pinfo->num > h225ras_call->req_num && h225ras_call->rsp_num == 0
+             && pinfo->abs_ts.secs > (h225ras_call->req_time.secs + THRESHOLD_REPEATED_NOT_RESPONDED_CALL) ) )
+          {
+            /* if last request has been responded
+               and this request appears after last response (has bigger frame number)
+               and last request occurred more than 300 seconds ago,
+               or if last request hasn't been responded
+               and this request appears after last request (has bigger frame number)
+               and last request occurred more than 1800 seconds ago,
+               we decide that we have a new request */
+            /* Append new ras call to list */
+            h225ras_call = append_h225ras_call(head_call, pinfo, &pi->guid, msg_category);
+          } else {
+            /* No, so it's a duplicate request.
+               Mark it as such. */
+            is_dup = true;
           }
+        }
+        else {
+          h225ras_call = new_h225ras_call(&h225ras_call_key, pinfo, &pi->guid, msg_category);
+        }
 
-          /* if end of list is reached, exit loop and decide if request is duplicate or not. */
-          if (h225ras_call->next_call == NULL) {
-            if ( (pinfo->num > h225ras_call->rsp_num && h225ras_call->rsp_num != 0
-               && pinfo->abs_ts.secs > (h225ras_call->req_time.secs + THRESHOLD_REPEATED_RESPONDED_CALL) )
-               ||(pinfo->num > h225ras_call->req_num && h225ras_call->rsp_num == 0
-               && pinfo->abs_ts.secs > (h225ras_call->req_time.secs + THRESHOLD_REPEATED_NOT_RESPONDED_CALL) ) )
-            {
-              /* if last request has been responded
-                 and this request appears after last response (has bigger frame number)
-                 and last request occurred more than 300 seconds ago,
-                 or if last request hasn't been responded
-                 and this request appears after last request (has bigger frame number)
-                 and last request occurred more than 1800 seconds ago,
-                 we decide that we have a new request */
-              /* Append new ras call to list */
-              h225ras_call = append_h225ras_call(h225ras_call, pinfo, &pi->guid, msg_category);
-            } else {
-              /* No, so it's a duplicate request.
-                 Mark it as such. */
-              pi->is_duplicate = true;
-              hidden_item = proto_tree_add_uint(tree, hf_h225_ras_dup, tvb, 0,0, pi->requestSeqNum);
-              proto_item_set_hidden(hidden_item);
-            }
-            break;
-          }
-          h225ras_call = h225ras_call->next_call;
-        } while (h225ras_call != NULL );
+        if (h225ras_call != NULL &&
+            p_get_proto_data(wmem_file_scope(), pinfo, proto_h225, H225_RAS_CALL_PROTO_KEY) == NULL) {
+          p_add_proto_data(wmem_file_scope(), pinfo, proto_h225, H225_RAS_CALL_PROTO_KEY, h225ras_call);
+        }
       }
-      else {
-        h225ras_call = new_h225ras_call(&h225ras_call_key, pinfo, &pi->guid, msg_category);
+
+      if (is_dup) {
+        pi->is_duplicate = true;
+        hidden_item = proto_tree_add_uint(tree, hf_h225_ras_dup, tvb, 0,0, pi->requestSeqNum);
+        proto_item_set_hidden(hidden_item);
       }
 
       /* add link to response frame, if available */
@@ -11791,32 +11893,29 @@ static void ras_call_matching(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tre
     /* end of request message handling*/
     }
     else {          /* Confirm or Reject Message */
-      conversation = find_conversation_pinfo(pinfo, 0);
-      if (conversation != NULL) {
-        /* look only for matching request, if
-           matching conversation is available. */
-        h225ras_call_key.reqSeqNum = pi->requestSeqNum;
-        h225ras_call_key.conversation = conversation;
-        h225ras_call = find_h225ras_call(&h225ras_call_key ,msg_category);
-        if(h225ras_call) {
-          /* find matching ras_call in list of ras calls with identical keys */
-          do {
-            if (pinfo->num == h225ras_call->rsp_num) {
-              /* We have seen this response before -> stop now with matching ras call */
-              break;
+      if (PINFO_FD_VISITED(pinfo)) {
+        /* Use the call matched in the first pass */
+        h225ras_call = (h225ras_call_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_h225, H225_RAS_CALL_PROTO_KEY);
+      } else {
+        conversation = find_conversation_pinfo(pinfo, 0);
+        if (conversation != NULL) {
+          /* look only for matching request, if
+             matching conversation is available. */
+          h225ras_call_key.reqSeqNum = pi->requestSeqNum;
+          h225ras_call_key.conversation = conversation;
+          h225ras_call = find_h225ras_call(&h225ras_call_key ,msg_category);
+          if (h225ras_call) {
+            /* The response belongs to the last request of the list of
+               identical keys (don't walk the list). */
+            h225ras_call = h225ras_call->tail;
+            if (p_get_proto_data(wmem_file_scope(), pinfo, proto_h225, H225_RAS_CALL_PROTO_KEY) == NULL) {
+              p_add_proto_data(wmem_file_scope(), pinfo, proto_h225, H225_RAS_CALL_PROTO_KEY, h225ras_call);
             }
-
-            /* Break when list end is reached */
-            if(h225ras_call->next_call == NULL) {
-              break;
-            }
-            h225ras_call = h225ras_call->next_call;
-          } while (h225ras_call != NULL) ;
-
-          if (!h225ras_call) {
-            return;
           }
-
+        }
+      }
+      {
+        if (h225ras_call) {
           /* if this is an ACF, ARJ or DCF, DRJ, give guid to tap and make it filterable */
           if (msg_category == 3 || msg_category == 5) {
             pi->guid = h225ras_call->guid;

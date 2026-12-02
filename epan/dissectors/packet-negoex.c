@@ -14,6 +14,7 @@
 #include "config.h"
 
 #include <epan/packet.h>
+#include <epan/expert.h>
 #include <epan/exceptions.h>
 #include <epan/show_exception.h>
 
@@ -57,6 +58,9 @@ static int ett_negoex_msg;
 static int ett_negoex_hdr;
 static int ett_negoex_authscheme_vector;
 static int ett_negoex_extension_vector;
+
+static expert_field ei_negoex_message_len;
+static expert_field ei_negoex_message_len_payload;
 static int ett_negoex_exchange;
 static int ett_negoex_checksum;
 static int ett_negoex_checksum_vector;
@@ -292,7 +296,7 @@ dissect_negoex_nego_message(tvbuff_t *tvb,
 
     extension_vector = proto_tree_add_subtree_format(tree, tvb, offset, 8,
                                  ett_negoex_extension_vector, NULL, "Extensions: %u at %u",
-                                 extension_vector_count, extension_vector_count);
+                                 extension_vector_count, extension_vector_offset);
 
     proto_tree_add_item(extension_vector, hf_negoex_extension_vector_offset,
                         tvb, offset, 4, ENC_LITTLE_ENDIAN);
@@ -308,14 +312,18 @@ dissect_negoex_nego_message(tvbuff_t *tvb,
 
     for (i = 0; i < extension_vector_count; i++) {
       uint32_t byte_vector_offset, byte_vector_count;
+      uint64_t vec_offset;
       proto_tree *bv_tree;
 
       /*
        * Dissect these things ... they consist of a byte vector, so we
        * add a subtree and point to the relevant bytes
        */
-      byte_vector_offset = tvb_get_letohl(tvb, offset);
-      byte_vector_count = tvb_get_letohs(tvb, offset + 4);
+      vec_offset = (uint64_t)extension_vector_offset + (uint64_t)i * 8;
+      if (vec_offset > INT32_MAX)
+        break;
+      byte_vector_offset = tvb_get_letohl(tvb, (int)vec_offset);
+      byte_vector_count = tvb_get_letohs(tvb, (int)vec_offset + 4);
 
       bv_tree = proto_tree_add_subtree_format(extension_vector, tvb,
                                   extension_vector_offset + i * 8, 8,
@@ -422,6 +430,19 @@ dissect_negoex(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _
       proto_tree_add_uint(negoex_hdr_tree, hf_negoex_message_len,
                           tvb, offset, 4, message_len);
       offset += 4;
+
+      if (message_len < 40) {
+        expert_add_info(pinfo, msg, &ei_negoex_message_len);
+        offset = payload_len; /* Can't do any more */
+        goto bad_message;
+      }
+
+      if (message_len > payload_len - start_offset) {
+        /* Also catches a wrap of start_offset + message_len */
+        expert_add_info(pinfo, msg, &ei_negoex_message_len_payload);
+        offset = payload_len; /* Can't do any more */
+        goto bad_message;
+      }
 
       /* Set the message len so the tree item has correct len */
       proto_item_set_len(msg, message_len);
@@ -594,11 +615,22 @@ proto_register_negoex(void)
     &ett_negoex_checksum_vector,
     &ett_negoex_byte_vector,
   };
+  static ei_register_info ei[] = {
+    { &ei_negoex_message_len,
+      { "negoex.message_len.invalid", PI_MALFORMED, PI_ERROR,
+        "Message length is smaller than the header", EXPFILL }},
+    { &ei_negoex_message_len_payload,
+      { "negoex.message_len.too_long", PI_MALFORMED, PI_ERROR,
+        "Message length is larger than the remaining payload", EXPFILL }},
+  };
+  expert_module_t *expert_negoex;
   /*module_t *negoex_module = NULL; */
 
   proto_negoex = proto_register_protocol ("SPNEGO Extended Negotiation Security Mechanism", "NEGOEX", "negoex");
   proto_register_field_array(proto_negoex, hf, array_length(hf));
   proto_register_subtree_array(ett, array_length(ett));
+  expert_negoex = expert_register_protocol(proto_negoex);
+  expert_register_field_array(expert_negoex, ei, array_length(ei));
 
   /* negoex_module = prefs_register_protocol(proto_negoex, NULL);*/
 

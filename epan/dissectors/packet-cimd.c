@@ -22,7 +22,11 @@
 #include <stdlib.h>
 
 #include <epan/packet.h>
+#include <epan/expert.h>
 #include <epan/charsets.h>
+
+#include "packet-e212.h"
+
 #define CIMD_STX   0x02 /* Start of CIMD PDU */
 #define CIMD_ETX   0x03 /* End of CIMD PDU */
 #define CIMD_COLON 0x3A /* CIMD colon */
@@ -121,12 +125,15 @@ static void dissect_cimd_parameter(tvbuff_t *tvb, packet_info* pinfo, proto_tree
 static void dissect_cimd_ud(tvbuff_t *tvb, packet_info* pinfo, proto_tree *tree, int pindex, int startOffset, int endOffset);
 static void dissect_cimd_dcs(tvbuff_t *tvb, packet_info* pinfo, proto_tree *tree, int pindex, int startOffset, int endOffset);
 static void dissect_cimd_error_code(tvbuff_t *tvb, packet_info* pinfo, proto_tree *tree, int pindex, int startOffset, int endOffset);
+static void dissect_cimd_imsi(tvbuff_t *tvb, packet_info* pinfo, proto_tree *tree, int pindex, int startOffset, int endOffset);
 
 static dissector_handle_t cimd_handle;
 
 static int proto_cimd;
 /* Initialize the subtree pointers */
 static int ett_cimd;
+
+static expert_field ei_cimd_parameter_short;
 
 /* Initialize the protocol and registered fields */
 static int hf_cimd_opcode_indicator;
@@ -398,7 +405,7 @@ static const cimd_pdissect cimd_pc_handles[] = {
   dissect_cimd_parameter,
   dissect_cimd_parameter,
   dissect_cimd_parameter,
-  dissect_cimd_parameter,
+  dissect_cimd_imsi,          /* Originating IMSI */
   dissect_cimd_parameter,
   dissect_cimd_parameter,
   dissect_cimd_dcs,
@@ -448,6 +455,23 @@ static void dissect_cimd_parameter(tvbuff_t *tvb, packet_info* pinfo _U_, proto_
     startOffset + 1, CIMD_PC_LENGTH, ENC_ASCII);
   proto_tree_add_item(param_tree, (*vals_hdr_PC[pindex].hf_p), tvb,
     startOffset + 1 + CIMD_PC_LENGTH + 1, endOffset - (startOffset + 1 + CIMD_PC_LENGTH + 1), ENC_ASCII|ENC_NA);
+}
+
+static void dissect_cimd_imsi(tvbuff_t *tvb, packet_info* pinfo, proto_tree *tree, int pindex, int startOffset, int endOffset)
+{
+  /* Set up structures needed to add the param subtree and manage it */
+  proto_tree *param_tree;
+  const uint8_t *imsi_str;
+
+  param_tree = proto_tree_add_subtree(tree, tvb, startOffset + 1, endOffset - (startOffset + 1),
+                                   (*vals_hdr_PC[pindex].ett_p), NULL, cimd_vals_PC[pindex].strptr);
+
+  proto_tree_add_item(param_tree, hf_cimd_pcode_indicator, tvb,
+    startOffset + 1, CIMD_PC_LENGTH, ENC_ASCII);
+  proto_tree_add_item_ret_string(param_tree, (*vals_hdr_PC[pindex].hf_p), tvb,
+    startOffset + 1 + CIMD_PC_LENGTH + 1, endOffset - (startOffset + 1 + CIMD_PC_LENGTH + 1), ENC_ASCII,
+    pinfo->pool, &imsi_str);
+  add_assoc_imsi_item(tvb, pinfo, param_tree, (const char *)imsi_str);
 }
 
 static void dissect_cimd_ud(tvbuff_t *tvb, packet_info* pinfo, proto_tree *tree, int pindex, int startOffset, int endOffset)
@@ -552,7 +576,13 @@ static void dissect_cimd_ud(tvbuff_t *tvb, packet_info* pinfo, proto_tree *tree,
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,     /* 0xB0 -       */
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x60,     /*      - 0xBF  */
     0xff, 0xff, 0xff, 0xff, 0x5b, 0x0e, 0x1c, 0x09,     /* 0xC0 -       */
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,     /*      - 0xCF  */
+    0xff, 0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,     /*      - 0xCF  */
+    0xff, 0x5d, 0xff, 0xff, 0xff, 0xff, 0x5c, 0xff,     /* 0xD0 -       */
+    0x0b, 0xff, 0xff, 0xff, 0x5e, 0xff, 0xff, 0x1e,     /*      - 0xDF  */
+    0x7f, 0xff, 0xff, 0xff, 0x7b, 0x0f, 0x1d, 0xff,     /* 0xE0 -       */
+    0x04, 0x05, 0xff, 0xff, 0x07, 0xff, 0xff, 0xff,     /*      - 0xEF  */
+    0xff, 0x7d, 0x08, 0xff, 0xff, 0xff, 0x7c, 0xff,     /* 0xF0 -       */
+    0x0c, 0x06, 0xff, 0xff, 0x7e, 0xff, 0xff, 0xff      /*      - 0xFF  */
   };
 
   param_tree = proto_tree_add_subtree(tree, tvb,
@@ -683,12 +713,21 @@ dissect_cimd_operation(tvbuff_t *tvb, packet_info* pinfo, proto_tree *tree, unsi
   offset = CIMD_PN_OFFSET + CIMD_PN_LENGTH;
   while (offset < etxp && tvb_get_uint8(tvb, offset) == CIMD_DELIM)
   {
-    if (!tvb_find_uint8_length(tvb, offset + 1, etxp, CIMD_DELIM, &endOffset))
+    if (!tvb_find_uint8_length(tvb, offset + 1, etxp - (offset + 1), CIMD_DELIM, &endOffset))
       break;
+
+    if (endOffset < offset + 1 + CIMD_PC_LENGTH + 1)
+    {
+      /* No room for the code, the colon and a value */
+      proto_tree_add_expert(cimd_tree, pinfo, &ei_cimd_parameter_short, tvb, offset + 1, endOffset - (offset + 1));
+      offset = endOffset;
+      continue;
+    }
 
     tvb_get_string_uint(tvb, offset + 1, CIMD_PC_LENGTH, ENC_STR_DEC, &PC, NULL);
     try_val_to_str_idx(PC, cimd_vals_PC, &idx);
-    if (idx != -1 && tree)
+    /* Dissect without a tree as well, so that the "imsi" tap fires */
+    if (idx != -1)
     {
       (vals_hdr_PC[idx].diss)(tvb, pinfo, cimd_tree, idx, offset, endOffset);
     }
@@ -1061,11 +1100,21 @@ proto_register_cimd(void)
     vals_hdr_PC[i].diss  = cimd_pc_handles[i];
   };
 
+  static ei_register_info ei[] = {
+    { &ei_cimd_parameter_short,
+      { "cimd.parameter_short", PI_MALFORMED, PI_ERROR,
+        "Parameter too short for a code and a value", EXPFILL }
+    }
+  };
+  expert_module_t *expert_cimd;
+
   /* Register the protocol name and description */
   proto_cimd = proto_register_protocol("Computer Interface to Message Distribution", "CIMD", "cimd");
   /* Required function calls to register the header fields and subtrees used */
   proto_register_field_array(proto_cimd, hf, array_length(hf));
   proto_register_subtree_array(ett, array_length(ett));
+  expert_cimd = expert_register_protocol(proto_cimd);
+  expert_register_field_array(expert_cimd, ei, array_length(ei));
 
   /* Register the dissector */
   cimd_handle = register_dissector("cimd", dissect_cimd, proto_cimd);

@@ -10,14 +10,13 @@
 
 
 import argparse
+import itertools
 import re
 import sys
 import xml.etree.ElementTree as ET
 
-
 # inlined from upstream's etimodel.py
 
-import itertools
 
 def get_max_sizes(st, dt):
     h = {}
@@ -54,7 +53,7 @@ def get_min_sizes(st, dt):
 
 
 def get_used_types(st):
-    xs = set(y.get('type') for _, x in st.items() for y in x)
+    xs = {y.get('type') for _, x in st.items() for y in x}
     return xs
 
 def get_data_types(d):
@@ -83,7 +82,7 @@ def get_templates(st):
 
 
 def gen_header(proto, desc, o=sys.stdout):
-    if proto.startswith('eti') or proto.startswith('xti'):
+    if proto.startswith(('eti', 'xti')):
         ph = '#include "packet-tcp.h"    // tcp_dissect_pdus()'
     else:
         ph = '#include "packet-udp.h"    // udp_dissect_pdus()'
@@ -336,7 +335,7 @@ def gen_field_info(st, dt, n2enum, proto='eti', o=sys.stdout):
 def gen_subtree_handles(st, proto='eti', o=sys.stdout):
     ns = [ name for name, e in st.items() if e.get('type') != 'Message' ]
     ns.sort()
-    h = dict( (n, i) for i, n in enumerate(ns, 1) )
+    h = { n: i for i, n in enumerate(ns, 1) }
     print(f'static int ett_{proto}[{len(ns) + 1}];', file=o)
     print(f'static int ett_{proto}_dscp;', file=o)
     return h
@@ -610,7 +609,7 @@ struct ETI_Field {
 ''', file=o)
 
 def gen_dissect_fn(st, dt, ts, sh, ams, proto, o=sys.stdout):
-    if proto.startswith('eti') or proto.startswith('xti'):
+    if proto.startswith(('eti', 'xti')):
         bl_fn = 'tvb_get_letohl'
         template_off = 4
     else:
@@ -725,6 +724,11 @@ dissect_{proto}_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
                     DISSECTOR_ASSERT_CMPUINT(top, ==, 1);
                     ++top;
                 }} else {{
+                    /* skip the usage flags of the empty group's members */
+                    for (unsigned i = fields[fidx].field_handle_idx; fields[i].type != ETI_EOF; ++i) {{
+                        if (fields[i].type != ETI_PADDING)
+                            ++uidx;
+                    }}
                     ++fidx;
                 }}
                 break;
@@ -1135,7 +1139,6 @@ def main():
     args = parse_args()
     filename = args.filename
     d = ET.parse(filename)
-    o = sys.stdout if args.output == '-' else open(args.output, 'w')
     proto = args.proto
 
     version = (d.getroot().get('version'), d.getroot().get('subVersion'))
@@ -1150,14 +1153,25 @@ def main():
     ts = get_templates(st)
     ams = d.getroot().find('ApplicationMessages')
 
-    gen_header(proto, desc, o)
-    gen_field_handles(st, dt, proto, o)
-    n2enum = gen_enums(dt, ts, o)
-    gen_dissect_structs(o)
-    sh = gen_subtree_handles(st, proto, o)
-    gen_dissect_fn(st, dt, ts, sh, ams, proto, o)
-    gen_register_fn(st, dt, n2enum, proto, desc, o)
-    gen_handoff_fn(proto, o)
+    if args.output == '-':
+        gen_header(proto, desc, sys.stdout)
+        gen_field_handles(st, dt, proto, sys.stdout)
+        n2enum = gen_enums(dt, ts, sys.stdout)
+        gen_dissect_structs(sys.stdout)
+        sh = gen_subtree_handles(st, proto, sys.stdout)
+        gen_dissect_fn(st, dt, ts, sh, ams, proto, sys.stdout)
+        gen_register_fn(st, dt, n2enum, proto, desc, sys.stdout)
+        gen_handoff_fn(proto, sys.stdout)
+    else:
+        with open(args.output, 'w') as o:
+            gen_header(proto, desc, o)
+            gen_field_handles(st, dt, proto, o)
+            n2enum = gen_enums(dt, ts, o)
+            gen_dissect_structs(o)
+            sh = gen_subtree_handles(st, proto, o)
+            gen_dissect_fn(st, dt, ts, sh, ams, proto, o)
+            gen_register_fn(st, dt, n2enum, proto, desc, o)
+            gen_handoff_fn(proto, o)
 
 
 if __name__ == '__main__':

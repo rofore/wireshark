@@ -94,6 +94,11 @@ Open the column editor toolbar for this column.
 |menu:Resize To Contents[] |
 Resize the column to fit its values.
 
+|menu:Freeze Column[] |
+Freeze this column and all columns to its left so they remain visible
+while scrolling horizontally. When one or more columns are frozen, this
+item changes to menu:Unfreeze Columns[], which clears the frozen columns.
+
 |menu:Display as Values[] |
 Display the raw values for fields.
 
@@ -135,6 +140,19 @@ and a short description of each item.
 |menu:Mark Packet (toggle)[]|menu:Edit[]| Mark or unmark a packet.
 |menu:Ignore Packet (toggle)[]|menu:Edit[]| Ignore or inspect this packet while dissecting the capture file.
 |menu:Set Time Reference (toggle)[]|menu:Edit[]| Set or reset a time reference.
+
+|menu:Pin Row to Top (toggle)[]||
+Pin or unpin this packet's row so it stays visible in a separate strip
+above the packet list, regardless of scroll position or display filter.
+Up to a fixed maximum number of rows can be pinned at once.
+
+|menu:Go to Packet[]||
+Scroll the main packet list to this pinned packet's current position.
+Only shown when right-clicking a row in the pinned-row strip.
+
+|menu:Unpin All Rows[]||
+Unpin every currently pinned row at once.
+Only shown when right-clicking a row in the pinned-row strip.
 
 |menu:Time Shift[] |menu:Edit[] |
 Opens the “Time Shift” dialog, which allows you to adjust the timestamps
@@ -388,6 +406,12 @@ Use ASCII encoding when displaying “hexdump” text.
 |menu:...as EBCDIC[] |
 Use EBCDIC encoding when displaying “hexdump” text.
 
+|menu:...as UTF-8[] |
+Use UTF-8 encoding when displaying “hexdump” text. Each character is drawn
+over the column of its first byte, a dim “]” marks the column of the last
+byte of a multi-byte character, and hovering over any of those bytes
+highlights the whole character.
+
 |===
 
 [#ChWorkPacketDiagramPanePopUpMenuSection]
@@ -543,6 +567,8 @@ A complete list of available comparison operators is shown in <<DispCompOps>>.
 [TIP]
 ====
 English and C-like operators are interchangeable and can be mixed within a filter string.
+Beginning in Wireshark 5.0, the English forms of operators (but not field, function, or
+macro names, or the first characters in escape sequences) are case-insensitive.
 ====
 
 [#DispCompOps]
@@ -636,9 +662,27 @@ Text string::
 +
 Strings are a sequence of bytes. Functions like `lower()` use ASCII, otherwise
 no particular encoding is assumed. String literals are specified with double
-quotes. Characters can also be specified using a byte escape sequence using
-hex `\x__hh__` or octal `{backslash}__ddd__`, where `_h_` and `_d_` are hex and octal
-numerical digits respectively:
+quotes. Characters can also be specified using escape sequences as in C or C++:
++
+.Display Filter Escape Sequences in Character and String Literals
+|===
+|`\'`         | single quote
+|`\"`         | double quote
+|`\\`         | backslash
+|`\a`         | audible bell
+|`\b`         | backspace
+|`\f`         | form feed
+|`\n`         | line feed
+|`\r`         | carriage return
+|`\t`         | horizontal tab
+|`\v`         | vertical tab
+|`\ddd`       | arbitrary octal value
+|`\xhh`       | arbitrary hexadecimal value
+|`\uhhhh`     | Unicode codepoint U+hhhh
+|`\Uhhhhhhhh` | Unicode codepoint U+hhhhhhhh
+|===
++
+where `_h_` and `_d_` are hex and octal numerical digits respectively:
 +
 `dns.qry.name contains "www.\x77\x69\x72\x65\x73\x68\x61\x72\x6b.org"`
 +
@@ -646,6 +690,13 @@ Alternatively, a raw string syntax can be used. Such strings are prefixed with `
 backslash as a literal character.
 +
 `http.user_agent matches r"\(X11;"`
++
+Paired directional ("smart" or "curly") double quotes can be used in lieu
+of straight double quotes. This is mostly to handle example filters copied from
+webpages that _helpfully_ replace straight quotes, but it is possible to
+include straight double quotes unescaped in directional double quote
+enclosed raw string literals. A right directional double quote can be
+escaped in a string literal opened by a left directional double quote.
 
 Date and time::
 `frame.time == "Sep 26, 2004 23:18:04.954975"`
@@ -1114,7 +1165,7 @@ language syntax) and there is no protocol registered with the filter name `fd`.
 How ambiguous values are interpreted may change in the future. To avoid this
 problem and resolve the ambiguity there is additional syntax available.
 Values prefixed with a dot are always treated as a protocol name. The
-dot stands for the root of the protocol namespace and is optional). Values
+dot stands for the root of the protocol namespace and is optional. Values
 prefixed with a colon are always interpreted as a byte array.
 ----
 frame[10:] contains .fc or frame[10] == :fc

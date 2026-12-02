@@ -248,8 +248,9 @@ public:
      * @brief Sets the active configuration profile.
      * @param profile_name The name of the profile.
      * @param write_recent_file True to save the choice to recent files.
+     * @param reload True to load the profile also when it has the current name.
      */
-    void setConfigurationProfile(const char *profile_name, bool write_recent_file = true);
+    void setConfigurationProfile(const char *profile_name, bool write_recent_file = true, bool reload = false);
 
     /**
      * @brief Triggers a delayed reload of Lua plugins.
@@ -342,6 +343,17 @@ public:
     /**
      * @brief Retrieves the main window instance.
      * @return Pointer to the MainWindow.
+     *
+     * @note This returns nullptr if the MainWindow is not visible, which is
+     * useful for (not) parenting SimpleDialogs that might appear very early,
+     * because a QDialog with a hidden parent can have odd geometry or taskbar
+     * behavior. OTOH, that's not very useful for connecting signals and slots
+     * of the (Wireshark|Stratoshark)MainWindow and its children, grandchildren,
+     * etc. with one another. (Particularly during the constructors, when the
+     * MainWindow is not visible yet, but is when it makes sense to connect
+     * signals.) We end up going through the MainApplication for some signals,
+     * but it could make sense to have an option to return the main window even
+     * if it's visible.
      */
     MainWindow *mainWindow();
 
@@ -356,6 +368,20 @@ public:
      * @param language The language code to load.
      */
     void loadLanguage(const QString language);
+
+    /**
+     * @brief Gets a translation in the system (not necessarily current) locale
+     * @param context Typically the class name
+     * @param sourceText The text to translate
+     * @param disambiguation Identifying string, for when the same sourceText
+     * is used in different roles in the same context (nullptr by default)
+     * @param n Used for plural translations as QCoreApplication::translate
+     * @return A translated version of sourceText, optionally based on a
+     * disambiguation string and value of n for strings containing plurals;
+     * otherwise returns QString::fromUtf8(sourceText) if no appropriate
+     * translated string is available.
+     */
+    QString translateSystemLocale(const char *context, const char *sourceText, const char *disambiguation = nullptr, int n = -1) const;
 
     /**
      * @brief Triggers a specific main menu item.
@@ -396,6 +422,9 @@ private:
      * timing policy in one place. See main_application.cpp.
      */
     void whenInitializedDispatch(const QObject *context, std::function<void()> fn);
+
+    /* @brief Gets the list of paths that might contain translation .ts files */
+    QStringList getTranslationsPaths() const;
 
     /** Indicates if the application initialization has completed. */
     bool initialized_;
@@ -440,7 +469,7 @@ protected:
      * @param event The event to process.
      * @return True if handled, false otherwise.
      */
-    bool event(QEvent *event);
+    bool event(QEvent *event) override;
 
     /**
      * @brief Pure virtual method for initializing application icons.
@@ -456,6 +485,12 @@ protected:
 signals:
     /** @brief Signal emitted when application is fully initialized. */
     void appInitialized();
+    /** @brief Signal emitted when interface list changes (forwarded from
+     * the MainWindow's InterfaceListManager, which is the one true source
+     * of interface list changes, but mainWindow() returns nullptr during
+     * the constructors where siblings and relatives want to connect to
+     * the InterfaceListManager. */
+    void interfaceListChanged();
     /** @brief Signal emitted for local interface events (add/remove/up/down). */
     void localInterfaceEvent(const char *ifname, int added, int up);
     /** @brief Signal emitted to open a specific capture file. */
@@ -555,17 +590,18 @@ extern MainApplication *mainApp;
 /** Global compile time version info */
 
 /**
- * @brief Gather compiled information for Wireshark Qt components.
+ * @brief Gather compiled information for applications Qt components.
  *
  * @param l Feature list to store the gathered information.
  */
-extern void gather_wireshark_qt_compiled_info(feature_list l);
+extern void gather_application_qt_compiled_info(feature_list l);
+
 /** Global runtime version info */
 
 /**
- * @brief Gather runtime information for Wireshark.
+ * @brief Gather runtime information for the application.
  *
  * @param l Feature list to store the gathered information.
  */
-extern void gather_wireshark_runtime_info(feature_list l);
+extern void gather_application_runtime_info(feature_list l);
 #endif // MAIN_APPLICATION_H

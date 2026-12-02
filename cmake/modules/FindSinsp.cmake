@@ -35,6 +35,63 @@ include(CMakeDependentOption)
 if( NOT USE_REPOSITORY)
   find_package(PkgConfig)
   pkg_check_modules(SINSP libsinsp)
+  if(SINSP_FOUND)
+    # The libsinsp and libscap headers include each other as
+    # <libsinsp/...> and <libscap/...>, so we need the directory that
+    # contains libsinsp and libscap. Not every libsinsp.pc provides it:
+    # some list falcosecurity/libsinsp and falcosecurity/libscap instead,
+    # and the ones in Debian trixie and Ubuntu 26.04 compute their prefix
+    # as ${pcfiledir}/../.. from a multiarch libdir, so their include
+    # directory doesn't exist. Drop include directories that don't exist
+    # and look for the headers ourselves.
+    # This was fixed upstream in later versions of the .pc files and
+    # Debian packages.
+    set(_sinsp_pc_include_dirs)
+    set(_sinsp_include_hints)
+    foreach(_dir IN LISTS SINSP_INCLUDE_DIRS)
+      if(IS_DIRECTORY "${_dir}")
+        get_filename_component(_dir "${_dir}" ABSOLUTE)
+        list(APPEND _sinsp_pc_include_dirs "${_dir}")
+        get_filename_component(_parent_dir "${_dir}" DIRECTORY)
+        list(APPEND _sinsp_include_hints "${_dir}" "${_parent_dir}")
+      endif()
+    endforeach()
+    find_path(_sinsp_include_dir NO_CACHE
+      NAMES libsinsp/sinsp.h
+      HINTS ${_sinsp_include_hints}
+      PATH_SUFFIXES falcosecurity
+    )
+    if(_sinsp_include_dir)
+      get_filename_component(_sinsp_include_dir "${_sinsp_include_dir}" ABSOLUTE)
+      list(PREPEND _sinsp_pc_include_dirs "${_sinsp_include_dir}")
+      list(REMOVE_DUPLICATES _sinsp_pc_include_dirs)
+      set(SINSP_INCLUDE_DIRS ${_sinsp_pc_include_dirs})
+      # libscap includes uthash.h, which some packages (e.g. Debian trixie
+      # and Ubuntu 26.04) don't depend on.
+      if(EXISTS "${_sinsp_include_dir}/libscap/uthash_ext.h")
+        find_path(_uthash_include_dir NO_CACHE
+          NAMES uthash.h
+          HINTS ${_sinsp_pc_include_dirs}
+        )
+        if(_uthash_include_dir)
+          get_filename_component(_uthash_include_dir "${_uthash_include_dir}" ABSOLUTE)
+          list(APPEND SINSP_INCLUDE_DIRS "${_uthash_include_dir}")
+          list(REMOVE_DUPLICATES SINSP_INCLUDE_DIRS)
+        else()
+          message(WARNING "The libscap headers require uthash.h, which wasn't found. Install uthash (e.g. uthash-dev).")
+          set(SINSP_INCLUDE_DIRS "")
+        endif()
+        unset(_uthash_include_dir)
+      endif()
+    else()
+      set(SINSP_INCLUDE_DIRS "")
+    endif()
+    unset(_sinsp_include_dir)
+    unset(_sinsp_include_hints)
+    unset(_sinsp_pc_include_dirs)
+    unset(_parent_dir)
+    unset(_dir)
+  endif()
 endif()
 
 # Include both legacy (#include <sinsp.h>) and current (#include <libsinsp/sinsp.h>) paths for now.
@@ -99,6 +156,7 @@ endif()
     scap
     scap_engine_nodriver
     scap_engine_noop
+    scap_engine_raw_block
     scap_engine_savefile
     scap_engine_source_plugin
     scap_engine_test_input
@@ -202,11 +260,12 @@ endif()
 
   # This is terrible, but libsinsp/libscap doesn't support dynamic linking on Windows (yet).
   find_path(_zlib_include_dir NO_CACHE
-    NAMES zlib/zlib.h
+    NAMES zlib.h
     HINTS "${SINSP_INCLUDEDIR}" "${SINSP_HINTS}/include"
     PATHS
     /usr/include
     /usr/local/include
+    PATH_SUFFIXES falcosecurity/zlib
   )
   if (_zlib_include_dir)
     list(APPEND _sinsp_include_dirs ${_zlib_include_dir})
@@ -227,14 +286,13 @@ endif()
 
   if(_sinsp_include_dirs AND _sinsp_link_libs)
     list(REMOVE_DUPLICATES _sinsp_include_dirs)
-    set(SINSP_INCLUDE_DIRS ${_sinsp_include_dirs} CACHE PATH "Paths to libsinsp and libscap headers")
+    set(SINSP_INCLUDE_DIRS ${_sinsp_include_dirs} CACHE PATH "Paths to libsinsp and libscap headers" FORCE)
     # The Debug libraries link to MSVCRTD.lib on Windows, and so we need to
     # track them separately there. We don't need to do that elsewhere.
     if(WIN32)
-      set(SINSP_LINK_LIBRARIES $<IF:$<CONFIG:Debug>,${_sinsp_debug_link_libs},${_sinsp_link_libs}> CACHE PATH "Paths to libsinsp, libscap, etc.")
-    else()
-      set(SINSP_LINK_LIBRARIES ${_sinsp_link_libs} CACHE PATH "Paths to libsinsp, libscap, etc.")
+      set(SINSP_DEBUG_LINK_LIBRARIES ${_sinsp_debug_link_libs} CACHE PATH "Paths to libsinsp, libscap, etc. debug libs")
     endif()
+    set(SINSP_LINK_LIBRARIES ${_sinsp_link_libs} CACHE PATH "Paths to libsinsp, libscap, etc.")
     set(SINSP_FOUND 1)
     unset(_sinsp_include_dirs)
     unset(_sinsp_link_libs)
@@ -280,6 +338,26 @@ if(SINSP_FOUND)
 #     )
 #     mark_as_advanced( SINSP_DLL_DIR SINSP_DLL )
 #   endif()
+  if (NOT TARGET sinsp::sinsp)
+    add_library(sinsp::sinsp INTERFACE IMPORTED)
+    set_target_properties(sinsp::sinsp PROPERTIES
+        INTERFACE_INCLUDE_DIRECTORIES "${SINSP_INCLUDE_DIRS}"
+    )
+    if (USE_REPOSITORY)
+      target_link_libraries(sinsp::sinsp INTERFACE
+        debug "${SINSP_DEBUG_LINK_LIBRARIES}"
+        optimized "${SINSP_LINK_LIBRARIES}"
+      )
+      # We don't have the PDBs
+      target_link_options(sinsp::sinsp INTERFACE
+        "$<$<BOOL:${MSVC}>:/IGNORE:4099>"
+      )
+    else()
+      target_link_libraries(sinsp::sinsp INTERFACE
+        "${SINSP_LINK_LIBRARIES}"
+      )
+    endif()
+  endif()
 else()
   set(SINSP_INCLUDE_DIRS)
   set(SINSP_LINK_LIBRARIES)
@@ -290,17 +368,26 @@ else()
   set(SINSP_VERSION_MICRO)
 endif()
 
-mark_as_advanced(SINSP_INCLUDE_DIRS SINSP_LINK_LIBRARIES)
+mark_as_advanced(SINSP_INCLUDE_DIRS SINSP_LINK_LIBRARIES SINSP_DEBUG_LINK_LIBRARIES)
 
 # Windows plugins
 
+# FALCO_PLUGIN_DIR might be a native path, e.g. from an environment variable
+# on Windows. Backslashes in it would be taken as escapes in the generated
+# install script.
+if(FALCO_PLUGIN_DIR)
+  file(TO_CMAKE_PATH "${FALCO_PLUGIN_DIR}" FALCO_PLUGIN_DIR)
+endif()
+
 set(_falco_plugins)
-if(WIN32 AND SINSP_FOUND AND NOT FALCO_PLUGINS)
+if(WIN32 AND SINSP_FOUND)
+  # Do this even if FALCO_PLUGINS is set, so that FindWSWinLibs clears it
+  # if it holds paths to another version of the plugins.
   FindWSWinLibs( "falcosecurity-plugins-.*" _falco_plugin_dir)
-  if(_falco_plugin_dir)
+  if(_falco_plugin_dir AND NOT FALCO_PLUGINS)
     file( GLOB _falco_plugins LIST_DIRECTORIES false "${_falco_plugin_dir}/*.dll" )
-    unset(_falco_plugin_dir)
   endif()
+  unset(_falco_plugin_dir)
 endif()
 
 # XXX It looks like we can either autodiscover this value or provide an option but not both.

@@ -198,6 +198,11 @@ isis_dissect_authentication_clv(proto_tree *tree, packet_info* pinfo, tvbuff_t *
         }
         break;
     case 3:
+        if ( length < 2 ) {
+            proto_tree_add_expert_format(tree, pinfo, auth_expert, tvb, offset, length,
+                "CRYPTO_AUTH (3), too short for Key ID (%d vs 2)", length);
+            break;
+        }
         proto_tree_add_item(tree, hf_key_id, tvb, offset, 2, ENC_BIG_ENDIAN);
         offset += 2;
         length -= 2;
@@ -490,6 +495,15 @@ isis_dissect_clvs(tvbuff_t *tvb, packet_info* pinfo, proto_tree *tree, int offse
     uint8_t length;
     int q;
     proto_tree    *clv_tree;
+
+    /*
+     * The CLV area starts at the header length given in the PDU (the
+     * callers pass an offset based on the fixed fields they dissected,
+     * and the tvbuff starts at the beginning of the PDU), and its length
+     * was computed from that header length.
+     */
+    if (offset < (int)isis->header_length)
+        offset = isis->header_length;
 
     while ( len != 0 ) {
         code = tvb_get_uint8(tvb, offset);

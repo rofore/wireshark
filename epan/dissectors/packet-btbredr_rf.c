@@ -282,7 +282,7 @@ static const value_string payload_transport_rate_payload_abbrev_vals[] = {
 #define PAYLOAD_EDR_2  0x01
 #define PAYLOAD_EDR_3  0x02
 
-#define PACKET_TYPE_UNKNOWN  -1
+#define PACKET_TYPE_UNKNOWN  0xffffffff
 
 static const value_string packet_type_any_vals[] = {
     { 0x00, "NULL" },
@@ -539,6 +539,30 @@ is_reserved_lap(uint32_t lap)
     return (lap >= 0x9e8b00) && (lap <= 0x9e8b3f);
 }
 
+static device_info_t *
+lookup_device_info(uint32_t interface_id, uint32_t adapter_id, uint32_t lap, uint32_t pktnum)
+{
+    device_info_t *dinfo;
+    wmem_tree_key_t key[5];
+    key[0].length = 1;
+    key[0].key = &interface_id;
+    key[1].length = 1;
+    key[1].key = &adapter_id;
+    key[2].length = 1;
+    key[2].key = &lap;
+    key[3].length = 1;
+    key[3].key = &pktnum;
+    key[4].length = 0;
+    key[4].key = NULL;
+    dinfo = (device_info_t *) wmem_tree_lookup32_array_le(device_info_tree, key);
+    if (!dinfo)
+        return NULL;
+    if (dinfo->interface_id != interface_id || dinfo->adapter_id != adapter_id ||
+        extract_lap(dinfo->bd_addr) != lap)
+        return NULL;
+    return dinfo;
+}
+
 static connection_info_t *
 lookup_connection_info(uint32_t interface_id, uint32_t adapter_id, uint32_t lap, uint32_t ltaddr, uint32_t pktnum)
 {
@@ -614,6 +638,7 @@ void
 btbredr_rf_remove_esco_link(connection_info_t *cinfo, packet_info *pinfo, uint8_t handle)
 {
     connection_info_t *ecinfo;
+    connection_info_t *removed;
     uint32_t lap;
     wmem_tree_key_t key[6];
     if (!cinfo || !pinfo)
@@ -639,7 +664,12 @@ btbredr_rf_remove_esco_link(connection_info_t *cinfo, packet_info *pinfo, uint8_
         key[4].key = &pinfo->num;
         key[5].length = 0;
         key[5].key = NULL;
-        wmem_tree_insert32_array(connection_info_tree, key, ecinfo);
+        /* Insert a copy that is no longer an eSCO link as the removal
+         * marker; inserting ecinfo itself would leave the link in place. */
+        removed = wmem_new(wmem_file_scope(), connection_info_t);
+        *removed = *ecinfo;
+        removed->esco = 0;
+        wmem_tree_insert32_array(connection_info_tree, key, removed);
     }
 }
 
@@ -664,7 +694,7 @@ dissect_btbredr_rf(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *da
     uint8_t               uap = 0;
     uint32_t              ltaddr = 0;
     uint8_t               payload_and_transport;
-    int16_t               packet_type = PACKET_TYPE_UNKNOWN;
+    uint32_t              packet_type = PACKET_TYPE_UNKNOWN;
     const char           *packet_type_str = "Unknown";
     dissector_table_t     packet_type_table = NULL;
     bool                  decrypted;
@@ -699,7 +729,7 @@ dissect_btbredr_rf(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *da
 
     col_set_str(pinfo->cinfo, COL_PROTOCOL, "BT BR/EDR RF");
 
-    if (tvb_captured_length(tvb) >= 21) {
+    if (tvb_captured_length(tvb) >= 22) {
         flags = tvb_get_uint16(tvb, 20, ENC_LITTLE_ENDIAN);
     } else {
         flags = 0;
@@ -753,19 +783,8 @@ dissect_btbredr_rf(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *da
     lap = tvb_get_uint32(tvb, offset, ENC_LITTLE_ENDIAN) & 0xffffff;
     offset += 4;
 
-    if (!is_reserved_lap(lap)) {
-        wmem_tree_key_t key[4];
-        key[0].length = 1;
-        key[0].key = &interface_id;
-        key[1].length = 1;
-        key[1].key = &adapter_id;
-        key[2].length = 1;
-        key[2].key = &lap;
-        key[3].length = 0;
-        key[3].key = NULL;
-
-        device_info = (device_info_t *) wmem_tree_lookup32_array(device_info_tree, key);
-    }
+    if (!is_reserved_lap(lap))
+        device_info = lookup_device_info(interface_id, adapter_id, lap, pinfo->num);
 
     if (device_info) {
         direction = (device_info->dir == pinfo->p2p_dir) ? BDADDR_CENTRAL : BDADDR_PERIPHERAL;
@@ -820,57 +839,40 @@ dissect_btbredr_rf(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *da
         header_tree = proto_item_add_subtree(header_item, ett_bluetooth_header);
 
         proto_tree_add_item(header_tree, hf_packet_header_reserved, tvb, offset, 4, ENC_LITTLE_ENDIAN);
-        proto_tree_add_item(header_tree, hf_packet_header_broken_lt_addr, tvb, offset, 4, ENC_LITTLE_ENDIAN);
-        ltaddr = (tvb_get_uint32(tvb, offset, ENC_LITTLE_ENDIAN) >> 15) & 7;
+        proto_tree_add_item_ret_uint(header_tree, hf_packet_header_broken_lt_addr, tvb, offset, 4, ENC_LITTLE_ENDIAN, &ltaddr);
         arqn = (tvb_get_uint32(tvb, offset, ENC_LITTLE_ENDIAN) >> 9) & 1;
         seqn = (tvb_get_uint32(tvb, offset, ENC_LITTLE_ENDIAN) >> 8) & 1;
 
         if (payload_and_transport == (TRANSPORT_SCO | PAYLOAD_BR)) {
-            proto_tree_add_item(header_tree, hf_packet_header_broken_type_sco_br, tvb, offset, 4, ENC_LITTLE_ENDIAN);
-
-            packet_type = (tvb_get_uint8(tvb, offset + 1) >> 3) & 0xF;
+            proto_tree_add_item_ret_uint(header_tree, hf_packet_header_broken_type_sco_br, tvb, offset, 4, ENC_LITTLE_ENDIAN, &packet_type);
             packet_type_str = val_to_str_const(packet_type, packet_type_sco_br_vals, "Unknown");
             packet_type_table = packet_type_sco_br_table;
         } else if (payload_and_transport == (TRANSPORT_eSCO | PAYLOAD_BR)) {
-            proto_tree_add_item(header_tree, hf_packet_header_broken_type_esco_br, tvb, offset, 4, ENC_LITTLE_ENDIAN);
-
-            packet_type = (tvb_get_uint8(tvb, offset + 1) >> 3) & 0xF;
+            proto_tree_add_item_ret_uint(header_tree, hf_packet_header_broken_type_esco_br, tvb, offset, 4, ENC_LITTLE_ENDIAN, &packet_type);
             packet_type_str = val_to_str_const(packet_type, packet_type_esco_br_vals, "Unknown");
             packet_type_table = packet_type_esco_br_table;
         } else if (payload_and_transport == (TRANSPORT_eSCO | PAYLOAD_EDR_2) || payload_and_transport == (TRANSPORT_eSCO | PAYLOAD_EDR_3)) {
-            proto_tree_add_item(header_tree, hf_packet_header_broken_type_esco_edr, tvb, offset, 4, ENC_LITTLE_ENDIAN);
-
-            packet_type = (tvb_get_uint8(tvb, offset + 1) >> 3) & 0xF;
+            proto_tree_add_item_ret_uint(header_tree, hf_packet_header_broken_type_esco_edr, tvb, offset, 4, ENC_LITTLE_ENDIAN, &packet_type);
             packet_type_str = val_to_str_const(packet_type, packet_type_esco_edr_vals, "Unknown");
             packet_type_table = packet_type_esco_edr_table;
         } else if (payload_and_transport == (TRANSPORT_ACL | PAYLOAD_BR)) {
-            proto_tree_add_item(header_tree, hf_packet_header_broken_type_acl_br, tvb, offset, 4, ENC_LITTLE_ENDIAN);
-
-            packet_type = (tvb_get_uint8(tvb, offset + 1) >> 3) & 0xF;
+            proto_tree_add_item_ret_uint(header_tree, hf_packet_header_broken_type_acl_br, tvb, offset, 4, ENC_LITTLE_ENDIAN, &packet_type);
             packet_type_str = val_to_str_const(packet_type, packet_type_acl_br_vals, "Unknown");
             packet_type_table = packet_type_acl_br_table;
         } else if (payload_and_transport == (TRANSPORT_ACL | PAYLOAD_EDR_2) || payload_and_transport == (TRANSPORT_ACL | PAYLOAD_EDR_3)) {
-            proto_tree_add_item(header_tree, hf_packet_header_broken_type_acl_edr, tvb, offset, 4, ENC_LITTLE_ENDIAN);
-
-            packet_type = (tvb_get_uint8(tvb, offset + 1) >> 3) & 0xF;
+            proto_tree_add_item_ret_uint(header_tree, hf_packet_header_broken_type_acl_edr, tvb, offset, 4, ENC_LITTLE_ENDIAN, &packet_type);
             packet_type_str = val_to_str_const(packet_type, packet_type_acl_edr_vals, "Unknown");
             packet_type_table = packet_type_acl_edr_table;
         } else if (payload_and_transport == (TRANSPORT_CPB | PAYLOAD_BR)) {
-            proto_tree_add_item(header_tree, hf_packet_header_broken_type_cpb_br, tvb, offset, 4, ENC_LITTLE_ENDIAN);
-
-            packet_type = (tvb_get_uint8(tvb, offset + 1) >> 3) & 0xF;
+            proto_tree_add_item_ret_uint(header_tree, hf_packet_header_broken_type_cpb_br, tvb, offset, 4, ENC_LITTLE_ENDIAN, &packet_type);
             packet_type_str = val_to_str_const(packet_type, packet_type_cpb_br_vals, "Unknown");
             packet_type_table = packet_type_cpb_br_table;
-        } else if (payload_and_transport == (TRANSPORT_CPB | PAYLOAD_EDR_2) || payload_and_transport == (TRANSPORT_ACL | PAYLOAD_EDR_3)) {
-            proto_tree_add_item(header_tree, hf_packet_header_broken_type_cpb_edr, tvb, offset, 4, ENC_LITTLE_ENDIAN);
-
-            packet_type = (tvb_get_uint8(tvb, offset + 1) >> 3) & 0xF;
+        } else if (payload_and_transport == (TRANSPORT_CPB | PAYLOAD_EDR_2) || payload_and_transport == (TRANSPORT_CPB | PAYLOAD_EDR_3)) {
+            proto_tree_add_item_ret_uint(header_tree, hf_packet_header_broken_type_cpb_edr, tvb, offset, 4, ENC_LITTLE_ENDIAN, &packet_type);
             packet_type_str = val_to_str_const(packet_type, packet_type_cpb_edr_vals, "Unknown");
             packet_type_table = packet_type_cpb_edr_table;
         } else if ((payload_and_transport >> 4) == TRANSPORT_ANY) {
-            proto_tree_add_item(header_tree, hf_packet_header_broken_type_any, tvb, offset, 4, ENC_LITTLE_ENDIAN);
-
-            packet_type = (tvb_get_uint8(tvb, offset + 1) >> 3) & 0xF;
+            proto_tree_add_item_ret_uint(header_tree, hf_packet_header_broken_type_any, tvb, offset, 4, ENC_LITTLE_ENDIAN, &packet_type);
             packet_type_str = val_to_str_const(packet_type, packet_type_any_vals, "Unknown");
         } else {
             proto_tree_add_item(header_tree, hf_packet_header_broken_type, tvb, offset, 4, ENC_LITTLE_ENDIAN);
@@ -885,57 +887,40 @@ dissect_btbredr_rf(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *da
         header_item = proto_tree_add_item(btbredr_rf_tree, hf_packet_header, tvb, offset, 4, ENC_LITTLE_ENDIAN);
         header_tree = proto_item_add_subtree(header_item, ett_bluetooth_header);
 
-        proto_tree_add_item(header_tree, hf_packet_header_lt_addr, tvb, offset, 4, ENC_LITTLE_ENDIAN);
-        ltaddr = tvb_get_uint32(tvb, offset, ENC_LITTLE_ENDIAN) & 7;
+        proto_tree_add_item_ret_uint(header_tree, hf_packet_header_lt_addr, tvb, offset, 4, ENC_LITTLE_ENDIAN, &ltaddr);
         arqn = (tvb_get_uint32(tvb, offset, ENC_LITTLE_ENDIAN) >> 8) & 1;
         seqn = (tvb_get_uint32(tvb, offset, ENC_LITTLE_ENDIAN) >> 9) & 1;
 
         if (payload_and_transport == (TRANSPORT_SCO | PAYLOAD_BR)) {
-            proto_tree_add_item(header_tree, hf_packet_header_type_sco_br, tvb, offset, 4, ENC_LITTLE_ENDIAN);
-
-            packet_type = (tvb_get_uint8(tvb, offset) >> 3) & 0xF;
+            proto_tree_add_item_ret_uint(header_tree, hf_packet_header_type_sco_br, tvb, offset, 4, ENC_LITTLE_ENDIAN, &packet_type);
             packet_type_str = val_to_str_const(packet_type, packet_type_sco_br_vals, "Unknown");
             packet_type_table = packet_type_sco_br_table;
         } else if (payload_and_transport == (TRANSPORT_eSCO | PAYLOAD_BR)) {
-            proto_tree_add_item(header_tree, hf_packet_header_type_esco_br, tvb, offset, 4, ENC_LITTLE_ENDIAN);
-
-            packet_type = (tvb_get_uint8(tvb, offset) >> 3) & 0xF;
+            proto_tree_add_item_ret_uint(header_tree, hf_packet_header_type_esco_br, tvb, offset, 4, ENC_LITTLE_ENDIAN, &packet_type);
             packet_type_str = val_to_str_const(packet_type, packet_type_esco_br_vals, "Unknown");
             packet_type_table = packet_type_esco_br_table;
         } else if (payload_and_transport == (TRANSPORT_eSCO | PAYLOAD_EDR_2) || payload_and_transport == (TRANSPORT_eSCO | PAYLOAD_EDR_3)) {
-            proto_tree_add_item(header_tree, hf_packet_header_type_esco_edr, tvb, offset, 4, ENC_LITTLE_ENDIAN);
-
-            packet_type = (tvb_get_uint8(tvb, offset) >> 3) & 0xF;
+            proto_tree_add_item_ret_uint(header_tree, hf_packet_header_type_esco_edr, tvb, offset, 4, ENC_LITTLE_ENDIAN, &packet_type);
             packet_type_str = val_to_str_const(packet_type, packet_type_esco_edr_vals, "Unknown");
             packet_type_table = packet_type_esco_edr_table;
         } else if (payload_and_transport == (TRANSPORT_ACL | PAYLOAD_BR)) {
-            proto_tree_add_item(header_tree, hf_packet_header_type_acl_br, tvb, offset, 4, ENC_LITTLE_ENDIAN);
-
-            packet_type = (tvb_get_uint8(tvb, offset) >> 3) & 0xF;
+            proto_tree_add_item_ret_uint(header_tree, hf_packet_header_type_acl_br, tvb, offset, 4, ENC_LITTLE_ENDIAN, &packet_type);
             packet_type_str = val_to_str_const(packet_type, packet_type_acl_br_vals, "Unknown");
             packet_type_table = packet_type_acl_br_table;
         } else if (payload_and_transport == (TRANSPORT_ACL | PAYLOAD_EDR_2) || payload_and_transport == (TRANSPORT_ACL | PAYLOAD_EDR_3)) {
-            proto_tree_add_item(header_tree, hf_packet_header_type_acl_edr, tvb, offset, 4, ENC_LITTLE_ENDIAN);
-
-            packet_type = (tvb_get_uint8(tvb, offset) >> 3) & 0xF;
+            proto_tree_add_item_ret_uint(header_tree, hf_packet_header_type_acl_edr, tvb, offset, 4, ENC_LITTLE_ENDIAN, &packet_type);
             packet_type_str = val_to_str_const(packet_type, packet_type_acl_edr_vals, "Unknown");
             packet_type_table = packet_type_acl_edr_table;
         } else if (payload_and_transport == (TRANSPORT_CPB | PAYLOAD_BR)) {
-            proto_tree_add_item(header_tree, hf_packet_header_type_cpb_br, tvb, offset, 4, ENC_LITTLE_ENDIAN);
-
-            packet_type = (tvb_get_uint8(tvb, offset) >> 3) & 0xF;
+            proto_tree_add_item_ret_uint(header_tree, hf_packet_header_type_cpb_br, tvb, offset, 4, ENC_LITTLE_ENDIAN, &packet_type);
             packet_type_str = val_to_str_const(packet_type, packet_type_cpb_br_vals, "Unknown");
             packet_type_table = packet_type_cpb_br_table;
-        } else if (payload_and_transport == (TRANSPORT_CPB | PAYLOAD_EDR_2) || payload_and_transport == (TRANSPORT_ACL | PAYLOAD_EDR_3)) {
-            proto_tree_add_item(header_tree, hf_packet_header_type_cpb_edr, tvb, offset, 4, ENC_LITTLE_ENDIAN);
-
-            packet_type = (tvb_get_uint8(tvb, offset) >> 3) & 0xF;
+        } else if (payload_and_transport == (TRANSPORT_CPB | PAYLOAD_EDR_2) || payload_and_transport == (TRANSPORT_CPB | PAYLOAD_EDR_3)) {
+            proto_tree_add_item_ret_uint(header_tree, hf_packet_header_type_cpb_edr, tvb, offset, 4, ENC_LITTLE_ENDIAN, &packet_type);
             packet_type_str = val_to_str_const(packet_type, packet_type_cpb_edr_vals, "Unknown");
             packet_type_table = packet_type_cpb_edr_table;
         } else if ((payload_and_transport >> 4) == TRANSPORT_ANY) {
-            proto_tree_add_item(header_tree, hf_packet_header_type_any, tvb, offset, 4, ENC_LITTLE_ENDIAN);
-
-            packet_type = (tvb_get_uint8(tvb, offset) >> 3) & 0xF;
+            proto_tree_add_item_ret_uint(header_tree, hf_packet_header_type_any, tvb, offset, 4, ENC_LITTLE_ENDIAN, &packet_type);
             packet_type_str = val_to_str_const(packet_type, packet_type_any_vals, "Unknown");
         } else {
             proto_tree_add_item(header_tree, hf_packet_header_type, tvb, offset, 4, ENC_LITTLE_ENDIAN);
@@ -1416,7 +1401,7 @@ dissect_btbredr_rf(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *da
        default:
            break;
        }
-   } else if (payload_and_transport == (TRANSPORT_CPB | PAYLOAD_EDR_2) || payload_and_transport == (TRANSPORT_ACL | PAYLOAD_EDR_3)) {
+   } else if (payload_and_transport == (TRANSPORT_CPB | PAYLOAD_EDR_2) || payload_and_transport == (TRANSPORT_CPB | PAYLOAD_EDR_3)) {
        switch (packet_type) {
        case 0: // NULL
            isochronous_length = 0;
@@ -1524,7 +1509,7 @@ dissect_btbredr_rf(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *da
                tvbuff_t       *next_tvb;
 
                next_tvb = tvb_new_subset_remaining(tvb, offset);
-               if (packet_type_table && packet_type > PACKET_TYPE_UNKNOWN &&
+               if (packet_type_table && packet_type != PACKET_TYPE_UNKNOWN &&
                    dissector_try_uint_with_data(packet_type_table, packet_type, next_tvb, pinfo, tree, true, bluetooth_data)) {
                    offset = tvb_reported_length(tvb);
                } else {
@@ -1705,6 +1690,7 @@ dissect_btbredr_rf(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *da
                                    break;
                                }
                                pinfo->fragmented = true;
+                               next_tvb = NULL;
                                if (!frame_info->retransmit && connection_info && direction >= 0) {
                                    unsigned pdu_len = data_length - data_header;
                                    if (!pinfo->fd->visited) {
@@ -1836,6 +1822,9 @@ dissect_btbredr_fhs(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *d
     connection_info_t  *connection_info = NULL;
     btbredr_fhs_data_t *fhs_data = (btbredr_fhs_data_t *) data;
 
+    if (fhs_data == NULL)
+        return 0;
+
     btbredr_fhs_item = proto_tree_add_item(tree, proto_btbredr_fhs, tvb, offset, -1, ENC_NA);
     btbredr_fhs_tree = proto_item_add_subtree(btbredr_fhs_item, ett_btbredr_fhs);
 
@@ -1875,31 +1864,31 @@ dissect_btbredr_fhs(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *d
     offset += 4;
     ltaddr = ltaddr_clk_pgscan & 0x00000007;
 
-    {
-        wmem_tree_key_t key[4];
+    device_info = lookup_device_info(interface_id, adapter_id, lap, pinfo->num);
+    if (!device_info && !pinfo->fd->visited) {
+        wmem_tree_key_t key[5];
         key[0].length = 1;
         key[0].key = &interface_id;
         key[1].length = 1;
         key[1].key = &adapter_id;
         key[2].length = 1;
         key[2].key = &lap;
-        key[3].length = 0;
-        key[3].key = NULL;
+        key[3].length = 1;
+        key[3].key = &pinfo->num;
+        key[4].length = 0;
+        key[4].key = NULL;
 
-        device_info = (device_info_t *) wmem_tree_lookup32_array(device_info_tree, key);
-        if (!device_info && !pinfo->fd->visited) {
-            device_info = wmem_new0(wmem_file_scope(), device_info_t);
-            device_info->interface_id   = interface_id;
-            device_info->adapter_id     = adapter_id;
-            device_info->bd_addr[0]     = nap >> 8;
-            device_info->bd_addr[1]     = nap >> 0;
-            device_info->bd_addr[2]     = uap;
-            device_info->bd_addr[3]     = lap >> 16;
-            device_info->bd_addr[4]     = lap >> 8;
-            device_info->bd_addr[5]     = lap;
-            device_info->dir            = pinfo->p2p_dir;
-            wmem_tree_insert32_array(device_info_tree, key, device_info);
-        }
+        device_info = wmem_new0(wmem_file_scope(), device_info_t);
+        device_info->interface_id   = interface_id;
+        device_info->adapter_id     = adapter_id;
+        device_info->bd_addr[0]     = nap >> 8;
+        device_info->bd_addr[1]     = nap >> 0;
+        device_info->bd_addr[2]     = uap;
+        device_info->bd_addr[3]     = lap >> 16;
+        device_info->bd_addr[4]     = lap >> 8;
+        device_info->bd_addr[5]     = lap;
+        device_info->dir            = pinfo->p2p_dir;
+        wmem_tree_insert32_array(device_info_tree, key, device_info);
     }
     if (ltaddr) {
         connection_info = lookup_connection_info(interface_id, adapter_id, lap, ltaddr, pinfo->num);
@@ -2018,6 +2007,7 @@ proto_register_btbredr_rf(void)
             FT_INT16, BASE_DEC, NULL, 0x00,
             NULL, HFILL }
         },
+        /* TODO: should have a 24-bit mask? */
         {  &hf_lower_address_part,
             { "Lower Address Part",                             "btbredr_rf.lower_address_part",
             FT_UINT32, BASE_HEX, NULL, 0x00,
@@ -2524,6 +2514,9 @@ proto_register_btbredr_rf(void)
 
     expert_module = expert_register_protocol(proto_btbredr_rf);
     expert_register_field_array(expert_module, ei, array_length(ei));
+
+    reassembly_table_register(&l2cap_msg_reassembly_table,
+        &addresses_reassembly_table_functions);
 }
 
 void

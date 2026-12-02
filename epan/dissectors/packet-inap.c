@@ -1465,10 +1465,13 @@ dissect_inap_CriticalityType(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned 
 
 static unsigned
 dissect_inap_T_code_local(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
+  /* A Code inside an ExtensionField must not replace the operation code */
+  uint32_t local_code = 0;
     offset = dissect_ber_integer(implicit_tag, actx, tree, tvb, offset, hf_index,
-                                                &opcode);
+                                                &local_code);
 
   if (is_ExtensionField == false){
+    opcode = local_code;
     if (inap_opcode_type == INAP_OPCODE_RETURN_ERROR){
       errorCode = opcode;
       col_append_str(actx->pinfo->cinfo, COL_INFO, val_to_str(actx->pinfo->pool, errorCode, inap_err_code_string_vals, "Unknown INAP error (%u)"));
@@ -1527,10 +1530,9 @@ dissect_inap_T_value(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _
   if (obj_id){
     offset=call_ber_oid_callback(obj_id, tvb, offset, actx->pinfo, ext_tree, NULL);
   }else{
-    call_data_dissector(tvb, actx->pinfo, ext_tree);
-    offset = tvb_reported_length_remaining(tvb,offset);
+    call_data_dissector(tvb_new_subset_remaining(tvb, offset), actx->pinfo, ext_tree);
+    offset += tvb_reported_length_remaining(tvb, offset);
   }
-  is_ExtensionField = false;
 
 
 
@@ -1554,6 +1556,8 @@ dissect_inap_ExtensionField(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned o
 
   offset = dissect_ber_sequence(implicit_tag, actx, tree, tvb, offset,
                                    ExtensionField_sequence, hf_index, ett_inap_ExtensionField);
+
+  is_ExtensionField = false;
 
   return offset;
 }
@@ -1748,7 +1752,8 @@ dissect_inap_Digits(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U
     ett = ett_inap_additionalCallingPartyNumber;
   } else if (hf_index == hf_inap_assistingSSPIPRoutingAddress) {
     ett = ett_inap_assistingSSPIPRoutingAddress;
-  } else if (hf_index == hf_inap_correlationID) {
+  } else if (hf_index == hf_inap_correlationID ||
+             hf_index == hf_inap_bcsmEventCorrelationID) {
     ett = ett_inap_correlationID;
     digits = (opcode != opcode_assistRequestInstructions) ? true : false;
   } else if (hf_index == hf_inap_calledAddressValue) {
@@ -1783,6 +1788,9 @@ dissect_inap_Digits(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U
   } else if (hf_index == hf_inap_digitsResponse) {
     ett = ett_inap_digitsResponse;
     digits = true;
+  } else {
+    /* Unknown user of Digits: leave it as an OCTET STRING. */
+    return offset;
   }
 
   subtree = proto_item_add_subtree(actx->created_item, ett);
@@ -9409,15 +9417,12 @@ static unsigned dissect_returnErrorData(proto_tree *tree, tvbuff_t *tvb, unsigne
       break;
   default:
     proto_tree_add_expert_format_remaining(tree, actx->pinfo, &ei_inap_unknown_returnErrorData,
-                                 tvb, offset, "Unknown returnErrorData %d", opcode);
+                                 tvb, offset, "Unknown returnErrorData %d", errorCode);
   }
   return offset;
 }
 
 
-
-static uint8_t inap_pdu_type;
-static uint8_t inap_pdu_size;
 
 
 static int
@@ -9436,14 +9441,12 @@ dissect_inap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree, void *d
     item = proto_tree_add_item(parent_tree, proto_inap, tvb, 0, -1, ENC_NA);
     tree = proto_item_add_subtree(item, ett_inap);
   }
-  inap_pdu_type = tvb_get_uint8(tvb, offset)&0x0f;
-  /* Get the length and add 2 */
-  inap_pdu_size = tvb_get_uint8(tvb, offset+1)+2;
   opcode = 0;
+  errorCode = 0;
   is_ExtensionField =false;
   dissect_inap_ROS(true, tvb, offset, &asn1_ctx, tree, -1);
 
-  return inap_pdu_size;
+  return tvb_captured_length(tvb);
 }
 
 /*--- proto_reg_handoff_inap ---------------------------------------*/

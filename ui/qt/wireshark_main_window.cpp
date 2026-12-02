@@ -7,6 +7,8 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+#define WS_LOG_DOMAIN LOG_DOMAIN_QTUI
+
 #include "main_application.h"
 #include "wireshark_main_window.h"
 #include "in_packet_search.h"
@@ -64,6 +66,8 @@ DIAG_ON(frame-larger-than=)
 #include "interface_toolbar.h"
 #include "packet_diagram.h"
 #include "packet_list.h"
+#include <ui/qt/widgets/packet_list_pane.h>
+#include "preferences_dialog.h"
 #include "proto_tree.h"
 #include "simple_dialog.h"
 #include "tap_parameter_dialog.h"
@@ -75,9 +79,13 @@ DIAG_ON(frame-larger-than=)
 #include <ui/qt/widgets/filter_expression_toolbar.h>
 
 #include <ui/qt/utils/color_utils.h>
+#include <ui/qt/utils/font_manager.h>
+#include <ui/qt/utils/zoom_scaling.h>
 #include <ui/qt/utils/profile_switcher.h>
 #include <ui/qt/utils/qt_ui_utils.h>
-#include <ui/qt/utils/stock_icon.h>
+#include <ui/qt/utils/themes/contrast_adapt_icon.h>
+#include <ui/qt/utils/themes/themed_icon.h>
+#include <ui/qt/utils/theme_manager.h>
 #include <ui/qt/utils/variant_pointer.h>
 #include <ui/qt/utils/workspace_state.h>
 #include <ui/qt/utils/software_update.h>
@@ -209,10 +217,10 @@ static void plugin_if_mainwindow_get_ws_info(GHashTable * data_set)
     if (cf) {
         ws_info->cf_count = cf->count;
 
-        QList<int> rows = gbl_cur_main_window_->selectedRows();
+        QList<frame_data *> frames = gbl_cur_main_window_->selectedFrames();
         frame_data * fdata = NULL;
-        if (rows.count() > 0)
-            fdata = gbl_cur_main_window_->frameDataForRow(rows.at(0));
+        if (frames.count() > 0)
+            fdata = frames.at(0);
 
         if (cf->state == FILE_READ_DONE && fdata) {
             ws_info->cf_framenr = fdata->num;
@@ -247,12 +255,9 @@ static void plugin_if_mainwindow_get_frame_data(GHashTable* data_set)
         g_hash_table_lookup_extended(data_set, "user_data", NULL, (void**)&user_data) &&
         g_hash_table_lookup_extended(data_set, "ret_value_ptr", NULL, (void**)&ret_value_ptr))
     {
-        QList<int> rows = gbl_cur_main_window_->selectedRows();
-        if (rows.count() > 0) {
-            frame_data* fdata = gbl_cur_main_window_->frameDataForRow(rows.at(0));
-            if (fdata) {
-                *ret_value_ptr = extract_cb(fdata, user_data);
-            }
+        QList<frame_data *> frames = gbl_cur_main_window_->selectedFrames();
+        if (frames.count() > 0) {
+            *ret_value_ptr = extract_cb(frames.at(0), user_data);
         }
     }
 }
@@ -349,6 +354,7 @@ WiresharkMainWindow::WiresharkMainWindow(QWidget *parent) :
     time_precision_actions_(NULL),
     funnel_statistics_(NULL),
     action_telephony_dis_streams_(NULL),
+    action_telephony_imsi_list_(NULL),
     freeze_focus_(NULL),
     was_maximized_(false),
     capture_stopping_(false),
@@ -359,10 +365,8 @@ WiresharkMainWindow::WiresharkMainWindow(QWidget *parent) :
 #ifdef HAVE_LIBPCAP
     , capture_options_dialog_(NULL)
     , info_data_()
-    , in_packet_search_(nullptr)
-#else
-    , in_packet_search_(nullptr)
 #endif
+    , in_packet_search_(nullptr)
 {
     if (!gbl_cur_main_window_) {
         connect(mainApp, &MainApplication::openStatCommandDialog, this, &WiresharkMainWindow::openStatCommandDialog);
@@ -386,6 +390,10 @@ WiresharkMainWindow::WiresharkMainWindow(QWidget *parent) :
     action_telephony_dis_streams_->setObjectName(QStringLiteral("actionTelephonyDisStreams"));
     action_telephony_dis_streams_->setToolTip(tr("Show and analyze DIS radio streams"));
 
+    action_telephony_imsi_list_ = new QAction(tr("IMSI List"), this);
+    action_telephony_imsi_list_->setObjectName(QStringLiteral("actionTelephonyImsiList"));
+    action_telephony_imsi_list_->setToolTip(tr("Show all IMSIs in the capture"));
+
 #ifdef HAVE_LUA
     QAction *luaDebuggerAction = new QAction(tr("Lua Debugger"), this);
     connect(luaDebuggerAction, &QAction::triggered, this,
@@ -400,7 +408,11 @@ WiresharkMainWindow::WiresharkMainWindow(QWidget *parent) :
     recent_captures_menu_ = main_ui_->menuOpenRecentCaptureFile;
     no_recent_files_action_ = main_ui_->actionDummyNoFilesFound;
 
+#ifdef HAVE_SOFTWARE_UPDATE
     main_ui_->actionHelpCheckUpdates->setEnabled(SoftwareUpdate::plattformSupported());
+#else
+    main_ui_->actionHelpCheckUpdates->setVisible(false);
+#endif
 
 #if defined(HAVE_LIBNL) && defined(HAVE_NL80211)
     wireless_frame_ = new WirelessFrame(this);
@@ -425,6 +437,10 @@ WiresharkMainWindow::WiresharkMainWindow(QWidget *parent) :
             << REGISTER_TOOLS_GROUP_UNSORTED;
 
     setWindowIcon(mainApp->normalIcon());
+    // The Website and Wiki help items lead to the project's own pages, so they carry
+    // the application icon.
+    main_ui_->actionHelpWebsite->setIcon(mainApp->normalIcon());
+    main_ui_->actionHelpWiki->setIcon(mainApp->normalIcon());
     updateTitlebar();
     setMenusForCaptureFile();
     setForCapturedPackets(false);
@@ -475,6 +491,18 @@ WiresharkMainWindow::WiresharkMainWindow(QWidget *parent) :
 
     initMainToolbarIcons();
 
+    // Here rather than in initMainToolbarIcons(), which runs again on every
+    // palette change and would add another spacer each time.
+    QWidget *appearance_spacer = new QWidget(main_ui_->mainToolBar);
+    appearance_spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    appearance_mode_spacer_ = main_ui_->mainToolBar->addWidget(appearance_spacer);
+    main_ui_->mainToolBar->addAction(main_ui_->actionViewAppearanceMode);
+    connect(ThemeManager::instance(), &ThemeManager::themeChanged,
+            this, &WiresharkMainWindow::updateAppearanceModeAction);
+    connect(mainApp, &MainApplication::preferencesChanged,
+            this, &WiresharkMainWindow::updateAppearanceModeButton);
+    updateAppearanceModeButton();
+
     main_ui_->displayFilterToolBar->insertWidget(main_ui_->actionNewDisplayFilterExpression, df_combo_box_);
 
     // Make sure filter expressions overflow into a menu instead of a
@@ -515,22 +543,33 @@ WiresharkMainWindow::WiresharkMainWindow(QWidget *parent) :
 #endif
 
     // Set OS specific shortcuts for fullscreen mode
-#if defined(Q_OS_MAC)
+#if defined(Q_OS_MACOS)
     main_ui_->actionViewFullScreen->setShortcut(QKeySequence::FullScreen);
 #else
     main_ui_->actionViewFullScreen->setShortcut(QKeySequence(Qt::Key_F11));
 #endif
 
-#if defined(Q_OS_MAC)
+    // Ctrl+= zooms in as well, so the user does not need Shift on
+    // keyboards where '+' shares a key with '='. Set once here: the
+    // palette change handler re-runs initMainToolbarIcons(), and
+    // appending there would duplicate the sequence and make it ambiguous.
+    QList<QKeySequence> zi_seq = main_ui_->actionViewZoomIn->shortcuts();
+    zi_seq << QKeySequence(Qt::CTRL | Qt::Key_Equal);
+    main_ui_->actionViewZoomIn->setShortcuts(zi_seq);
 
-    main_ui_->goToPacketLabel->setAttribute(Qt::WA_MacSmallSize, true);
-    main_ui_->goToLineEdit->setAttribute(Qt::WA_MacSmallSize, true);
-    main_ui_->goToGo->setAttribute(Qt::WA_MacSmallSize, true);
-    main_ui_->goToCancel->setAttribute(Qt::WA_MacSmallSize, true);
+#if defined(Q_OS_MACOS)
+
+    ZoomScaling::scaleMacControlSize(main_ui_->goToPacketLabel);
+    ZoomScaling::scaleMacControlSize(main_ui_->goToLineEdit);
+    ZoomScaling::scaleMacControlSize(main_ui_->goToGo);
+    ZoomScaling::scaleMacControlSize(main_ui_->goToCancel);
 
     main_ui_->actionEditPreferences->setMenuRole(QAction::PreferencesRole);
 
-#endif // Q_OS_MAC
+#endif // Q_OS_MACOS
+
+    ZoomScaling::scaleSizeLimits(main_ui_->goToGo);
+    ZoomScaling::scaleSizeLimits(main_ui_->goToCancel);
 
     connect(main_ui_->goToGo, &QPushButton::pressed, this, &WiresharkMainWindow::goToGoClicked);
     connect(main_ui_->goToCancel, &QPushButton::pressed, this, &WiresharkMainWindow::goToCancelClicked);
@@ -542,6 +581,7 @@ WiresharkMainWindow::WiresharkMainWindow(QWidget *parent) :
     QIntValidator *goToLineQiv = new QIntValidator(0,MAX_GOTO_LINE,this);
     main_ui_->goToLineEdit->setValidator(goToLineQiv);
 
+#ifdef HAVE_SOFTWARE_UPDATE
     if (SoftwareUpdate::plattformSupported())
     {
         connect(main_ui_->actionHelpCheckUpdates, &QAction::triggered,  this, []() {
@@ -550,20 +590,28 @@ WiresharkMainWindow::WiresharkMainWindow(QWidget *parent) :
     } else {
         main_ui_->actionHelpCheckUpdates->setToolTip(tr("Software update checking is not available on this platform."));
     }
+#endif
 
-    master_split_ = main_ui_->splitterMaster;
+    master_split_.setObjectName("splitterMaster");
+    master_split_.setAccessibleName(tr("Main View Splitter"));
+    master_split_.setAccessibleDescription(tr("Contains the packet list, protocol tree, and packet bytes."));
+    master_split_.setFocusPolicy(Qt::NoFocus);
     extra_split_.setObjectName("splitterExtra");
     extra_split_.setAccessibleName(tr("Extra View Splitter"));
     extra_split_.setAccessibleDescription(tr("Contains packet extras and bytes views."));
     extra_split_.setFocusPolicy(Qt::NoFocus);
+    master_split_.setChildrenCollapsible(false);
     extra_split_.setChildrenCollapsible(false);
+    main_ui_->mainStack->addWidget(&master_split_);
 
     empty_pane_.setObjectName("emptyPane");
     empty_pane_.setVisible(false);
 
-    packet_list_ = new PacketList(master_split_);
+    packet_list_pane_ = new PacketListPane(&master_split_);
+    packet_list_ = packet_list_pane_->packetList();
     main_ui_->wirelessTimelineWidget->setPacketList(packet_list_);
     connect(packet_list_, &PacketList::framesSelected, this, &WiresharkMainWindow::setMenusForSelectedPacket);
+    connect(packet_list_, &PacketList::pinnedRowsChanged, this, &WiresharkMainWindow::setMenusForSelectedPacket);
     connect(packet_list_, &PacketList::framesSelected, this, &WiresharkMainWindow::framesSelected);
 
     QAction *action = main_ui_->menuPacketComment->addAction(tr("Add New Comment…"));
@@ -571,7 +619,7 @@ WiresharkMainWindow::WiresharkMainWindow(QWidget *parent) :
     action->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_C));
     connect(main_ui_->menuPacketComment, &QMenu::aboutToShow, this, &WiresharkMainWindow::setEditCommentsMenu);
 
-    proto_tree_ = new ProtoTree(master_split_);
+    proto_tree_ = new ProtoTree(&master_split_);
     proto_tree_->installEventFilter(this);
 
     in_packet_search_ = new InPacketSearch(proto_tree_, this);
@@ -584,7 +632,7 @@ WiresharkMainWindow::WiresharkMainWindow(QWidget *parent) :
     packet_list_->setProfileSwitcher(profile_switcher_);
     packet_list_->installEventFilter(this);
 
-    packet_diagram_ = new PacketDiagram(master_split_);
+    packet_diagram_ = new PacketDiagram(&master_split_);
 
     main_stack_ = main_ui_->mainStack;
     welcome_page_ = main_ui_->welcomePage;
@@ -604,7 +652,7 @@ WiresharkMainWindow::WiresharkMainWindow(QWidget *parent) :
     connect(mainApp, &WiresharkApplication::captureActive,
             this, &WiresharkMainWindow::captureActive);
 
-    data_source_tab_ = new DataSourceTab(master_split_);
+    data_source_tab_ = new DataSourceTab(&master_split_);
 
     // Packet list and proto tree must exist before these are called.
     setMenusForSelectedPacket();
@@ -696,7 +744,7 @@ WiresharkMainWindow::WiresharkMainWindow(QWidget *parent) :
             this, &WiresharkMainWindow::redissectPackets);
 
     connect(proto_tree_, &ProtoTree::showDistributionDialog,
-            this, qOverload<const QString&>(&WiresharkMainWindow::showDistributionDialog));
+            this, &MainWindow::showDistributionDialog);
 
     connect(main_ui_->statusBar, &MainStatusBar::showExpertInfo, this, [=]() {
         statCommandExpertInfo(NULL, NULL);
@@ -757,7 +805,7 @@ WiresharkMainWindow::WiresharkMainWindow(QWidget *parent) :
     main_ui_->actionHelpContents->setToolTip(gchar_free_to_qstring(topic_action_url(HELP_CONTENT)));
     main_ui_->actionHelpWebsite->setToolTip(gchar_free_to_qstring(topic_action_url(ONLINEPAGE_WIRESHARK_HOME)));
     main_ui_->actionHelpFAQ->setToolTip(gchar_free_to_qstring(topic_action_url(ONLINEPAGE_FAQ)));
-    main_ui_->actionHelpAsk->setToolTip(gchar_free_to_qstring(topic_action_url(ONLINEPAGE_ASK)));
+    main_ui_->actionHelpDiscord->setToolTip(gchar_free_to_qstring(topic_action_url(ONLINEPAGE_DISCORD)));
     main_ui_->actionHelpDownloads->setToolTip(gchar_free_to_qstring(topic_action_url(ONLINEPAGE_WIRESHARK_DOWNLOAD)));
     main_ui_->actionHelpWiki->setToolTip(gchar_free_to_qstring(topic_action_url(ONLINEPAGE_WIRESHARK_WIKI)));
     main_ui_->actionHelpSampleCaptures->setToolTip(gchar_free_to_qstring(topic_action_url(ONLINEPAGE_SAMPLE_CAPTURES)));
@@ -772,8 +820,13 @@ WiresharkMainWindow::~WiresharkMainWindow()
     if (previous_focus_ != nullptr) {
         disconnect(previous_focus_, &QWidget::destroyed, this, &WiresharkMainWindow::resetPreviousFocus);
     }
+    if (preferences_dialog_) {
+        // The dialog is a child of this window and is deleted after our
+        // members, so its destroyed() handler must not touch them.
+        disconnect(preferences_dialog_, nullptr, this, nullptr);
+    }
 
-#ifndef Q_OS_MAC
+#ifndef Q_OS_MACOS
     // Below dialogs inherit GeometryStateDialog
     // For reasons described in geometry_state_dialog.h no parent is set when
     // instantiating the dialogs and as a result objects are not automatically
@@ -902,7 +955,7 @@ void WiresharkMainWindow::updateStyleSheet()
     // palette (generally whether the theme is dark or not.) Some of these
     // widgets only have style sheets that vary with whether theme is dark
     // on macOS. (XXX - We could just update them all anyway.)
-#ifdef Q_OS_MAC
+#ifdef Q_OS_MACOS
     main_ui_->addressEditorFrame->updateStyleSheet();
     main_ui_->columnEditorFrame->updateStyleSheet();
     main_ui_->filterExpressionFrame->updateStyleSheet();
@@ -1145,7 +1198,7 @@ void WiresharkMainWindow::loadWindowGeometry()
 {
     int min_sensible_dimension = 200;
 
-#ifndef Q_OS_MAC
+#ifndef Q_OS_MACOS
     if (recent.gui_geometry_main_maximized) {
         // [save|restore]Geometry does a better job (on Linux and Windows)
         // of restoring to the original monitor because it saves
@@ -1219,20 +1272,20 @@ void WiresharkMainWindow::saveWindowGeometry()
         recent.gui_geometry_main_maximized = isMaximized();
     }
 
-    if (master_split_->sizes().length() > 0) {
-        recent.gui_geometry_main_upper_pane = master_split_->sizes()[0];
+    if (master_split_.sizes().length() > 0) {
+        recent.gui_geometry_main_upper_pane = master_split_.sizes()[0];
     }
 
     g_free(recent.gui_geometry_main_master_split);
     g_free(recent.gui_geometry_main_extra_split);
-    recent.gui_geometry_main_master_split = g_strdup(master_split_->saveState().toHex().constData());
+    recent.gui_geometry_main_master_split = g_strdup(master_split_.saveState().toHex().constData());
     recent.gui_geometry_main_extra_split = g_strdup(extra_split_.saveState().toHex().constData());
 
     // Saving the QSplitter state is more accurate (#19361), but save
     // the old GTK-style pane information for backwards compatibility
     // for switching back and forth with older versions.
-    if (master_split_->sizes().length() > 2) {
-        recent.gui_geometry_main_lower_pane = master_split_->sizes()[1];
+    if (master_split_.sizes().length() > 2) {
+        recent.gui_geometry_main_lower_pane = master_split_.sizes()[1];
     } else if (extra_split_.sizes().length() > 0) {
         recent.gui_geometry_main_lower_pane = extra_split_.sizes()[0];
     }
@@ -1826,8 +1879,8 @@ void WiresharkMainWindow::exportDissections(export_type_e export_type) {
 void WiresharkMainWindow::enableAggregationView(bool enable) const {
     main_ui_->actionAggregationView->setEnabled(enable);
     QString tooltip = enable ?
-        tr("Aggregation View — displays frames grouped by your configured aggregation fields.") :
-        tr("Aggregation View — displays frames grouped by your configured aggregation fields. To activate, go to Preferences → Aggregation.");
+        tr("Display frames grouped by your configured aggregation fields.") :
+        tr("Display frames grouped by your configured aggregation fields. To activate, go to Preferences → Aggregation.");
     main_ui_->actionAggregationView->setToolTip(tooltip);
 }
 
@@ -1932,7 +1985,6 @@ bool WiresharkMainWindow::tryClosingCaptureFile(QString before_what, FileCloseCo
             msg_dialog.setText(question);
             msg_dialog.setInformativeText(infotext);
 
-            // XXX Text comes from ui/gtk/stock_icons.[ch]
             // Note that the button roles differ from the GTK+ version.
             // Cancel = RejectRole
             // Save = AcceptRole
@@ -1978,7 +2030,7 @@ bool WiresharkMainWindow::tryClosingCaptureFile(QString before_what, FileCloseCo
             }
             discard_button = msg_dialog.addButton(discard_button_text, QMessageBox::DestructiveRole);
 
-#if defined(Q_OS_MAC)
+#if defined(Q_OS_MACOS)
             /*
              * In macOS, the "default button" is not necessarily the
              * button that has the input focus; Enter/Return activates
@@ -2102,7 +2154,14 @@ void WiresharkMainWindow::captureStop(bool discard) {
     }
 }
 
-void WiresharkMainWindow::initMainToolbarIcons()
+// Toolbar icons scale with the application zoom level.  The zoom is owned by
+// FontManager (it also drives text); the toolbars — as the consumers of the
+// icons — listen and re-size, rather than the icon scaling itself (which would
+// double-apply for widgets like FilterExpressionEdit that already size their
+// inline icons from the zoomed font).  The style's icon metric already follows
+// the zoom (ThemeStyler::pixelMetric), so it is used as is.  The display filter
+// toolbar shares its icon size with the status bar icons.
+void WiresharkMainWindow::updateMainToolbarIconSize()
 {
     // Normally 16 px. Reflects current GTK+ behavior and other Windows apps.
     int icon_size = style()->pixelMetric(QStyle::PM_SmallIconSize);
@@ -2114,53 +2173,119 @@ void WiresharkMainWindow::initMainToolbarIcons()
 #endif
     main_ui_->mainToolBar->setIconSize(QSize(icon_size, icon_size));
 
+    const int filter_icon_size = ZoomScaling::barIconSize();
+    main_ui_->displayFilterToolBar->setIconSize(QSize(filter_icon_size, filter_icon_size));
+}
+
+void WiresharkMainWindow::initMainToolbarIcons()
+{
+    updateMainToolbarIconSize();
+    // UniqueConnection: initMainToolbarIcons() can run more than once.
+    connect(FontManager::instance(), &FontManager::zoomChanged,
+            this, &WiresharkMainWindow::updateMainToolbarIconSize, Qt::UniqueConnection);
+
     // Toolbar actions. The GNOME HIG says that we should have a menu icon for each
     // toolbar item but that clutters up our menu. Set menu icons sparingly.
 
-    main_ui_->actionCaptureStart->setIcon(StockIcon("x-capture-start"));
-    main_ui_->actionCaptureStop->setIcon(StockIcon("x-capture-stop"));
-    main_ui_->actionCaptureRestart->setIcon(StockIcon("x-capture-restart"));
-    main_ui_->actionCaptureOptions->setIcon(StockIcon("x-capture-options"));
+    // ThemedIcon renders an SVG's silhouette as a ThemeManager token color.
+
+    // ContrastAdaptIcon keeps each SVG's own colours and adapts them for contrast
+    // against the toolbar surface; one helper for every converted icon.
+
+    main_ui_->actionCaptureStart->setIcon(ContrastAdaptIcon("capture-start"));
+    main_ui_->actionCaptureStop->setIcon(ContrastAdaptIcon("capture-stop"));
+    main_ui_->actionCaptureRestart->setIcon(ContrastAdaptIcon("capture-restart"));
+    main_ui_->actionCaptureOptions->setIcon(ThemedIcon("capture-options"));
 
     // Menu icons are disabled in wireshark_main_window.ui for these File-> items.
-    main_ui_->actionFileOpen->setIcon(StockIcon("document-open"));
-    main_ui_->actionFileSave->setIcon(StockIcon("x-capture-file-save"));
-    main_ui_->actionFileClose->setIcon(StockIcon("x-capture-file-close"));
+    main_ui_->actionFileOpen->setIcon(ThemedIcon("document-open"));
+    main_ui_->actionFileSave->setIcon(ThemedIcon("file-save"));
+    main_ui_->actionFileClose->setIcon(ThemedIcon("file-close"));
 
-    main_ui_->actionEditFindPacket->setIcon(StockIcon("edit-find"));
-    main_ui_->actionGoPreviousPacket->setIcon(StockIcon("go-previous"));
-    main_ui_->actionGoNextPacket->setIcon(StockIcon("go-next"));
-    main_ui_->actionGoGoToPacket->setIcon(StockIcon("go-jump"));
-    main_ui_->actionGoFirstPacket->setIcon(StockIcon("go-first"));
-    main_ui_->actionGoLastPacket->setIcon(StockIcon("go-last"));
-    main_ui_->actionGoPreviousConversationPacket->setIcon(StockIcon("go-previous"));
-    main_ui_->actionGoNextConversationPacket->setIcon(StockIcon("go-next"));
-#if defined(Q_OS_MAC)
+    main_ui_->actionEditFindPacket->setIcon(ThemedIcon("find"));
+    main_ui_->actionGoPreviousPacket->setIcon(ThemedIcon("nav-previous"));
+    main_ui_->actionGoNextPacket->setIcon(ThemedIcon("nav-next"));
+    main_ui_->actionGoGoToPacket->setIcon(ThemedIcon("nav-goto"));
+    main_ui_->actionGoFirstPacket->setIcon(ThemedIcon("nav-first"));
+    main_ui_->actionGoLastPacket->setIcon(ThemedIcon("nav-last"));
+    main_ui_->actionGoPreviousConversationPacket->setIcon(ThemedIcon("nav-previous"));
+    main_ui_->actionGoNextConversationPacket->setIcon(ThemedIcon("nav-next"));
+#if defined(Q_OS_MACOS)
     main_ui_->actionGoPreviousConversationPacket->setShortcut(QKeySequence(Qt::META | Qt::Key_Comma));
     main_ui_->actionGoNextConversationPacket->setShortcut(QKeySequence(Qt::META | Qt::Key_Period));
 #endif
-    main_ui_->actionGoFirstConversationPacket->setIcon(StockIcon("go-first"));
-    main_ui_->actionGoLastConversationPacket->setIcon(StockIcon("go-last"));
-    main_ui_->actionGoPreviousHistoryPacket->setIcon(StockIcon("go-previous"));
-    main_ui_->actionGoNextHistoryPacket->setIcon(StockIcon("go-next"));
-    main_ui_->actionGoAutoScroll->setIcon(StockIcon("x-stay-last"));
-    main_ui_->actionAggregationView->setIcon(StockIcon("aggregation"));
+    main_ui_->actionGoFirstConversationPacket->setIcon(ThemedIcon("nav-first"));
+    main_ui_->actionGoLastConversationPacket->setIcon(ThemedIcon("nav-last"));
+    main_ui_->actionGoPreviousHistoryPacket->setIcon(ThemedIcon("nav-previous"));
+    main_ui_->actionGoNextHistoryPacket->setIcon(ThemedIcon("nav-next"));
+    main_ui_->actionGoAutoScroll->setIcon(ThemedIcon("view-autoscroll"));
+    main_ui_->actionAggregationView->setIcon(ThemedIcon("view-aggregation"));
 
-    main_ui_->actionViewColorizePacketList->setIcon(StockIcon("x-colorize-packets"));
+    main_ui_->actionViewColorizePacketList->setIcon(ContrastAdaptIcon("view-colorize"));
 
-    QList<QKeySequence> zi_seq = main_ui_->actionViewZoomIn->shortcuts();
-    zi_seq << QKeySequence(Qt::CTRL | Qt::Key_Equal);
-    main_ui_->actionViewZoomIn->setIcon(StockIcon("zoom-in"));
-    main_ui_->actionViewZoomIn->setShortcuts(zi_seq);
-    main_ui_->actionViewZoomOut->setIcon(StockIcon("zoom-out"));
-    main_ui_->actionViewNormalSize->setIcon(StockIcon("zoom-original"));
-    main_ui_->actionViewResizeColumns->setIcon(StockIcon("x-resize-columns"));
-    main_ui_->actionViewResetLayout->setIcon(StockIcon("x-reset-layout_2"));
-    main_ui_->actionViewReload->setIcon(StockIcon("x-capture-file-reload"));
+    main_ui_->actionViewZoomIn->setIcon(ThemedIcon("zoom-in"));
+    main_ui_->actionViewZoomOut->setIcon(ThemedIcon("zoom-out"));
+    main_ui_->actionViewNormalSize->setIcon(ThemedIcon("zoom-reset"));
+    main_ui_->actionViewResizeColumns->setIcon(ThemedIcon("view-resize-columns"));
+    main_ui_->actionViewResetLayout->setIcon(ThemedIcon("layout-reset-2"));
+    main_ui_->actionViewReload->setIcon(ThemedIcon("file-reload"));
     // XXX - What icon to use?
-    //main_ui_->actionViewRedissect->setIcon(StockIcon("x-capture-file-reload"));
+    //main_ui_->actionViewRedissect->setIcon(ContrastAdaptIcon("file-reload"));
 
-    main_ui_->actionNewDisplayFilterExpression->setIcon(StockIcon("list-add"));
+    main_ui_->actionNewDisplayFilterExpression->setIcon(ThemedIcon("list-add"));
+
+    updateAppearanceModeAction();
+}
+
+void WiresharkMainWindow::cycleAppearanceMode()
+{
+    ThemeManager::ThemeMode next;
+    switch (ThemeManager::instance()->mode()) {
+    case ThemeManager::ThemeMode::System:
+        recent.gui_color_scheme = COLOR_SCHEME_LIGHT;
+        next = ThemeManager::ThemeMode::Light;
+        break;
+    case ThemeManager::ThemeMode::Light:
+        recent.gui_color_scheme = COLOR_SCHEME_DARK;
+        next = ThemeManager::ThemeMode::Dark;
+        break;
+    case ThemeManager::ThemeMode::Dark:
+    default:
+        recent.gui_color_scheme = COLOR_SCHEME_DEFAULT;
+        next = ThemeManager::ThemeMode::System;
+        break;
+    }
+    write_recent();
+    ThemeManager::instance()->setMode(next);
+}
+
+void WiresharkMainWindow::updateAppearanceModeAction()
+{
+    QString icon_name;
+    QString tool_tip;
+    switch (ThemeManager::instance()->mode()) {
+    case ThemeManager::ThemeMode::Light:
+        icon_name = QStringLiteral("appearance-light");
+        tool_tip = tr("Appearance mode: Light. Click to switch to Dark.");
+        break;
+    case ThemeManager::ThemeMode::Dark:
+        icon_name = QStringLiteral("appearance-dark");
+        tool_tip = tr("Appearance mode: Dark. Click to switch to System.");
+        break;
+    case ThemeManager::ThemeMode::System:
+    default:
+        icon_name = QStringLiteral("appearance-system");
+        tool_tip = tr("Appearance mode: System. Click to switch to Light.");
+        break;
+    }
+    main_ui_->actionViewAppearanceMode->setIcon(ThemedIcon(icon_name));
+    main_ui_->actionViewAppearanceMode->setToolTip(tool_tip);
+}
+
+void WiresharkMainWindow::updateAppearanceModeButton()
+{
+    appearance_mode_spacer_->setVisible(prefs.gui_appearance_mode_toolbar_button);
+    main_ui_->actionViewAppearanceMode->setVisible(prefs.gui_appearance_mode_toolbar_button);
 }
 
 void WiresharkMainWindow::initShowHideMainWidgets()
@@ -2485,8 +2610,10 @@ void WiresharkMainWindow::setMenusForCaptureFile(bool force_disable)
 
     main_ui_->actionViewReload->setEnabled(enable);
 
+#ifdef HAVE_SOFTWARE_UPDATE
     // We might want to enable or disable automatic checks here as well.
     main_ui_->actionHelpCheckUpdates->setEnabled(SoftwareUpdate::plattformSupported() && !can_save);
+#endif
 }
 
 void WiresharkMainWindow::setMenusForCaptureInProgress(bool capture_in_progress) {
@@ -2513,8 +2640,10 @@ void WiresharkMainWindow::setMenusForCaptureInProgress(bool capture_in_progress)
 
     main_ui_->menuFileSet->setEnabled(!capture_in_progress);
     main_ui_->actionFileQuit->setEnabled(true);
+#ifdef HAVE_SOFTWARE_UPDATE
     // We might want to enable or disable automatic checks here as well.
     main_ui_->actionHelpCheckUpdates->setEnabled(SoftwareUpdate::plattformSupported() && !capture_in_progress);
+#endif
 
     main_ui_->actionStatisticsCaptureFileProperties->setEnabled(capture_in_progress);
 
@@ -2539,7 +2668,9 @@ void WiresharkMainWindow::setMenusForCaptureInProgress(bool capture_in_progress)
 
 void WiresharkMainWindow::setMenusForCaptureStopping() {
     main_ui_->actionFileQuit->setEnabled(false);
+#ifdef HAVE_SOFTWARE_UPDATE
     main_ui_->actionHelpCheckUpdates->setEnabled(false);
+#endif
     main_ui_->actionStatisticsCaptureFileProperties->setEnabled(false);
 #ifdef HAVE_LIBPCAP
     main_ui_->actionCaptureStart->setChecked(false);
@@ -2825,6 +2956,7 @@ void WiresharkMainWindow::addDynamicMenus()
     mainApp->addDynamicMenuGroupItem(REGISTER_TELEPHONY_GROUP_MTP3, main_ui_->actionTelephonyMtp3Summary);
     mainApp->addDynamicMenuGroupItem(REGISTER_TELEPHONY_GROUP_UNSORTED, main_ui_->actionTelephonySipFlows);
     mainApp->addDynamicMenuGroupItem(REGISTER_TELEPHONY_GROUP_UNSORTED, action_telephony_dis_streams_);
+    mainApp->addDynamicMenuGroupItem(REGISTER_TELEPHONY_GROUP_UNSORTED, action_telephony_imsi_list_);
 
     // Fill in each menu
     foreach(register_stat_group_t menu_group, menu_groups_) {

@@ -21,6 +21,7 @@
 
 #include "wtap_module.h"
 #include "file_wrappers.h"
+#include <wsutil/strtoi.h>
 
 #define MAX_FIRST_LINE_LENGTH      200
 #define MAX_TIMESTAMP_LINE_LENGTH  100
@@ -247,7 +248,7 @@ build_packet_record(wtap* wth, wtap_rec *rec, log3gpp_t const *log3gpp,
       /********************************/
       /* Copy packet data into buffer */
       frame_buffer = ws_buffer_end_ptr(&rec->data);
-      for (n=0; n <= data_chars; n+=2)
+      for (n=0; n < (data_chars & ~1); n+=2)
       {
         frame_buffer[n/2] = (hex_from_char(log3gpp->linebuff[data_offset+n]) << 4) |
                              hex_from_char(log3gpp->linebuff[data_offset+n+1]);
@@ -391,9 +392,8 @@ read_new_line(FILE_T fh, int* length,
     /* Read in a line */
     int64_t pos_before = file_tell(fh);
 
-    if (file_gets(linebuff, (int)linebuffsize - 1, fh) == NULL) {
+    if (!wtap_read_line_or_eof(fh, linebuff, (int)linebuffsize - 1, NULL, err, err_info)) {
         /* No characters found, or error */
-        *err = file_error(fh, err_info);
         return false;
     }
 
@@ -729,8 +729,31 @@ bool get_file_time_stamp(const char* linebuff, time_t *secs, uint32_t *usecs)
 
     /********************************************************/
     /* Scan for remaining numerical fields                  */
-    scan_found = sscanf(linebuff+n, "%d, %d     %d:%d:%d.%u",
-                        &day, &year, &hour, &minute, &second, usecs);
+    /* Parse "day, year     hour:minute:second.usecs" */
+    {
+        const char *p = linebuff + n;
+        const char *end;
+        bool ok;
+
+        ok = ws_strtoi(p, &end, &day) && *end == ',';
+        if (ok) {
+            /* skip ", " and any following whitespace run */
+            p = end + 1;
+            while (*p == ' ')
+                p++;
+            ok = ws_strtoi(p, &end, &year) && *end == ' ';
+        }
+        if (ok) {
+            while (*end == ' ')
+                end++;
+            p = end;
+            ok = ws_strtoi(p, &end, &hour)   && *end == ':' &&
+                 ws_strtoi(end + 1, &end, &minute) && *end == ':' &&
+                 ws_strtoi(end + 1, &end, &second) && *end == '.' &&
+                 ws_strtou32(end + 1, NULL, usecs);
+        }
+        scan_found = ok ? 6 : 0;
+    }
     if (scan_found != 6)
     {
         /* Give up if not all found */

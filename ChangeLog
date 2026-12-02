@@ -1,3 +1,1199 @@
+0ebad4d74a Build: Wireshark 4.7.3 and Stratoshark 0.10.3 [skip ci]
+107d36694c Qt: Build ThemedIcon paths from the QString name
+0cc1861b01 Qt: Work around QTBUG-122109 for the pinned overlay views
+4f3e0d1e50 Qt: Limit the QTBUG-122109 workaround to affected Qt versions
+5f91aed481 Qt: Add sub menus in popup dialog
+bc35086ee2 ieee1905: dissect tunneled tlv
+bfaeee7769 extcap: Add a folderselect argument type
+c5ac023b46 Show Packet Bytes: Add "UTF-8 unescaped"
+13106595d9 TNS: Decode the array queuing call
+e07735057e TNS: Decode the Advanced Queuing calls
+27a7db4a69 TNS: Read LONG bind values after the others in a SQL statement
+a4a2673dc2 TNS: Frame bind values as a client sends them
+17367db075 TNS: Decode PL/SQL associative-array binds
+d9d4c22d28 Qt: Pin packet list rows from the unified packet list model
+1c50bb0b36 Qt: Contrast-adapting SVG icons
+7157e15307 Qt: Move the Aggregation View from the Go menu to View menu
+117475ea92 IKE: Add elements for Additional KE
+0b9f92bfa2 Qt: Filter and sort the packet list in a proxy model
+0c8887558b zbee-nwk-gp: Fix Dead Store (increment) found by Clang Analyzer
+0eee9bd702 usb-hid: Fix Dead Store (increment) found by Clang Analyzer
+3d393df6b4 smtpe-291-vanc: Fix Dead Store (increment) found by Clang Analyzer
+a3707f54c8 nmea0183: Fix Dead Store (increment) found by Clang Analyzer
+fa70d3d9c9 gsm_a_bssmap: Fix Dead Store (increment) found by Clang Analyzer
+2f589355da welcome_page(ui/qt): fix Dead Store (initialization) found by Clang Analyzer
+4cf03d0ab3 STUN: Fix deinterlacing for conversation creation
+47c33b93ea Kafka: Add Kafka 4.x API versions and KRaft APIs
+057bc9c0e8 DNS: Recognize DSO unidirectional
+404755c17e Roughtime: Align with RFC 10049
+b8152c7065 wiretap: Reduce overlap of wtap_reset_rec and wtap_rec_reset
+2c348f1e5b NRPPa: add dissection of TRP-MeasurementReportList IE
+b0783af263 Ogg: Don't add an expert info for failed heuristic detection
+a1941c859c Wiretap: Restore fast seeking for independent LZ4 blocks
+40513f102f Capture files: Add configurable Zstandard output
+9a622710ad file: Fix going to a frame before the first displayed when sorted
+dc91de8c96 Address some more script warnings
+6ee0bc8523 DNS: Add dissection of RFC 8765 TLVs
+a82a26bacf TNS: Decode an OCI client's object-type describe
+24ee067741 TNS: Read a long OCI error message in either chunk form
+2706e7373b TNS: Read an OCI client's fetch
+67c8aa6479 TNS: Read an OCI status block at the 12c band
+3d676cdf5c TNS: Find the SQL of an OCI execute at the 12c band
+a82cb6f3b4 TNS: Read an OCI execute's SQL length by the client's character set
+069233180e DNS: add dissection for edns-key-tag EDNS option (code 14, RFC 8145)
+341bd0ba15 TNS: Name the file a BFILE refers to
+32b32d48d7 TNS: Report the rows a failed call managed to apply
+76a58b5f86 TNS: Tell a parse from an execute by the work it asks for
+72b37b87f2 TNS: Show that a statement created an object that does not compile
+ab3a05eeda TNS: Show a CLOB's content as text
+e2ac45ac7b TNS: Render JSON values from their OSON image
+9cfd4b14a1 TNS: Render VECTOR values
+79c1b454ee TNS: Read a nested cursor cut short in a fetch's rows
+c90fea8c7f [Automatic update for 2026-10-04]
+041ce7ee3b Docs: Mention the UTF-8 text encoding in the byte view
+9f9268b367 hex data source view: Draw the hex panel as a grid too
+4c98ac3bce hex data source view: Draw the text panel as a grid and add UTF-8
+e28b3f0c2a Qt: Add ByteViewTextCells
+78ead179aa k12 text: Don't match an unlimited number of hours digits
+987d3f8d5d pcapng: Call the registered option handlers without plugin support
+9a160bf170 TNS: Show the DATA flags a pipeline uses
+2f437c7290 TNS: Show what a newer ACCEPT offers
+ad3a22df19 TNS: Read the SQL type and checksum by the server's release
+ca91bf99c2 TNS: Trim the trailing newline from a server's message
+d35bbeb270 TNS: Step past the flush-out-binds message
+ddf5bdf4fb TNS: Leave data packets encrypted by native encryption undecoded
+9bf0bca865 TNS: Decode the native network encryption negotiation
+c20c2b1424 TNS: Decode the pipeline-end call
+c72e501d39 TNS: Name the newer OCI calls
+07d1aa0a3e TNS: Decode the DRCP session release call
+a5f964ca53 TNS: Decode the two-phase commit calls
+214ee8725e TNS: Decode the rest of the server's TTI_PRO reply
+1f130db9e3 TNS: Decode the client's authentication calls
+b9c42e6480 CAPWAP: add Image Data message element dissector
+bbc6ef941f CAPWAP: add Initiate Download message element dissector
+b1d1fb0e04 CAPWAP: add Image Information message element dissector
+79973a8e9a HTTP2: improve window size state tracking
+375d19755c TNS: Decode the 23ai call token
+42f34b3d47 TNS: Read the 12c header fields of a TTI_ALL8 execute
+331ef8dd45 TNS: Read the extended fields of a 12c error block
+f1ebe7319e TNS: Read the describe fields that depend on the field version
+d254b40cfa TNS: Read the 12.2 shape of column and bind descriptors
+751c8a6a7b TNS: Read ub4 chunk lengths from field version 12.2
+d0e8be0769 TNS: Track the negotiated TTC field version
+5140ec3a78 Qt: Fix multi-select in the packet list for frozen columns
+51d38bd76c Qt: Fix pinned row scrolling with frozen columns/pinned rows
+3aefaa2ebf DNS: add support for ML-DSA-44 algorithm
+a187892a22 TNS: Decode DML RETURNING ... INTO binds and values
+f089726b03 TNS: Decode the status a server sends an OCI client
+e25860d8f8 TNS: Decode the execute preamble of an OCI client
+ac5fa514ec TNS: Render national character set strings as UTF-16BE
+5e3f8d54e2 TNS: Render BOOLEAN values
+842c068554 TNS: Render BINARY_INTEGER values as numbers
+455644bd0d TNS: Render INTERVAL values
+b95591d3a1 TNS: Render TIMESTAMP WITH TIME ZONE values
+3ca7fd61b7 TNS: Render ROWID and UROWID values as Oracle prints them
+e0dd58ed1a file-pcapng: Read the Darwin fields as little-endian
+16820a74b0 DCM: assert PDV combining invariant and document last-packet clamp
+54dbfee433 HISLIP: Add HiSLIP 2.0 GetDescriptorsResponse parsing
+39c274aed4 TNS: Decode the piggybacks a client sends besides close-cursors
+7821d1587d TNS: Decode the reply to a LOB operation
+22905a0a3b TNS: Decode the whole TTI_LOBOPS request
+426c333abe TNS: Decode the OUT bind values of a PL/SQL execute
+3cc9007800 TNS: Decode implicit result sets
+72535104d6 TNS: Decode nested cursor column values
+ece29366bf TNS: Factor the describe body out of the TTI_DCB decoder
+7f65265385 TNS: Decode object and XMLType column values
+2863b122bf TNS: Decode JSON and VECTOR column values
+f67c2ec650 TNS: Read the size and chunk size of a LOB column value
+3b342158ed TNS: Decode rows that repeat the previous row's values
+01547e269b TNS: Decode TTI_WRN warnings
+770dbe8a15 TNS: Decode server-side piggybacks
+2568a9e22a WSLua: Let listeners follow display filters
+3c03cd7a79 Kerberos, DCE/RPC: dissect IAKerb GSS extensions and header-signing flag
+b8388f199e TNS: Write the execute flag masks at full width
+2e59465920 TNS: Decode the return parameters of an execute
+d3428573a6 TNS: Type bind values sent without descriptors by their cursor
+828a0b4a42 TNS: Decode the re-execute calls
+8cc9b8e573 TNS: Split rows by the column types a define asked for
+88de0d0815 TNS: Decode the define descriptors of a TTI_ALL8 execute
+62fd219dcf TNS: Decode the binds of an execute that has no SQL text
+f7995ff386 TNS: Decode the TTI_ALL8 execute arguments
+ef1f6fbb78 TNS: Name the describe and batch-errors execute options
+decafe7d2c TNS: Fix the fetch bit of the execute options
+65d2cd5be4 Qt: Add Tagging Rules subsystem with COL_TAG column
+ea132db16c DVB-S2 GSE: Call the VLAN handle for VLAN
+d600b7ea2f json: Fix wildcard field memory leak in JSON+ dictionary
+2d57ff1e8d dissectors: fix more script warnings
+f951e999b7 TNS: Show the transaction flag of a call status
+2c15087e9e TNS: Decode the TTI_STA status and the end-of-response marker
+8b9534ee6f TNS: Decode every TTC message in a packet, not only the first
+1ac1f2ef62 TNS: Fix the close-cursors piggyback cursor list
+ebb29eefeb TNS: Skip a row column the describe gives no data length
+342aad1611 TNS: Treat the DALC 0xFD byte as an absent-value marker
+a8ffd13a2b Qt: fix Allow column reordering with frozen columns and pinned rows
+b823ed1d7f Qt: Fix frozen-column row height mismatch(Breeze) frozen columns/pinned rows
+4b40f9d517 Qt: fix dragging cells from frozen columns and pinned rows
+753a3f1e88 Qt: fix context menu actions for filtered-out pinned rows
+3729b64968 K12 Text: Use a GString for writing
+49cd28e4d4 GitLab CI: Try to fix the Visual Studio Code Analysis job
+a1a9d07029 tools: Don't allow wide-character locale-unsafe functions either
+94ae5443ae Capture: Remember the capture temporary directory as a preference
+3afa3fd1df Peak TRC: Validate UTF-8
+1dbb8baf9c obex: Dissect user defined headers per profile
+c3f6bd5e14 epan+Qt: Use positive naming and logic for color filters
+189399787b documentation: Fix typos and grammar issues.
+0888eedd55 ST 2038: Add ancillary data dissection
+50928df8d5 MPEG-2 TS: Dispatch PES payloads by registration identifier
+9209acd8f1 ORAN FH CUS: Fix compression method/width passed to stats
+f9d091314c Good "git" signature with ED25519 key SHA256:U3tgn8tzJzgaWejudF94tydWhKOflV7GEZ4lWSOgTFs
+No principal matched.
+opcua: Test the Abort message capture
+25e86b0276 Good "git" signature with ED25519 key SHA256:U3tgn8tzJzgaWejudF94tydWhKOflV7GEZ4lWSOgTFs
+No principal matched.
+opcua: Fix a memory leak in OpenSecureChannel messages
+11cb24b508 Good "git" signature with ED25519 key SHA256:U3tgn8tzJzgaWejudF94tydWhKOflV7GEZ4lWSOgTFs
+No principal matched.
+opcua: add example capture with abort message
+27ab005348 Good "git" signature with ED25519 key SHA256:U3tgn8tzJzgaWejudF94tydWhKOflV7GEZ4lWSOgTFs
+No principal matched.
+opcua: Fix parsing of Abort messages
+37cdaf0d55 OPCUA: Decode custom datatypes from an information model
+01103f31f0 IPv6: Merge NAT64 prefixes from multiple config locations
+cf84a00618 Qt: Fix pinned-rows header disappearing/misaligning after filter
+de5f414154 epan: Start migrating the coloring rules / color filters prefs to JSONC
+eef4020d13 ORAN FH CUS: Create port subtree for SE10 (group types 2 and 3)
+198e2acfc3 IKEv2: Don't attempt NAT detection when frame address is not IP
+c0c2c710da F1AP: upgrade dissector to v19.4.0
+56f1144c59 XnAP: upgrade dissector to v19.4.0
+a69a12344d NR RRC: upgrade dissector to v19.4.0
+62e3a8dfc8 NAS 5GS: upgrade dissector to v19.8.0
+fa5863c16b dissectors: avoid some more double fetches
+7198c95703 Qt: Switch endpoint map to OpenStreetMap
+a3bdb60df6 OPCUA: Use built-in ExtensionObject parsers only for ns 0
+f553d3f796 DCM: check for a potential overflow on the last packet
+7b36c554ed Qt: Make framesSelected consistent
+81e76cd4a8 E2AP: Move top_tree from global to private_data
+20011cf089 capture: initialize start_time to prevent uninit var warning
+06d6407534 Tools: tweak commit-codecheck and fix offending code
+1c32be7a44 Qt: Fix a crash with multiselect and aggregation view
+574704d001 Aggregation tap: Fix leaks
+129ae83aca Qt: Correct drawCurrentPacket for multiselect logic
+bf196d2471 [Automatic update for 2026-09-27]
+86027d9e2d DNS: add dissection for RFC 10029 MQTYPE EDNS options (codes 20 and 21)
+73cf463235 wsutil: wsjson: Reset errno to zero before calling g_ascii_strtoll
+d8c853fec5 UI: Add a Processes profile
+9e45b441bb epan: Add process ID and name columns
+ad1feb6468 Good "git" signature with ED25519 key SHA256:U3tgn8tzJzgaWejudF94tydWhKOflV7GEZ4lWSOgTFs
+No principal matched.
+OPC UA PubSub: Expect a signature only in signed NetworkMessages
+5ec2f53016 Good "git" signature with ED25519 key SHA256:U3tgn8tzJzgaWejudF94tydWhKOflV7GEZ4lWSOgTFs
+No principal matched.
+OPC UA PubSub: Read the security footer of a chunk from the chunk
+ff7decec03 epan: Load subnet files in hosts-file precedence order
+16c09df25f extcap: Allow JSONC comments in interfaces.json and rename it
+11c8d3ea10 wsutil: Add minimal JSONC support to wsjson
+8602742811 Qt: PacketList: Have a common function for history updating
+9969c5be15 CMake: Produce a better error message if c-ares version detection fails
+7852d506b9 Qt: Packet List: Fix pinned-row multiselect and clean up pin/unpin API
+3f3acd404f Qt: Add bookmark management to the capture options dialog
+afe42697b1 OPC UA PubSub: Add UADP dissector
+2a6db056e1 NGAP: Move top_tree into private data struct
+f7f077879b Qt: Allow multi-selection of time references
+fa62b0b099 Qt: When sorting, don't lose the current multi-select
+10ec8140e9 Qt: Keep displayed count consistent when toggling time references
+6ca46d12ed Fix inverted return value check
+284adf631a ORAN FH CUS: some SE6/SE11 improvements
+8574da1dc1 RTSE: Global proto_tree considered harmful
+d63cc08f8a IDN: fixed audio 6 layout
+41406db826 ORAN FH CUS: cope with missing ethernet addresses when working out flow key
+4a6bc91c54 NAS 5GS: update URSP connection capability operator specific range
+4f09b516b3 python scripts: fix a few more ruff check errors
+e72ddc0bff Qt: Avoid leaking memory in Distribution Dialog
+d6b32461f7 Qt: Proto Tree: Add ellipsis to Distribution Dialog ctx menu item
+7882f9b2e5 GitLab CI: Update ttfunk from git when building Documentation
+3bdbf696e2 O-RAN FH CUS: more carefully match flows
+a3ee39bd4d packaging: RPM: Make man page exclude conditional
+ae54480492 tools: Fix the API groups and severities in check_apis.py
+4aab717fa8 pcapng: Read and write the Darwin fields as little-endian
+87502b4d49 Update Ixia/Keysight netflow fields.
+c3177bd184 Good "git" signature with ED25519 key SHA256:5pYf6N7fCaQjRauDRoj3KOX8+vrLX6MaIQCohGVYKAo
+No principal matched.
+IKE: add support for WatchGuard Vendor ID
+94e6d8cd73 epan: Prevent NULL pointer deref in dissector proto index look up
+41ba1659c7 isobus: Add decoding support for Extended Transport Protocol messages
+b6d4c08ab9 packaging: Debian: Don't fail if no stratoshark extcaps are built
+95a7cab7df rpm-setup: Install asciidoctor-pdf
+19c885a174 tools: Restore executable bit on msys2checkdeps.py
+3c6fb7fa64 Move "OS setup" files to their own subfolder in \tools
+f0f5d612b0 docs, CMake: Optimize the generated PDF if we can
+fc942cc461 Kerberos: Decode RFC 8636 digest algorithm typed data
+59e9ef08a5 editcap: Add --discard-process-info
+996389fe36 Qt: Add a choice of process information to the capture options
+7f9b2ad650 Qt: theme fix for freeze columns/row pin MR
+dd0bed462b docs: Update Asciidoctor macro for 2.0
+9a3c5eb0fb Fix some spelling errors
+35e81ed23d dumpcap: Record only what identifies a process unless asked for more
+c544988b51 wsutil: Read the Linux socket tables through netlink
+c228a8bf21 tools: Use the URL hostname as a fallback in generate-tls-ct-logids.py
+73749f02ce [Automatic update for 2026-09-20]
+506fc1b2e1 dumpcap: Record the processes that packets belong to
+cb05a4619b wsutil: Add a macOS backend to the process lookup
+161fd8df72 wiretap: Match packets with the process blocks that precede them
+94c728dd49 PDCP NR: Handle SecurityModeCommand integrity prot on first pass
+82a1ec4455 F1AP: Handle SRBID appearing after RRCContainer in UEContextRelease
+7caf6e0b96 ETWDump Message: Don't pass in a larger buffer size than exists
+63e9d5ba58 Catapult DCT2000: Use the truncated length for padding and TVB creation
+3cfc16fa83 ST 2110-40: Preserve all ten UDW bits for VANC subdissectors
+a14a9c6509 ST 2110-40: Expand dissector regression coverage
+5680d76136 Update PROFINET security related block versions
+20a62fd3dc OPC UA: Add Ethernet Type 0xB62C
+f113d13f0c etwdump ndiscap: Fix VM Switch string property handling
+db60b6b98a CBOR: Make float diagnostic locale-independent
+039c40a2e6 dumpcap: rename a routine to reflect what it does.
+a15a71618f OPCUA: ExtensionObject decoding of EnumValueType is wrong.
+8fec0be902 extcap: simplify handling of the sub-options result + only update on accept
+14e79c24b6 x509ce.c: Add OID decoding of 1.3.6.1.4.1.9.21.2.5 CiscoCertTemplate
+787287d656 Bluetooth: Improve Android Vendor Dissectors OCF 0x153 0x157 0x159
+1b6e365d06 packet-x509ce: Update ASN1 files to X.509 (10/2019)
+4c0463fb6c C2P: Prefix the remaining file local functions with the protocol name
+4f4cae6920 C2P: Prefix the packet type dissectors with the protocol name
+578ee02aad C2P: Add the missing country code station info type
+61319c9555 C2P: Dissect the remote API packet type
+c414032d06 UMTS FP: more checks for no_ddi_entries
+5f33468b90 dumpcap: clean up some error code stuff.
+737382c423 dumpcap: create another routine of common code.
+a81edd92d8 Qt: Fix ready message changing on language change
+f66aa19b16 Qt: Present language preference choices in native names
+b057554cf9 CMP: Update ASN.1 to RFC 9480
+e059a34915 Procmon: Be more strict about the number of events we can handle
+c910cf86a6 dumpcap: ahve a common routine for initializing pcap output.
+57d9e975d7 Qt: Use common interface code in the capture options dialog
+34c52d46ae dumpcap: slightly untwist the maze of code paths.
+07f054cf25 Qt: Update Capture, Display Filter Entry translation on lang change
+b505b2beab CMake: Boolean expressions passed as macro arguments need to be lists
+7ebd1b3c4f SMB2: Warn about nonzero ErrorContextCount with zero ByteCount
+053ac612d6 CMake: Update libgcrypt to 1.12.4 and libmaxminddb to 1.14.0
+00c30a1267 SAP Diag/RFC: Add shared Extended Passport dissection
+48916208eb SMB2: Improve Error Response handling
+7481cb7737 CMake+Windows: Update Glib to 2.90.0
+c348651a36 gpg: Signature made Mon Sep 14 14:23:45 2026 PDT
+gpg:                using EDDSA key 1263FD567E3159974899C317DEC0D42CA24753DB
+gpg: Can't check signature: No public key
+eap: LEAP to use its own key for frame_state_t [#21572]
+5063636322 infiniband: don't call the data dissector if reassembly should be retried
+8d02b6c786 Revert "infiniband/smbdirect: fix dissecting the first smbdirect negotiate request"
+8350856752 smb2: allow dissecting rdma transforms for signed/encrypted offload
+8d21ac95b6 SAP MS: Add missing SAP Message Server opcode dissection
+ad9eef2592 wsutil: Compare profile path prefix with canonical dir sep
+3d90a4e3bd wsutil: Add a lookup of the processes that have a socket open
+dc3e2db3b1 Bluetooth: Add ACL connection handle dissector table
+990b41a264 FP Hint: Don't set no_ddi_entries larger than the maximum
+56b02599ef Qt: Fix the Lua debugger build without libpcap
+7ecbb3340a packet-hl7.c: Change documentation referemce.
+fa37207bfe Apply 1 suggestion(s) to 1 file(s)
+b3b2f9a162 coap: Use RFC 7959 notation for block options
+9c7f5b5abf ICMPv6: Dissect ICMP extensions in Extended Echo Reply
+da8ab00b4f epan: fix memory leaks in column format and SRT table filter parsing
+2224bc09a4 tools: Add a fallback description to generate-tls-ct-logids.py
+c54f437afa blf: reject zero-length compressed containers to prevent divide-by-zero
+e8fde9923a WSDG: Indicate the right filename for the file type extension base
+a126a1266a RTPproxy: Warn on a message without a trailing LF over TCP
+730aea3e7f spnego: add [MS-SPNEGO] Late Fallback Mechanism structures
+a641bff066 wix: move extcap features to a new toggle and change defaults
+8a471deb53 Docs: Generate every manual page, install only the ones built
+f509da0bb6 USB HID: Dissect control message data stage
+922929b660 USB HID: Decode protocol field
+f126ef5dfb USB HID: Decode idle duration
+bde9cfe60f [Automatic update for 2026-09-13]
+6971deb86e IEEE 802.11: Save the FTE element for dot11decrypt after length check
+e65aa198d8 TNS: Name the Oracle datatype codes
+ef90c08a86 TNS: Render bind values with the shared value decoder
+4369476979 TNS: Render VARCHAR / CHAR / STRING row values as text
+4366f81c45 TNS: Render BINARY_FLOAT / BINARY_DOUBLE row values
+7cdcb49ac0 TNS: Render Oracle DATE / TIMESTAMP row values
+cf54aecda0 TNS: Render Oracle NUMBER row values as decimal
+d4ab750129 TNS: Name the OCI call in the Info column
+1650299e8a epan: Show a packet's process as frame.process fields
+9c3b8c8677 RTPproxy: Remove the codec-mapping and transcode parameters
+236fafaa31 filesystem: Fill the return pointer on a bad entry
+84a95a3468 RF4CE: Fix previous fix
+f0294e22f6 X11: Remove some long unused code
+fa27eedc9e dissectors: avoid doubly fetching some more values
+eeecd7d51c IPv6: Dissect Segment Routing Header (SRH) optional TLVs
+a9de8950e5 obex: Use unique IDs for packet reassembly
+73fe382560 etwdump: fix swapped GUIDs
+2b19fa2df7 BGP: Dissect BFD Discriminator path attribute (RFC 9026)
+8096f7e873 ftypes: implement is_nan for IEEE 11073 SFLOAT and FLOAT types
+0f233b0ea3 wiretap: Add a generic process information table
+57692ee974 frame: Dissect the pcapng epb_processid_threadid option
+b2eba87ba7 Procmon: Check our event details size
+ef08edf907 TNS: Decode ROWID / UROWID / LONG / LOB row values
+83c1e99019 TNS: Decode TTI_RXD row values using the describe
+76385b16e3 TNS: Label TNS_MARKER break/reset function
+52552e840c TNS: Decode TTI_LOBOPS (LOB operations) request header
+dff3f6feac TNS: Decode TTI_FETCH (fetch rows) request body
+00b42aa932 TNS: Decode TTI_ALL8 bind descriptors and values
+04c61488e6 TNS: Decode TTI_ALL8 (SQL execute) request body
+05f8166faa TNS: Decode TTI_DCB (describe) and TTI_RXH (row header) bodies
+2e506a1f0e TNS: Decode TTI_IOV (I/O vector) body
+8d3ad0ad22 X11: Handle ChangeKeyboardMapping better
+c831c3acc8 PackClient: Add Core transport dissection
+e6d9e08a29 HTTP/3: Dissect CANCEL_PUSH, PUSH_PROMISE, GOAWAY, and MAX_PUSH_ID frames
+6db015b03c USB Audio: Fix version formatting
+c149b9f362 wsutil: Don't allow profile name shenanigans
+3d8adb687b wsutil: Add g_canonicalize_filename to glib-compat
+ca63025d79 RF4CE: Fix link key recovery
+b38f082685 SMB: Fix small leak every time Export Objects updates
+73b7edffb0 SMB: Clamp the max reported size of files at UINT64_MAX
+35b850c20c extcap: Add legacy bookmarks to interfaces.json
+8d43195058 openflow: validate hello element length in v5 and v6 dissectors
+c1af60a77e KDP: Validate option length to prevent infinite loop
+4a5bf1afca packet-geonw.c: Fix the check for length > 4 bytes
+8901bb22d5 O-RAN: Fixes to fragmentation/reassembly.
+4ce4d86ed1 OpenFlow v4: Validate hello element length to prevent exception
+7273d20eb8 openvpn: fix sign comparison for wrapped client key length
+459ae19d57 openvpn: validate wrapped client key length and report extra data
+6cf3d8eca9 OpenVPN: Validate wrapped client key length against remaining bytes
+b27753e858 tsdns: reject packets shorter than 5 bytes before dissecting
+c47b76469e TSDNS: Guard request domain extraction against short packets
+73ba7b741e TCP: Introduce a Distal Algorithm for disambiguating Retransmissions
+bf08e6adad HyperDHT: Add dissector for DHT-RPC and HyperDHT
+ed33902101 DLSw: Reset loop counter when dissecting capabilities vectors
+3accaea8ac PackClient: Add launcher transport dissector
+1466d23d9e USB Audio: Add missing space in FU Control
+4e3f39cfaf wiretap+Falco Events: Add raw block support
+4b8dbb2fa7 PROFINET: Extended DCP BlockError listing.
+18e0e7e693 TNS: Read a bytes_with_length as a count and a value
+6b4bf0494a TNS: Read the DALC null marker as a marker
+9428559d86 Qt: Fix column widths resetting to minimum on profile switch
+2b0c385118 packet-gsm-a-rr.c: Dissect SACCH messages with L2 pseudo header.
+143917afe7 SMPP: Use 32-bit integer for PDU length to prevent truncation
+6e61fbf3b4 ROQ: Add ROQ (RTP Over QUIC Dissector)
+72ed39cb4a V52: Comment out duplicate entries in info_element_values_short
+536844015d V52: Remove duplicate entries in short info element value_string
+857d9b98e9 USB HID: Widen a loop variable
+ab6bde8c1c eCPRI: When call oran-fh-cus, ignore result, continue as normal
+cda595e19e SAPMS dissector: synchronize public enums and response layouts
+ff96fb4b3d XCP: Add decoding for SET_SEGMENT_MODE.
+b172bf9f16 UBX: Fix encoding parameter for 32-bit flags field
+5211a0a346 SCSI: Add 32-bit parameter length field for PERSISTENT RESERVE OUT
+2440fc1764 dissectors: avoid some more double fetches
+81773f4125 TNS: Decode TTI_OER (Oracle Error Return) body
+6585e09c93 TNS: Decode TTI_DTY (Set Datatypes) body
+688caa4e1d TNS: Proper piggyback decoding
+3b1cee0172 TNS: Add sb4 decoding helper and dispatch on the OCI id
+4ceb28f2f4 TNS: Add TSeq field
+4b389bb177 TNS: Fix decoding of a complex lengthy strings
+c284f2f984 TNS: Add test
+2b2154781e eCPRI: Return correct offset when oran-fh-cus has claimed frame
+0ae245b39a PEAK TRC file reader: If version >2 and DLC used, translate length.
+977055ed20 RADIUS: support RADIUS over TCP and (D)TLS
+fdc383b2b4 RADIUS: warning if shared secret may be incorrect
+625d55e96e RADIUS: make sure the frame is at least the size reported
+94dcca4b10 RADIUS: use prefs_register_password_preference for shared_secret
+4187124717 st2110-40: Add new dissector for SMPTE ST2110-40
+1df582eedb RTPproxy: Hand the RTPproxy-ng session description to the SDP dissector
+4be347938e RTPproxy: Track RTPproxy-ng requests and replies
+fddb4bce12 RTPproxy: Name the RTPproxy-ng command and result
+1a9c13dff9 RTPproxy: Add a test capture for a reassembled RTPproxy-ng reply
+8dcc2e969e RTPproxy: Add a test capture for the RTPproxy-ng error replies
+6f6921780c RTPproxy: Dissect the reply to a "Q" command
+aada99d3ff RTPproxy: Dissect the counter names of a "Q" command
+bc8cf43923 RTPproxy: Dissect the official "P" command modifier
+e3369d470d RTPproxy: Drop the unofficial "protocol type" command modifier
+ae52ce1d31 RTPproxy: Dissect the "%%CC_SELF%%" notify address wildcard
+f32b55baca RTPproxy: Dissect all the notify socket forms
+f5fa473bde RTPproxy: Stop parsing a command once its arguments run out
+bf973070e8 RTPproxy: Dissect the address label of the "L" command modifier
+ea842df6f8 RTPproxy: Dissect IPv6 addresses of the "L"/"R" command modifiers
+ef45e3abff RTPproxy: Don't read past a command modifier without a value
+ebdd44e690 RTPproxy: Dissect the "&&" sub-commands
+8ee0f73cde RTPproxy: Recognize the "v" (verbose) command modifier
+90672659a1 RTPproxy: Add the missing E37 error code
+8bb082616a RTPproxy: Fix extraction of the second tag
+f439982cfe RTPproxy: Fix the length passed to tvb_find_uint8_length()
+82b53154b6 RTPproxy: Dissect the "N" (stop recording) command
+915df5b128 RTPproxy: Dissect the "G" (get statistics) command
+6e9d3fba50 RTPproxy: Add basic unit-tests
+b2bc518e4d Bencode: Don't run past the end of a truncated list
+a39ad04545 Bencode: Dissect the empty string
+e634ab8fc4 Bencode: Dissect 64 bit integers
+1a02d7f392 PTP: Do not check for follow-up, if one step
+c8c396cf23 OBEX: Fix an off by one when going up a path level
+54ffaa70f9 RSL: Fix length and offset in SACCH Information IE
+c4b49facbe TIFF dissector: Fix IFD chain has no cycle detection.
+27a028e726 Qt: Add a "turbo" navigation mode to the packet list
+742eb23641 Qt: Add packet list column freezing and row pinning
+1dff134662 eCPRI: still add pcid and seq fields when FH claims PDU
+9fc76ca769 dissectors: detect more double fetching and fix some
+cc2f545b23 extcap: cache the results of --extcap-config
+72637862ed extcap_parser: Add some copy functions
+09451d4155 [Automatic update for 2026-09-06]
+19446dd93e CMake: Wrap our CMake and native paths in quotes
+411f78566b C2P: Dissect the injected facility packet type
+5a243955f4 DTLS: Implement a barebones handshake retransmission detection
+4f63ea0eae NAS EPS: improve dissection of EMM transport message
+bae955afe4 BT HCI ACL: Do not overflow in reassembly
+d7a7f723e3 ieee1905(WiFi EasyMesh): Don't append flag for BSS Configuration Flag
+b44dc0f5ef sgp32: Check for SGP.22 RemoteProfileProvisioning
+4bcdb4e456 Python scripts: a few more ruff check warnings
+c7067653dc eap: support EAP-GTC
+5e18c78562 Version: Wireshark 4.7.3 → 4.7.4, Stratoshark 0.10.3 → 0.10.4 [skip ci]
+f6e0bf224b Build: Wireshark 4.7.3 and Stratoshark 0.10.3 [skip ci]
+954b48cf59 BGP: Handle Path Identifiers in BGP-MUP NLRI
+683ee3bade Qt: Guard better on profile ZIP archives
+9b9114c060 RSL: Implement SACCH Information IE
+dfa2e82916 docs: Update the Stratoshark release notes
+1edafbf688 extcap: Use ":" as a bookmark separator
+6a5382d133 BT AVCTP: Check for overflow when reassembling
+00965b35ac extcap: fix flags detection
+96ba197718 extcap: Don't return the configuration in a GList with one GList member
+34288b3f7c ORAN FH CUS: SE16: add as many entries as UEIds (SE10)
+9741572512 WiX: Don't include the Visual C++ Redistributable merge modules
+ccdfbf0829 NAS EPS: fix EMM transport info column
+1a3de167f8 fix Dead Store found by Clang Analyzer
+8fed95f84f extcap_parser: Do not call printf
+4a1f9cd7b7 test: Quiet pytest warning about an iterator that cannot be reused
+c917710549 wsutil: filesystem: Check either path separator for bin
+37e31be43c test: Convert to the same path separators on MSYS2
+67a3f77342 [Automatic update for 2026-08-30]
+7cd3f07525 frame: Catch exception if there are too many comments
+56f54239f1 TLS: Add Grease for Signature Algorithms list (#21548)
+1c57199b77 extcap: Use GHashTableIter to iterate more tables
+43e6da9fa4 ORAN FH CUS: small updates
+a3d7492c3d RTPS: Use correct minimum length in RTPS_DATA_BATCH
+e999e30092 sharkd: Use a wider int for intermediate value when resampling
+49273f4645 extcap: Prevent some leaks in error cases
+6a2b72e43d epan: Avoid overflow calculating number of bytes required 7 bit encoding
+350bcd984a UI: Add bookmark support to ExtcapOptionsDialog
+2f6e106e2c IEEE1722: CF: Updated parts of the protocol to the newer 2025 version.
+eccbf1382c twamp: Use a wmem_list_t instead of a GSList
+59733d999b Wireguard: Don't use an int hash on possibly unaligned data
+9a2fe96cfd docs: Add some documentation on the recent extcap changes
+bef49a7ec3 Remove stray capture file
+3ecd8853ce dect_nr: Add check for valid context
+48a707753d Qt: Fix saving filters and macros to the Default profile
+bf50e88e7f extcap: Make our interface name conversions more consistent
+93dd480f64 dfilter: Limit the macro expansion depth
+1262275a91 dfilter: Don't allow a replaced macro to be replaced at greater depth
+186495f4e7 dfilter: Eliminate some string copies when applying a macro
+a7e863a78e at: Remove "AT Command" from info string
+f82afe63c4 CMake+macOS: Update GLib to 2.88.3
+e7fe305889 Qt: Don't leak the validators in FilterDialog
+e1162d0c81 dfilter: Fix more inaccurate AI generated Doxygen comments
+4a1ae0b63c dfilter: Set the Lemon parser object to NULL after freeing it
+722d0f8767 extcap: Add extcap information and bookmark support
+63c5596d28 Extcap: Make a couple of names more consistent
+cb72ee52df dfilter: Check for macro syntax errors in argument numbers
+1710565908 dissectors: address a few more warnings
+a8c96d44a3 dfilter: Don't re-use range-limited field values
+e879a604aa GitLab CI: Check for the Assisted-by trailer, not AI-Assisted
+3ce5bc7b07 netxray: Don't allow ticks_per_sec to be 0.0
+71f2fab5eb Qt: InterfaceListManager: Do not unnecessarily clear extcaps
+193cd27424 Bluetooth: Correct LE channel map labels
+7379ffcb0f CSN.1: Check the length of RECURSIVE_ARRAYs
+9f54bc5a6b toshiba: Make sure the OFFSET line is long enough
+373504f7c9 dfvm: Fix an error message to avoid an out-of-bounds read
+09bd9bd20a XMPP: Make sure more lists are freed upon exceptions
+b42708ca1d AKP: Check for OCTET STRING not dissecting
+227cb5c0e6 UDX: match libudx's own timing and SACK limits
+5101428645 Qt: InterfaceListManager: watch preferences after start
+fa481f3eb2 CIP: Prevent leaks on exceptions via tvb_new_child_real_data
+9e4c8c935c ORAN FH CUS: Ext11: when disableBFWs=true, still show bundle in subtree
+6b535616b5 pkcs12: Add some checks in PBE_decrypt data
+2b14f0f806 extcap: Get DLTs in parallel for extcap interfaces
+7e6593279c extcaps: Correct preference effect type
+4819369b8b dect_nr: Add CVG reassembly
+172525b420 Qt: PreferencesDialog doesn't need to signal InterfaceListManager twice
+d6899dfed7 epan: prefs: Workaround a bug in extcap prefs and Preferences Dialog
+4301c8b335 python scripts: address more ruff warnings
+35cb5f3417 print: Add an option to escape spreadsheet formulas in CSV output
+f390551fe5 Steam IHS Discovery: Add a few unknown types
+ab4565fb79 pcapng-sysdig: Fixup some length calculations
+f6a3c9893e pcapng-sysdig: EVF blocks aren't internal
+5cc3a15d3d netmon: Normalize bad nanoseconds more quickly
+310e3e6f48 epan: Make sure we have dissector prefixes before trying to remove them
+d0f8156f7b [Automatic update for 2026-08-23]
+c53a2fc4ad extcaps: Use control pipe with more extcaps
+8037ab132f Qt: Have the main application forward the InterfaceListChanged signal
+fed8857fc3 macOS: Update our .dmg compression algorithms
+f8178de4ed wsutil: Fix format string by doubling %%
+49f62cb879 Win32: pipe: Retrieve extension associations when spawning commands
+49878bcc09 Qt: Remove redundant ManageInterfacesDialog signal
+d943a1a88e dissectors: Add simple Ogg dissector (`file-ogg`)
+33196a3e3d nvme: Expand NVMe/NVMe-MI decode and dissect Security payloads
+66ebf80a51 Qt: InterfaceFrame: Order-independent connections to InterfaceListManager
+11a266ed9f packet-gsm_bsslap.c: Enhance the cell id list IE dissection
+ba8281c4d0 wsutil: Include wireshark.h in the file_compressed header
+8a3f0cd090 PROFINET: Add secure SXP SAM and SCM dissection
+ff0078e3a0 EAP: use wmem_map to partition conversation tracking by p_{get,set}_proto_depth
+1ac5b3911d TLS: use use_conv_addr_port_endpoints where set
+48463347d7 LoRaWAN: Don't store a padded length in a uint8_t
+5df5ba64ef MLE: Use dedicated mle.aux_sec fields for Auxiliary Security Header
+c1fafaadde tap-iostat: Print 1 row with a zero duration or interval
+7d2e9ae68d RTPS: Add Hanwha Systems to the vendor ID list
+76b8b81417 SECURITY.md: Reports should be concise
+a4f7ea97c4 SAP dissectors: Harden dissectors against malformed packet lengths
+d6e8f0b280 LBMC: Test for integer overflow
+3805c49d41 extcap: Add a null check
+d27eecd2fa SPDY: Use the standard reassembly API
+62d201d703 PDCP-NR: Start to add new control type formats
+e278e2358b dect_nr: Remove preference for DLC data type
+eecf92ebc8 SPDY: Fix potential reassembly overflow
+1affbb4aff Don't yell at the user
+605c2da865 802.15.4: have separate dissectors for "FCS type specified" and not.
+5ab3006408 extcap: Have the interface toolbar send messages to a queue
+2a30ec6aa1 RLC-NR: Fix reassembly error
+64c7c7eab5 extcap: Win32: Remove the control in source on some pipe errors
+abf2da4d21 UDX: add conversation and endpoint tables
+2a6fbc7f8e UDX: correct sequence analysis and reassembly
+8a7bb59cbd GUE: Add dissector for Generic UDP Encapsulation
+e7316257de GitLab CI: Install the jsonschema Python package on macOS
+47c017ea13 CMake: MinGW: Also remove -municode from extcaps
+64f22e4197 CMake: MSYS2: Don't link with -municode anymore
+1ee38228b2 extcap: Parse parameter indicating that we support control pipe
+d87b527e7f python scripts:  address more ruff errors
+c54418c1f0 prefs: Don't write the extcap prefs to the main preferences
+0d40a2c7d7 DICOM: Make Export Objects fix 32-bit happy
+7e08b2f8df CMake: Fix MSYS2, cross-compiling Windows build
+a97516e9f1 capture: Include wireshark.h in capture_ifinfo.h
+a77ba475d4 dissectors: fix a few more warnings
+2a99fbbb0e epan: Fix unnecessary, possibly bogus or dangerous, NULL termination
+a9e1523605 extcap: send SP_QUIT on control pipe
+e0127775dc json: Fix --no-duplicate-keys field grouping for text-only nodes
+72984e6210 docs: Update some of our doc files
+0e92d6ebf2 ieee80211: use updated fcs_len when computing frame duration
+e53fdfbe92 MCTP: Dissect control command payloads
+5791eed3f6 etwdump: add bluetooth HCI events (BTH-BTHPORT)
+1a3c805932 PEAK TRC: Fix some leaks
+ade0e2e134 packet-gsm_a_bssmap.c: be_cell_id_type disc 0xc contains CI as well.
+f72fe50b2f PEAK TRC: Check if bytes are present in v1 ERROR frames
+c600bf14a5 tools: cppcheck: Swap stdout and stderr
+0c61302a22 GitLab CI: Don't run cppcheck report if there's no XML file
+8779518719 extcap: ssh-base: Use ws_socketpair for multiplatform support
+04b2aae93d TTL: Reject files with entry block sizes smaller than entry header
+5ce865a376 python scripts: some more ruff check fixes
+6b55ed3e7b Qt: Remove InterfaceToolbar reader thread member
+83b6c52b4d CMake: Windows: Find Debug libraries for LZ4, CpuIinfo, XXHash
+e4975d675a WSUG: Fix grammatical and formatting issues
+08ff3a70b7 [Automatic update for 2026-08-16]
+911cf153a3 wsutil: Add ws_socketpair
+716a200295 RTPS: Fix OOB write in DATA_BATCH sample info list
+008a0dacdb nettrace: Don't preallocate an INT_MAX-sized buffer
+003c80a26d packet-gsm_a_bssmap.c: Dissect Segmentation IE
+8dead8c89a GSMTAP: Support LINKTYPE_GSMTAP_UM (217) capture files
+97fa4e31cc extcap: fix comparaison order
+e701fdb83e etwdump: add release notes
+1c72f4438d remove cli_main
+fe9b9fe55a SCTP: Prevent overflow in reassembly
+122f5c306f extcap: Fix a leak introduced in a recent commit
+be49306aa5 IDN: Fixed potential endless loop
+1f9fb43b4e btavrcp/obex: Add support for AVRCP cover art
+525b538db3 capture: init toolbar mutex each capture
+2041817f07 extcap: Support logging via control pipe in extcap-base
+17689584d7 DICOM: Avoid overflow in Export Objects
+6ff05d4601 Procmon: Make sure we clean up properly
+46575d6a60 MAC-NR: Also add some missing DL LCIDs/codepoints
+7ce0e0dcc5 WSUG: Clarify %APPDATA%
+c78f76f64d MAC NR: Check CEs that may be important for NTN
+40f27879ee ieee80211: Add EHT PPE Thresholds dissection
+5ddf1555cd SAP DIAG/RFC: enable compressed payload dissection
+a826e67434 QUIC: Fix length of payload buffer passed to DATAGRAM dissector
+5cf89ed0ca extcap: Remove the control pipe temp FIFO directories on non Windows
+a6abaa2b29 epan: Make the capture.columns preference obsolete
+8c764a127e WSUG: Fix some markup
+8759979633 F1AP: NotificationInformation is both a normal IE and an extension
+9126072c92 DICOM: Use a wmem_strbuf_t for appending
+0f4e380787 WSUG: Move the LifeCycle wiki page to the User's Guide
+e81faadd2d LUA: Use a VCPKG package for LUA and update to 5.5.0
+04dbbce5b4 Increase minimum Windows version to one where UTF-8 can be forced
+26c5dc9179 extcap: Handle priming of Windows OVERLAPPED I/O correctly
+27a642453b UDX: add dissector for the UDX transport protocol
+b48a8c21e1 CBOR: Add options to display diagnostic notation
+9fb1bac2f6 BLF: Bugfix Flexray writing didn't set frame flags
+95fa6f552a ieee802.11: Dissect the ordinary tag number for extended tags
+8219ef82e0 extcap: sshdump: Terminate remote command if no packets captured
+42011d80e5 Synchrophasor: Don't allocate file scope memory for a transient array
+f2d2df870d O-RAN: add some null poitner checks.
+05dfe61502 CMake: Sinsp: Silence a hundred LNK4099 warnings on MSVC
+f29bcaf658 Adding SAP LZC/LZH decompression library
+25706812e8 SAP DIAG: harden variable-length item parsing
+59945ddb19 gpg: Signature made Wed Aug 12 04:05:08 2026 PDT
+gpg:                using RSA key FDC8309C16E1AACB048944539F2B309A9E5F8D37
+gpg: Can't check signature: No public key
+json: Add Compact option for faster JSON output
+66982bc07f Roughtime: Add some heuristics
+ff6b064137 CMake: Update libssh to 0.12.2
+642b4cc199 CMake: Use debug maxminddb lib on MSVC DEBUG builds
+6a41592d97 Dissectors: address some more warnings from checking scripts
+e56da6db1a RTCP: Strengthen heuristic
+28e08c9cf3 extcap: Fix MSYS2 build
+c90353cdeb IEEE 1722: ACF-CAN: Fixed parsing of padding bytes
+224b77957f CMake: Get rid of some libmaxminddb no-op checks
+d53e69e9ce gsm_sim: Fix SELECT P2 parsing
+82b1cb5927 Zigbee: Add R23 and Zigbee Direct dissector support
+c3e931321e Wiretap: DCT3 Trace: Avoid overflow with extra <l2> elements
+1b59980832 BT AVRCP: Do not overflow on too large reassemblies
+d596d0d6e5 extcap: handle control in pipe in extcap, not qt
+91f0d5d955 radiotap: further improve 0-len PSDU display
+813d5933f6 [Automatic update for 2026-08-09]
+7535a27663 BTLE: minor field length correction (peripheral IV)
+3ec4233a85 IDN: Improved Audio Dissection, added dissection of StageFeed Commands
+f87066a043 bittorrent: decode extension bits in handshake
+be813ede9d etwdump: Fix out-of-bounds access parsing LDAP ETW messages
+030bf6ad01 ZigBee ZCL Touchlink: empty the commissioning map on a redissect.
+6a3e6d996c capture: Move sync pipe reading to header
+481d70b23c docs: Update path in extcap_example wrapper script
+a44c8dc01c Fix potential heap corruption in UMTS RRC
+e0e0863663 Stratoshark: Update Default Event name column
+077d999dff NAS 5GS: fix dissection of type 1 service-level-AA parameter
+34a24be6c8 ORAN FH CUS: Expert info if rb set but SE12 present
+bb758b2d18 ieee80211: Decode TIM Broadcast Request element
+59ffb66b1e ICMPv6: add Expert Info for invalid ND-family Hop Limit
+dc39ff806f daintree: validate timestamp fraction
+d4904f44fe IPv4: Also allow frames with a good header checksum to pass heuristics
+bba9bee173 extcap_parser: Fix leak of prefix argument
+47a6ba88b8 CMake: extcap: Add Object Libraries in target_link_libraries
+35a0df6e8e NAS 5GS: fix a copy/paste error in SOR transparent container dissection
+b646d4967e asn2wrs.py: avoid embedding same quote type inside f-string
+5898b7d2f5 Qt: Followup for building without Qt Multimedia
+e935c81db2 Qt: Hide RTP analysis functions without Qt Multimedia
+fae244a5a1 atalk: wrong offset and length for short DDP (src/dst)
+1dbdfdc340 NAS 5GS: fix SOR transparent container dissection
+953913ad62 Synchrophasor: allow configuration sharing between streams
+7d1bcfe9e0 CBOR: Avoid leaking a composite TVB
+7be61b1f22 peektaged:  return -1 for error in peektagged_read_packet
+ac3e247292 AgentX: Take a subset TVB to reduce the chance of overflow
+23488c6997 python scripts: more ruff issues
+1ad597acad radiotap: improve display of 0-length PSDU frames
+f82c9c2e76 extcap: known host checking
+0d59b24908 STUN: Use message length in version heuristics
+3ec4d60a79 tools: Don't use max as the name of a variable
+d1b2808ceb extcap: Consolidate common SSH base code
+340b45bcb2 x509if: fix null-pointer dereference on invalid nested RDN
+fcc0131d70 cell_broadcast: Decode the CBS language indication
+d2183ccfdb extcap: Update version for ssh missing config file quieting
+c03d459e4f pint: don't define inline functions twice.
+76459b8134 snoop: Error before allocation if a pseudo-header size is too large
+affa11c625 ESS: Avoid DISSECTOR_ASSERTing on a zero length BIT STRING
+985f5f1b1e ngsniffer: some length check cleanups.
+1e07b34bc5 Lua: Don't export symbols for DLLs on Win32
+ec463b6073 CMake: Win32: Find Lua in the vcpkg or our old directory structure
+0cdaf090c0 netmon: Free allocated memory on open failure
+3f38ce6c37 SSH: Check Curve25519 key lengths
+6393b5bd63 ERF: Don't further truncate truncated packets below 0
+1872d090db editcap: Fix a leak of a IDB copy
+930b9d5773 Qt: Plugin IF Demo: mark routines as override
+c2fb0ac2a3 [Automatic update for 2026-08-02]
+7f582982f7 Added decoder for Vector ASC CAN trace file format
+dad4504402 wiretap: NetLog: Reject files with bogus junk
+53752cc5fc SECURITY.md: Provide details on issue formatting
+3c221601fd androiddump: Avoid overflow in btsnoop reported or captured lengths
+c72babdb03 bblog: check for truncated option block
+b1f51ff4fa Couchbase: Dissect DCP Cache Transfer opcodes
+4befeddae5 dect_nr_tap: Add DECT NR+ TAP header dissector
+35d9347975 wsjon: Make json_get_next_object iterative
+fc5b4c6606 lbmc: add UME ranged retransmission request dissection for UM 6.17
+da15b498e6 obex: Use consistent L2CAP CID for packet look up
+5b624b9c3a ngsniffer: Don't read past the actual buffer read
+b0649671b8 wsutil: note an optimization done by newer GCC and Clang.
+70b341567a CMS: Move globals into packet private data
+070d58c9f9 Export Packet Dissections: C Arrays: Add optional index array
+160900918e Qt: Software Update: Windows: Respect thread affinity of QTimer
+86336b8332 wsutil: pint: Fix width of phtoleu16 value in one path
+bb993cb45e python scripts: address more 'ruff check' warnings
+c5f900e922 wiretap: log3gpp: Use proper bounds for writing
+20190f250e python scripts: run isort for imports section
+3587ee87f9 uet: fix CRC on big-endian hosts
+3f1daf1cfe check_typed_item_calls.py: check for unregistered reassembly tables
+0e191266dd BT BR/EDR: Register reassembly table
+efa5d35f5b LBMR: Check TMR length
+fc4171f4dd BT HFP: Check the length of the +XAPL first parameter
+6c4d5d15b7 dissectors: address a few more warnings
+44f4053b43 wslua python scripts:  Attempt to fix warnings from updated 'ruff check'
+64d1d1c90c Couchbase: Dissect encryption key management opcodes
+78d67418e8 kerberos: Add a function to print up to the first 4 bytes of a key
+f96e70c930 WSDG: The reassembled data field is missing
+f08b78f390 X.509AF: Don't call strstr on NULL
+86df5f3b40 H.245: Do not update state for a returnedFunction GenericMessage
+f2f177ccba ORAN FH CUS: Fix uncompressed decompression for when iq_width != 16
+613fdd1682 wiretap: RTPDump: Fix swapped caplen / len
+02dd1e7af0 CMS: Check if Digest Algorithm is NULL
+b42ae78d86 KNX/IP: Prevent NULL dereference by using tvb_get_ptr call correctly
+2667fa5472 dect_nr: Add public dect_nr_info_t
+99582d5336 NMEA0183: Message Consolidation
+4dc2d659be Couchbase: Dissect Fusion opcodes
+57f868324b ieee80211: Add bit 28 802.1x Authentication in RSNXE
+b80c8acfbc ieee80211: Add 802.1x auth algorithm and two bits in rsnx element
+7d080b2d06 ieee80211: Add Supported Group EXT element
+a1e231767f Correct spelling of antenna in UBX dissector
+683f964c60 epan: Fix another incorrect Doxygen comment
+2f8021b1cf Couchbase: Dissect FBR snapshot and file fragment opcodes
+4a80f48387 [Automatic update for 2026-07-26]
+5893808369 nvme/nvme-mi: decode Identify/log pages/HMB and NVMe-MI Admin responses
+8c50fce8ad resources: UTF-8 even harder
+a4dd9ce019 uet: Fix SES_RESP_DATA_SMALL incomplete field dissection
+46e23e0a08 wiretap: expand some format names.
+3a1011a2cb COSEM: Decrement dissection depth after recursion
+2c06e970f7 EAX: Minor spelling fix
+be522544d0 BLF: Don't read past too short (truncated) VLAN-tagged Ethernet frames
+d0dcf9b0be ANSI TCAP: Fix some copy and paste issues
+360bdc60fe EAX: Don't truncate lengths
+63d3e0503f GTPv2: Use a for loop
+ec7c5d95fa Fix various dissector warnings
+4edecd2679 tools/pkt-from-core.py: try to address ruff errors
+08dde3f0ed k12: Don't try to write records larger than supported for writing
+5e82b913d8 WiresharkXML.py:  suppress ruff errors by using modern print calls
+8e984f1f83 wiretap: busmaster: Do not exit the program on a malformed file
+d2446e1581 GitLab CI: Temporarily have ruff always exit with 0
+a9ff255c52 Qt: Internals: Dissector Tables: Allow searching name or description
+c93d3f00fc RTCP: Strip padding if known before dissecting payload
+a1d6a009b4 GTP: Move all extension header dissection into the table
+af3ad7dff7 NMEA0183: Adding parametric messages
+c233e1cae7 AUTHORS: remove my duplicate name entry
+94d2ba2462 E212: Add "imsi" tap and IMSI List dialog
+f2d3d9f070 NAS 5GS: add extraneous data check to UE security capability IE
+02dcd36ef3 DTLS1.3: Fix the end offset to calls to tls_scan_server_hello().
+ba4e7dfb10 NAS 5GS: fix dissection of extended CAG information list IE
+1ada3fc602 NAS 5GS: fix dissection of registration wait range IE
+2dc74f9509 recent: Fall back to default column width on mismatched formats
+21a8af8ec6 Export Packet Dissections: Add UTF-8 CSV with optional BOM
+625b221024 uet: Fix offset increment for SES_REQ_MEDIUM
+403c9a36ea Qt: Be consistent on capitaliztion of "Display as Packet Details"
+331f74dbd9 gpg: Signature made Wed Jul 22 14:49:50 2026 PDT
+gpg:                using RSA key FDC8309C16E1AACB048944539F2B309A9E5F8D37
+gpg: Can't check signature: No public key
+Qt: Fix Follow Stream charset conversion for illegal byte sequences
+2b9742bd57 CMake: Install c-ares 1.34.8
+cfdbadf44f Qt: Enabled Protocols: Be consistent about singular and plural
+5539f78d49 DCT2000: improve comments, clean up indenting.
+6a2482f30e nvme-mi: decode Admin request SQE via shared NVMe helpers
+3e81811e2f uet: Fix missing SES TSEND_ATOMIC dissection
+2f022fab2c Qt: QCustomPlot: Fix overflow in QCPItemTracer
+d660235e79 wsutil: Fix nstime_delta when the result and a are the same pointer
+8656a4d182 DCT2000: convert the file character count to a record byte count.
+ab5118bd93 catapult_dct2000: make size, offset, and time stamp variables unsigned.
+e7e458572b Qt: Trim off extra attributes from Qt >= 6.11 QFont::toString
+6a395fdc7f catapult_dct2000: consistently do "is this a comment?" tests.
+ebf9cba66f capture: Don't report a console warning for a normal condition
+46c813e7ad DCT2000: fix buffer overflow when copying packet data
+11f4ee482b TTL: follow-up of 85715e66
+597617bc5b Qt: Stratoshark: Use "events" in the tryClosingCaptureFile dialog
+0b69e38548 Qt: follow-up of c17e8ddd
+740c3148da Qt: Workspace State: canonicalize recent files
+256bdfd7da prefs.c: factorize duplicate code in pref_get_changed_flags()
+451e5a1c1f nvme-mi: decode MI command bodies (opcodes 00h-07h, 0Ch)
+e4723c011d TLS: Update some functions for getting session information
+e54610c0e1 uet: Fix PSN calculated fields display
+c17e8ddddf Qt: split stashed preferences treatment in two steps
+7db2c16576 uet: Fix SES Rendez-vous extended header
+99beb493f3 test: add UET CRC dissection tests
+09e6dc8732 dfilter: Support directional double quotation marks
+6e2dfd4f0b BT ATT: check handle count when decoding Read Multiple Variable Response
+1716637698 nvme-mi: split by type and add Control Primitive dissector
+a47f398a04 dfilter: Allow case insensitive operators
+9f68da57d3 reassemble: Put a max limit on add_seq() reassembly lengths
+4140de5856 nettrace_3gpp_32_423: Fix stale session context on seek_read
+ff9e2b5689 dfilter: Align with the C++11 and later definition of UCNs
+5500e3679b Mandate use of override for overridden methods.
+94a0319ec2 C12.22: fix bound check in canonify_unencrypted_header()
+0bc397254e Add override to overridden C++ methods.
+df2773d6be reassemble: Don't memcmp past the allocated buffer (datalen)
+06be0cac1f resources: Compress the WCA banner PNG
+be96e4019b dfilter: Prevent flex from printing backslash to console
+e0b6a96778 GitLab CI: Update to Qt 6.11.1
+57de13f726 tshark: Add -E split=<proto> option for per-message-instance field output
+191277ff41 dfilter: fix NULL deref with FT_SCALAR in compatible_ftypes
+85715e66d1 TTL: update some error messages
+36743503ab GitLab CI: Install a version of aqt that supports Qt 6.11
+0324b2a184 nettrace_3gpp_32_423: Minor cleanups and file_open refactoring
+315b47f55c doc: Move the operator sections of wireshark-filter together
+9d89498151 UET: dissect and verify CRC
+e3097ccabd ieee80211: Look for mesh control field in the decrypted frame.
+c8c3f9da3b [Automatic update for 2026-07-19]
+31d0fc1bc6 uet: PDS SACK PSN display
+d24613c461 opcua: Fix heap-use-after-free and missing padding validation in verify_padding
+ab068bb065 ncp2222: do not declare nds_data_handle in the .inc file
+bb51eefb23 HTTP2: close-delimiter with CRLF or not
+f9fdd24295 TTL: add some bound checks when parsing segmented messages
+5e40580c60 nettrace_3gpp_32_423: Deduplicate session tag lookup in read functions
+d50d557d84 RDP: fix bound checks
+d8f2918bd0 gpg: Signature made Sat Jul 18 14:23:31 2026 PDT
+gpg:                using RSA key FDC8309C16E1AACB048944539F2B309A9E5F8D37
+gpg: Can't check signature: No public key
+nettrace_3gpp_32_423: Replace strstr-based session tag parsing with XML
+1dbe074013 gpg: Signature made Sat Jul 18 13:40:09 2026 PDT
+gpg:                using RSA key FDC8309C16E1AACB048944539F2B309A9E5F8D37
+gpg: Can't check signature: No public key
+nettrace_3gpp_32_423: Fix memory leaks and changeTime overflow bug
+b8551ac888 gpg: Signature made Sat Jul 18 12:56:56 2026 PDT
+gpg:                using RSA key FDC8309C16E1AACB048944539F2B309A9E5F8D37
+gpg: Can't check signature: No public key
+nettrace_3gpp_32_423: Split nettrace_msg_to_packet into sub-functions
+ff483df18f gpg: Signature made Sat Jul 18 11:53:24 2026 PDT
+gpg:                using RSA key FDC8309C16E1AACB048944539F2B309A9E5F8D37
+gpg: Can't check signature: No public key
+nettrace_3gpp_32_423: Replace hardcoded protocol dispatch with table lookup
+1036f0c53e wiretap: Add missing WTAP_ENCAP definition for ZWAVE_TAP DLT
+7def9acc2c rlogin: Don't add invalid UTF-8 to a column
+fcc650b39f LBM SRS: Don't throw exceptions in heuristics, again
+51bc41a595 Qt: Use C++14 init-capture to move capture modelGuard when possible
+74f1a4f10b Couchbase: Dissect GET_EX/GET_EX_REPLICA like other GET opcodes
+e2789f16ba DVB-S2-BB: Fix CNI field encoding in Mode Adaptation Header
+e699ab9478 CMake: Update to libgcrypt-1.12.2-3 package
+b942ec011a CMake: Simplify our shared library versions
+ea661117bc portableapps: preserve plugins directory across upgrades
+315ba62240 BGP: Update MUP SAFI to draft-ietf-bess-mup-safi-01
+bbbe6b775e Geneve: Add new GCP timestamp option.
+2e69f352df uet: fix TSS with entropy header
+f1af73573f mctp-smbus: propagate the SMBus physical addresses to subdissectors
+5a6c58ea18 HTTP: add expert warning for whitespace in request-target
+8062c5fe79 Megaco: Fix typo
+66584fb938 Update the release notes for 4.7.3 and 0.10.3
+6a91b076e4 Version: Wireshark 4.7.2 → 4.7.3, Stratoshark 0.10.2 → 0.10.3 [skip ci]
+e33c5ca6e8 Build: Wireshark 4.7.2 and Stratoshark 0.10.2 [skip ci]
+4308c957f9 opcua: Fix heap-buffer-overflow in opcua_secrets_block_callback
+4e030d2b17 erf: Check that a time tag is long enough before copying
+08827034f7 tcpcl: fix Dead Store (Assignment) found by Clang Analyzer
+8e349a9a4a procmon: fix Dead Store (Assignment) found by Clang Analyzer
+ed9d682451 http3: fix Dead Store (Assignment) found by Clang Analyzer
+b3953f3349 epan: Widen input value in relative time_[m]secs_to_str functions
+5c5d3d5381 UMTS-FP: More bounds checking against subframes[]
+c517aedc99 K12: Fix a possible buffer overrun
+8bc069fe71 ORAN FH CUS: Section/timing-header in u-plane must match c-plane exactly
+3511f89277 .mailmap: map jaxlvl to Juan Carlos Valera
+a82cb811ac Stratoshark: Sync up some "Find in Packet" code with Wireshark
+94acaf7f33 OSPFv3: Add preference for Authentication Trailer
+8ef8e0fa78 NAS 5GS: fix dissection of NSAG information
+8874dd16df Fix some more dissector warnings
+c92cf203e2 NAS 5GS: fix S-NSSAI location validity information dissection
+15d8fcbf74 RDM: Add packets for E1.37-4 FTC
+9ced22a5eb Added ProfiNet v2.5 CIM records. Syslog SD bugfix.
+d43d89d201 sharkd: Make sure to deregister and already added IO Graphs on error
+178939f126 sharkd: Make sure to deregister and free taps on failure
+9c47ab577b [D]TLS: Report ALPN used in pinfo->match_string
+51831814f0 [Automatic update for 2026-07-12]
+961ee2b9bf hosts: Add base personal hosts file to name resolution load order
+fd340b9bf1 TCP: fix duplication detection count and table display
+a3a611d797 PROFINET: remove obsolete SecurityOperation 0x0007 (Imprint Private Key)
+70231fc0fa CoAP-EAP: Add test suite and captures
+cb4ddd4d61 CoAP-EAP: Add dissector for RFC 9820
+be9fc3349a RDM: Introduce dissector table for Manufacturer-Specific PIDs
+9b6556b115 epan: Add FT_PROTOCOL PINOs to the layer list
+4ba90bea89 Livewire: Fix use-after-free error
+7c7950394d epan: Define ENC_TIME_WINDOWS and use it
+4fd8300ddf gpg: Signature made Sat Jul 11 15:36:28 2026 PDT
+gpg:                using RSA key FDC8309C16E1AACB048944539F2B309A9E5F8D37
+gpg: Can't check signature: No public key
+Qt: Replace codec ranking heuristics with category-tagged struct
+9b04d315d5 Dissectors: address more warnings
+aec48f5155 stratoshark: Make View as File Format work again
+4b62256815 Qt: Append all the system translation paths
+1de20fed9b pcapng-sysdig: Set timestamp presence again
+36a8914895 Qt: Remove dependency on Qt6 Core5Compat module
+f7ed872b40 ZIP File: Add ZIP file support to Fileshark
+b600bec102 wiretap: add encapulation table entry for WTAP_ENCAP_PROCMON.
+9942e897e0 feat(ble_att): Added ATT write command to direction recognition
+9b2703cb23 Supply some more unregistered items
+98ca993343 HISLIP: Add HiSLIP 2.0 protocol support
+9ca3864aaa capture_sync: expand the comments for SP_WARNING_MSG.
+86974d3de3 epan: Improve proto_tree_add_item_ret_varint error handling
+ca57c2ad7b Add support for warning messages t odumpcap.
+87d9a9f3a4 dissectors: address some more warnings
+405dae5d22 ORAN FH CUS: If no exact match for timing header, match section to latest entry
+436b1136cd BER: Move extra unknown SEQUENCE/SET field to PI_UNDECODED
+28663ccddd C2P: Make the protocol name greppable
+d3decdf420 CMake+extcap: Check for memset_explict and explicit_bzero also
+d121c26a9b extcap: Scrub our SSH credentials before freeing them
+471ecd8cf6 UET: Fix TSS header fields [issue/21400]
+067697fc86 ORAN FH CUS: register 2 SE23 fields
+2ab7f4cce3 dumpcap: have cap_pipe_open_live() return a succes/failure indication.
+79302a032f eDonkey: Fix our protocol name
+44bd0b8200 dumpcap: don't pass around a pointer to global_ld.
+170dc5f9c6 HTTP/3: Export Objects, Request/Response tracking
+1880735dda dumpcap: more comment updates.
+a39a7345eb Qt: Export Objects: Init a member variable
+309ff0a109 atalk: Add support for ADSP packets
+fd8f1c9431 editcap: Add --discard-name-resolution flag to strip embedded NRBs
+8c941b4e1f HTTP/3: Provide a method to retrieve the stream ID and use it for DoH
+918eebd24c dissectors: fix more script warnings
+90349844c9 dumpcap: comment the code a bit more.
+d469a9babc ORAN FH CUS: dissect ST10 measType 10 & 11
+0e2c129e78 dumpcap: remove some code `#if`ed out since 2005.
+c9bd49828f z3950: Use a wmem_array to avoid overflow
+3d1a963a84 UMTS-FP: Check some limits (fp channels and number of mac pdus)
+e98b151a89 tcp: update rst diagnostic payload
+58e13e06d2 HTTP/3: body reassembly and dissection
+9b74d6c31e ieee1905: Handle the case where a TLV len is too large.
+322aea2ed0 ORAN FH CUS: Show more info for linked U-plane frames
+485c041586 dumpcap: fix a comment.
+d5557afc50 Fix some spelling errors
+68a91452af IEEE 802.11 crypt: Check for too large values in EAPOL frames
+e4181901b5 epan: Add and use fvalue_new_pool
+69ddb4ea63 wsutil: Fix strchrnul runtime logic on MacOS
+e1a4317c88 file_compressed: add a routine for a "quick-and-dirty" close.
+58f29a7a52 CMake+wsutil: Add ws_strchrnul
+01202f794d QUIC: Don't reset gap status on later PDUs in a frame
+ebfc206436 reassemble: Add a fragment_add_check_next function
+818badf572 Qt: Fix AltGr detection on Windows
+3f2b19a992 ORAN FH CUS: Always create frame list as part of result entry
+101e06613f [Automatic update for 2026-07-05]
+0ff95dbd4e dumpcap: clean up capture_loop_init_output().
+4dbf3ff463 dumpcap: clean up some comments.
+e85189715b dumpcap: clean up the file-finishing code.
+39a3c43737 TLS: Only copy extensions from a "ech_outer_extensions" extension
+f1ee34b4ad epan: Return unsigned lengths from proto API
+984fe5b7f5 Make some static error message buffers thread-local.
+cbee07a9f8 sdjournal: whitespace cleanups.
+aea6b4f27c sdjournal: remove unnecessary variable.
+e37de123cb wiretap: make the "bytes dumped" value unsigned.
+b260b00b86 HTTP/3: Don't create file scoped upgrade info on a second pass
+0776d01c6c HTTP/DoH: Adjust the expected base64url length for no padding
+11b8d41452 epan: Handle base64url encoding padding being optional
+44b4e46112 ITS: Add Automated Vehicle Marshalling and ParkingInformationMessage
+89ec98b659 Qt: Fix find-in-packet follow-up issues
+f2dd5a68b1 ORAN FH CUS: check result before walking list
+4a0fca61ea erf: do unsigned artihmetic for byte counts.
+a89d4ddbd3 ORAN FH CUS: Link forward from C-plane to U-plane frames
+ee4719048d gcrypt: fix a comment.
+f960bf0692 HTTP: Add DNS-over-HTTPS GET request query parameter handling
+a8a97101a1 QUIC: Only do retransmission checks on the first PDU in a frame
+28085c5ea7 Qt: Set log domain in main windows
+ad83934cd1 QUIC: Pass FIN to subdissectors in quic_stream_info
+f1535cbcc0 ORAN FH CUS: Also link C-U plane section info for UL
+02cf9cb3e0 dissectors: address some more warnings
+a278b0ee7a HTTP/3: Implement Follow HTTP/3 Stream
+540844ffea JSON+: Add wildcardfield, protocol-scoped lookups, and per-protocol filters
+f23bf82d9b ringbuffer: properly test for close succeeding.
+c5d99cece2 afp: fix Dead Store assignment found by Clang Analyzer
+f5e10372cd Qt: Rework Follow Stream Dialog
+955dacd046 file_compressed.c: change some tabs to spaces.
+c4797b16a2 ORAN FH CUS: Dissector v21 SEs
+e3301efabd epan: More unsigned lengths in proto API
+9f86e53c69 RELOAD: Widen the offset
+f7f3245d73 GitLab CI: Update the manuf file header
+8d83f5df52 recent: Prevent a double-free with duplicated geometry entries
+0adbc2f921 MEGACO: Avoid an infinite loop with doubled commas
+8a514bd7fc MEGACO: Fix some flipped signs in MEGACO over TPKT
+04600a3b38 H265: Advance bit offset after dissect_h265_sub_layer_hrd_parameters
+f1b16ee59f recent: Remove some old transitional backwards compatibility code
+ed6406f288 epan: conversation: Comment flags
+b2fbeb3f38 ORAN FH CUS: Updates for v21 spec
+458e6c9448 pfcp: Update to 3GPP TS 29.244 V19.6.0
+26d1f36c79 epan: Use unsigned lengths for more proto API types
+122574449d NR RRC: upgrade dissector to v19.3.0
+d3f836444e editcap: fix buffer overread in --sctp-split for truncated captures
+8bae1354d5 dissectors: fix a few more warnings
+fbddad76b3 XnAP: upgrade dissector to v19.3.0
+2a21284658 NGAP: upgrade dissector to v19.3.0
+5d519bef2c F1AP: upgrade dissector to v19.3.0
+bfcff7c294 JSON: Allow to load personal dictionaries from personal configuration folder
+e2945de19f HTTP: Add expert warnings for malformed header syntax
+7d37bc0dcb capture_opts: Don't call stat on Windows to see if a filename is a Named Pipe
+744b45054a ciscodump: Don't try to write more than PACKET_MAX_SIZE
+703ad954d7 git+docs: Switch our AI disclosure to "Assisted-by"
+81559a96f2 wmem, DNS: add wmem_map_get_keys_sorted() and use it for DNS.
+9265ba2a4d SIP: Fix dissecting route record
+e8e7345798 802.15.4 decryption: pass the decryption key as a separate arguemnt.
+3ab545a555 sgp32: Update to v1.3
+c638393949 LPP: upgrade dissector to v19.3.0
+0cf6e6359b NAS 5GS: upgrade dissector to v19.7.0
+dd30af214e LTE RRC: upgrade dissector to v19.3.0
+a604108799 NAS EPS: upgrade dissector to v19.6.0
+e3d5ef723a cli: Fix a few leaks in taps in error cases
+c168d158e6 DNS: Remove Key ID/Tag naming ambiguity
+2f76d503be DNS: Fix DNSKEY flags naming
+9b9ce9724b IEEE 802.15.4: fix null pointer in decryption.
+0d5c9da8c8 Qt: Add Find in Packet search feature
+b8cfd8975f Qt: Add a statistics Distribution Dialog
+ea0ba904fd json: optimize JSON output for literal values and key suffixes
+75e5a7749f AFP: Add support for AFP 2.x ProDOS Info Block
+9bdf0adc28 JSON: add path-based protocol dispatch to JSON+ dictionary
+eed529e074 column: Don't overflow when converting a large time to hms
+8bd7ed476a sctp: update DTLS KM method IDs
+3658b43950 ORAN FH CUS: Use a wmem_tree for section info
+b53e6f5ef6 epan: Fix signed_time_msecs_to_str for small negative values
+4d37760a49 Init MD5 digest arrays to zero in a couple of dissectors
+451a125c33 netscaler: Initialize signature struct to 0 when writing
+e893e73ef0 CMake: Add an option to force 64-bit time_t/Y2038 compliance
+e202b42dfb DNS: Update DNSSEC Algorithm Numbers
+723816f0d4 [Automatic update for 2026-06-28]
+c847a47634 pcap_pktdata: Restore the record's pkt_encap after calling
+0ed4dbfd70 TLS: Ensure that gcry_md_init failure is handled
+919869fda8 packet-ieee802154: fix indentation.
+22253bcaac wsgcrypt: minor cleanups.
+97421ea7f6 ssh: Check for ssh_kex_make_bignum failure (length 0 or too long) in keylog
+e46c6b6a99 Windows Search: keep names around after the dissection finishes.
+866d68f876 strptime: Don't read a character past a null timezone
+d829fcf75c IEEE 802.15.4: Fix ccm_cbc_mac stack buffer underflow
+45bcc7b79b LZ4: Update a comment
+7223d36a4c TCP: Duplication detection requested fixes
+38d6271f44 capture opts: Use test_for_fifo from libwsutil
+c5e2d10daf atalk: Add support for MacIP packets
+4dfc29f541 dumpcap: Do not flush after every packet in pcapng passthrough mode
+a5d408b482 lz4: Don't try to flush if not initalized yet
+282c84389b wiretap: blf: Make Coverity happier with a smaller max buffer
+be2814cffe epan: zlib: Fix a possible leak in an unlikely case
+6af581f447 dissectors: fix more detected warnings
+af79109dc5 wlan: Block ack sequence numbers are 12-bit
+27ae0feed5 Qt: Prevent a filtering loop
+678de4f9e3 bvlc: fix Dead Store (assignement) found by Clang Analyzer
+6f85fc6895 Qt: Make sure the main display filter history always updates
+8ac2da71b5 Zebra: Fix use of uninitialized memory
+f7ee8cc199 lbmc: Fix tvb leak
+6c10bb38e9 EBHSCR: Fix a leak
+1d68084ca4 wiretap: blf: Remove const
+956e2f8ef3 wiretap: blf: Fix leak and typo in previous commit
+4191f0bc56 wiretap: blf: Check actual decompressed size against claimed size
+2b67767a43 DVB-S2-TABLE: Fix duplicate field name and waveform_id display base in BCT table
+d06f6a4ea1 wiretap: lz4: Check for error in one additional case
+0acfba6ab9 epan: tvbuff_zlib: Declare the zlib stream on the stack
+e9d7bf7417 USB: Don't memdup a composite TVB after finalizing
+67be0a7dd9 B.A.T.M.A.N. Advanced: Update return values for unsigned
+7db3ead8bb ORAN FH CUS: avoid potential overflow while working out usec timing delta
+a859cba78d TLS: Move (probably-unnecessary) NULL check before dereference
+02dbbdbf41 Dissectors: fix some more cppcheck warnings
+e5dc76c30c epan: zlib: Avoid a use after free in an error path
+d52a99e1cc TRDP: Fix too restrictive XML-sdt-param checks and an older coverity bug
+8f23919ee4 proto_data: Fetch the list of protocol name and keys as GPtrArray
+2aefd64649 epan: Use a wmem_list instead of GSList for proto_data
+6adeb5d8a3 CMake: Check libpcap time_t size on 32-bit platforms
+d1c9a27063 file_compressed: improve handling of compression library errors.
+cc5675eb9b file_compressed: provide an info string for one FILE_ERR_INTERNAL case.
+4f00d6092d SMB2 Fix pipeline overfow using decode_smb2_name
+86867db768 SMB2: Fix_str_util.c
+02017e2dda Lua: fix some leaks.
+1107b0e135 Revert "GitLab CI: Disable the Coverity Scan jobs for now"
+cab8f4b590 ORAN FH CUS: Fix some duplicate or confusing filters
+2813301e89 TCP: Implement 2 new fields to track who sent TCP RST first: client or server.
+210513dc0e EPAN: OIDS: make proper glib type - c11 type conversion functions
+0b7208d2e2 dissectors: address a few more cppcheck issues
+f852aaa753 GlusterFS: decode the v4.0 procedures shown as dissect_rpc_unknown
+33313cacc6 test: Fix a test result with 32-bit time_t
+08cb7a103d ORAN FH CUS: Take more care over index into beamIds[]
+00fc37d700 Zigbee: Fix build with 32-bit time_t
+fc996a6dba GlusterFS: round opaque<> dict values to the XDR 4-byte boundary
+ffad2da4fe GlusterFS: fix FALLOCATE/DISCARD/ZEROFILL/FXATTROP request field decoding
+23daff7259 tools: Check for lupdate in update-tx
+cbb4b3ed35 wsutil: Optimize format_text_internal
+0249c7369d Adjusted data type for 3GPP-Session-Stop-Indicator
+799160722d GlusterFS: Sync FOP procedure enum with current GlusterFS
+56ea4ac47f Fix some break statment indentation.
+139328ce90 etwdump: Show human-readable Win32 error messages
+3f7ae7067c [Automatic update for 2026-06-21]
+5ff723fb4a Preferences/Protocols/IKEv2: fix error message
+5ad476d0f6 haiku-setup: improvements/fixes for --install-optional.
+1cb9ced0c2 Add a haiku-setup.sh script in tools, for the Haiku operating system.
+e44712058e DNS: Fix some RFC references.
+87a0a8643b capture: fix capture-pcap-util.c to build on other platforms.
+f7e5a4fd4d xgt: prefer C standard printf formats to GLib ones.
+40f0303bd8 GitLab CI: Make sure we use the same path for our error output everywhere
+38ac0ca19f DVB-S2-TABLE: Fix FCT2 section_fixed_access_method bitmask
+e154ee01ac Debian setup: Install libcap2-bin
+ef5c1337b9 CMake: Fix Large File Support on 32-bit platforms
+314a0e1648 http-urlencoded: fix percent-decoding bounds check
+a08554817a TRDP: Fix printf formatting with 32-bit time_t
+e1cb516a97 CMakeLists.txt: remove a stray #.
+dee92aea6b ws_verify_peercred(): fix build on some platforms.
+22001325f2 SMB2: Support for asynchronous communications
+a0e868c875 wsutil: Optimize utf_8_validate a bit
+c8fa5b19b8 CoAP: Initialize a boolean pointer out value to true
+5d76196504 epan: Zlib: Remove unnecessary memcpy and memset
+042e66c5d0 GitLab CI: Fix our fuzz artifact uploads
+f152fb4f36 adb: cap data_length and use lazy allocation
+a038993777 ORAN FH CUS: Check for no data section information available
+6336e545ea SCSI: Fix some checking warnings
+d6049d90d7 dissectors: more cppcheck errors
+a6b329a81c HiPerConTracer: Strengthen heuristic
+aecf4a71d9 UDP, DCCP: Use follow_stream_tap_listener
+295d8c60e2 sharkd: Only peers with the same eUID may connect to Linux abstract sockets
+d5b7164102 TLS: Get rid of an unaligned hash
+c98792c501 dissectors: address more cppcheck warnings
+6f8cd3d7ff sharkd: Support TCP sockets on loopback addresses only (IPv4 or IPv6)
+70285ee525 sharkd: Use Unix Domain Sockets on Windows where available
+0b0825639b docs: Fix some markup in SECURITY.md [skip ci]
+fcbdb1e6d0 HTTP: Add QUERY method and Accept-Query header field
+7f3d9cf1df Update tpncp.dat
+7054117d2b epan: Use unsigned for offset variables in missed dissectors
+cc3f8fcd54 SECURITY.md: Add a line about confidential issues
+5928088edb ORAN FH CUS: match U-plane to C-plane in more detail
+a47f4d0f08 OSI COTP: Set src-ref and dst-ref from CR and CC TPDUs
+0143274e20 wiretap: DBS Etherwatch: Ensure buffer has slack for an extra line
+5e9cfc97b7 Remove .travis.yml [skip ci]
+fc1c966e60 epan: Use unsigned for offset variables in ASN1 dissectors
+bad2ede314 gpg: Signature made Wed Jun 17 05:24:12 2026 PDT
+gpg:                using RSA key FDC8309C16E1AACB048944539F2B309A9E5F8D37
+gpg: Can't check signature: No public key
+epan: Use unsigned for offset variables in some dissectors
+fe168fe75c epan: Use unsigned for offset variables in packet-[p-z]* dissectors
+39d421c445 epan: Use unsigned for offset variables in packet-[k-o]* dissectors
+839145f210 epan: Use unsigned for offset variables in packet-[f-j]* dissectors
+8f71ae5ac5 epan: Use unsigned for offset variables in packet-[c-e]* dissectors
+f7461969ff epan: Use unsigned for offset variables in packet-[0-9a-b]* dissectors
+d296f939b4 Decode As: Try to fix MSVC GitHub build
+db91d83def TCP: Follow: Use the ports and addresses from the TCP header
+157821c17f OSI COTP: Handle TSDU fragmentation in both directions
+c0fcbcb509 OSI COTP: Fix checksum calculation
+ca6a8b7eff epan: Optimize ws_label_strcpy and dissect_per_boolean performance
+6520474bc9 json: even further optimize JSON output (10.2x total speedup)
+89588c1515 file: Format the progress bar sizes
+b5324c395d bsd-setup.sh: updates.
+0947f2a310 Debian: fix timestamp in changelog
+f691ad7815 Qt: Add back progress bar status updates when called from the C routine
+9495da2b4d Themes: Match QMenuBar and QToolBar background color to our theme
+f4560aedfc docs: README.tapping minor update for a function signature
+df8cc6e0e2 editcap: add --sctp-split option to unbundle SCTP DATA chunks
+2ad5f65dd9 FMP/NOTIFY: Do not precompute the HandleList length
+63aab2afd4 wiretap: pcapng-darwin-custom: Don't overflow allocated option size
+3cef3c9624 Qt: Update main display filter entry when filter changed programmatically
+e4b042ba98 Qt: Make the progress bar actually move and work on KDE
+64021224fa docs: SECURITY.md fixes
+ca6d8c41e8 Qt: Update DisplayFilterEntry status immediately on clear button
+1ba9a0c0ec json: further optimize JSON output (6.6x total speedup)
+11c1fb239e VNC: Pass on tcpinfo pointer to TLS dissector
+59b5911ee4 file: Work around DSBs not at the start of a file
+19ed5e70e7 TLS: Prevent some UB unaligned memory access in ECH
+c15cd034f9 [Automatic update for 2026-06-14]
+a14a5760c5 Qt: Lower FilterEdit debounce timer
+718ad98074 TLS: Inject Encrypted Client Hello secrets too
+675c13f3ad F5 Trailer: Add TLS secrets
+2bdec974ce Add security issue guidelines
+ae5de2ea3c file: Cleanup the packet range if it's the all range
+1a9db80e2e dissectors: fix some cppcheck warnings
+2cba60e263 wsutil: remove glib type related and other deprecated functions
+6d096ef8c0 EPAN: remove glib type related and other deprecated functions
+4f704578ea Qt: Ensure that filter status bar error updates in bad state
+3c13d80cf7 sctp: update DTLS chunk support
+47ed071ada epan: unsigned lengths for proto_tree_add_bitmask_ functions
+57ed951f65 json: optimize JSON output performance (~5x speedup)
+16f29ea5bd EPAN: No need to remember hash function
+fe14ade0bf EPAN: remove glib type related and other deprecated functions
+88f59451e8 Qt: Ensure that data source views are actually deleted
+bf445ecc80 C15CH: Avoid creating duplicate value_strings
+f1add64ead CMake: Don't install ws_mempbrk_int.h
+2912984f03 EPAN: Finalize Decode as implementation conversion
+0defc09e5f HTTP: Prevent a use-after-free
+721c90996c WOWW: Use tvb_child_uncompress_zlib
+986e1ce0d0 Exported PDU: Fix passing in a NULL list of items
+f46adcd088 wiretap: logcat: Check for ill-formed Exported PDU header TLVs
+697cf9a07b TCPCL: Use unique message index including data source index
+b9097a617e Lua: don't define unused static inline functions in the debugger.
+243346d673 docs: Document the software update URL format
+498e98aa38 ORAN-FH-CUS: Fix a couple of recent regressions
+a122841759 epan: Use unsigned lengths for more proto_tree_add types
+ac052c66b8 DCE/RPC NETLOGON: Use tvb_child_uncompress_
+7dfa283ca6 debian: Check if including wsutil public headers compile
+6b239cf71a HTTP: Use a wmem_list for the request list to prevent leaks
+9e1ab5a759 DCERPC: Do cleanup in a FINALLY block
+079574d49a File: Don't use -1 as a length for a boolean
+d9e0f4d646 PIDL: Identify some more string types as FT_STRING
+6ebe429614 DCERPC: Fix technically undefined left shift behavior
+58107f1523 mdb: Fix Dead Store (increment) found by Clang Analyzer
+90ce3ee7b6 GitLab CI: Fix the Arch Linux job
+8b36a52c88 ALC/LCT, LLS/SLT: Avoid leaking decompressed TVBs
+464e215384 Version: Wireshark 4.7.1 → 4.7.2, Stratoshark 0.10.1 → 0.10.2 [skip ci]
+667ab240e6 Build: Wireshark 4.7.1 and Stratoshark 0.10.1 [skip ci]
+0acc11a5a4 epan: Use unsigned lengths for some field types in proto API
 3294f01b71 UMTS RLC: Fix a leak
 132a346065 RRC: Fix a leak
 0b3249c4ee sgp32: Expand tagList

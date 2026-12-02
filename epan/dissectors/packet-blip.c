@@ -17,6 +17,7 @@
 #include "config.h"
 
 #include <epan/packet.h>
+#include <epan/exceptions.h>
 #include <epan/conversation.h>
 #include <epan/prefs.h>
 #include <epan/expert.h>
@@ -44,15 +45,24 @@ typedef struct {
 #if defined(HAVE_ZLIB) || defined(HAVE_ZLIBNG)
 	// The streams used to decode a particular connection.	These are per direction and per connection.
 	wmem_map_t *decompress_streams;
+	// Bytes of decompressed payload kept for the life of the file for this connection
+	uint64_t decompressed_kept;
+	// A previous message of this connection overflowed the decompression buffer
+	bool size_overflow;
 #endif
 } blip_conversation_entry_t;
+
+// Upper bound for the decompressed payload kept per connection (a few bytes of
+// compressed data can inflate to the whole buffer when the stream is reused)
+#define BLIP_MAX_KEPT_BYTES (16u * 1024u * 1024u)
 
 #ifdef USE_ZLIB_OR_ZLIBNG
 typedef enum
 {
 	no_error = 0,
 	zlib_error,
-	overflow_error
+	overflow_error,
+	limit_error
 } decompress_error_t;
 
 typedef struct
@@ -240,7 +250,7 @@ get_blip_conversation(packet_info* pinfo)
 	if (conversation_entry_ptr == NULL) {
 
 		// create a new blip_conversation_entry_t
-		conversation_entry_ptr = wmem_new(wmem_file_scope(), blip_conversation_entry_t);
+		conversation_entry_ptr = wmem_new0(wmem_file_scope(), blip_conversation_entry_t);
 
 		// create a new hash map and save a reference in blip_conversation_entry_t
 		conversation_entry_ptr->blip_requests = wmem_map_new(wmem_file_scope(), g_str_hash, g_str_equal);
@@ -285,7 +295,7 @@ static tvbuff_t*
 decompress(packet_info* pinfo, proto_tree* tree, tvbuff_t* tvb, unsigned offset, int length)
 {
 	if(PINFO_FD_VISITED(pinfo)) {
-		const decompress_result_t* saved_data = (decompress_result_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_blip, 0);
+		const decompress_result_t* saved_data = (decompress_result_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_blip, pinfo->curr_proto_layer_num);
 		if(!saved_data) {
 			proto_tree_add_string(tree, hf_blip_message_body, tvb, offset, tvb_reported_length_remaining(tvb, offset), "<Error decompressing data>");
 			return NULL;
@@ -295,6 +305,8 @@ decompress(packet_info* pinfo, proto_tree* tree, tvbuff_t* tvb, unsigned offset,
 			proto_item* field = proto_tree_add_string(tree, hf_blip_message_body, tvb, offset, tvb_reported_length_remaining(tvb, offset), "<Error decompressing data>");
 			if(saved_data->domain == zlib_error) {
 				expert_add_info_format(pinfo, field, &ei_blip_decompress_buffer_error, "Unable to decompress message, got zlib error %d", saved_data->code);
+			} else if(saved_data->domain == limit_error) {
+				expert_add_info_format(pinfo, field, &ei_blip_decompress_buffer_error, "Message not shown, decompressed data limit for this connection reached (%u Mb)", BLIP_MAX_KEPT_BYTES / (1024u * 1024u));
 			} else {
 				expert_add_info_format(pinfo, field, &ei_blip_decompress_buffer_error, "Unable to decompress message, buffer too small (%u Kb).  Please adjust in settings.", max_uncompressed_size);
 			}
@@ -308,7 +320,7 @@ decompress(packet_info* pinfo, proto_tree* tree, tvbuff_t* tvb, unsigned offset,
 		}
 	}
 
-	static bool size_overflow = false;
+	blip_conversation_entry_t* blip_convo = get_blip_conversation(pinfo);
 	const uint8_t* buf = tvb_get_ptr(tvb, offset, length);
         zlib_stream* decompress_stream = get_decompress_stream(pinfo);
 	static Byte trailer[4] = { 0x00, 0x00, 0xff, 0xff };
@@ -337,7 +349,7 @@ decompress(packet_info* pinfo, proto_tree* tree, tvbuff_t* tvb, unsigned offset,
 	if(err != Z_OK) {
 		proto_item* field = proto_tree_add_string(tree, hf_blip_message_body, tvb, offset, tvb_reported_length_remaining(tvb, offset), "<Error decompressing data>");
 		decompress_result_t* data_to_save = wmem_new0(wmem_file_scope(), decompress_result_t);
-		if(size_overflow && err == Z_DATA_ERROR) {
+		if(blip_convo->size_overflow && err == Z_DATA_ERROR) {
 			data_to_save->domain = overflow_error;
 			expert_add_info_format(pinfo, field, &ei_blip_decompress_buffer_error, "Unable to decompress message, buffer too small (%u Kb).  Please adjust in settings.", max_uncompressed_size);
 		} else {
@@ -346,7 +358,7 @@ decompress(packet_info* pinfo, proto_tree* tree, tvbuff_t* tvb, unsigned offset,
 			expert_add_info_format(pinfo, field, &ei_blip_decompress_buffer_error, "Unable to decompress message, got zlib error %d", err);
 		}
 
-		p_add_proto_data(wmem_file_scope(), pinfo, proto_blip, 0, data_to_save);
+		p_add_proto_data(wmem_file_scope(), pinfo, proto_blip, pinfo->curr_proto_layer_num, data_to_save);
 		return NULL;
 	}
 
@@ -358,7 +370,7 @@ decompress(packet_info* pinfo, proto_tree* tree, tvbuff_t* tvb, unsigned offset,
 		decompress_result_t* data_to_save = wmem_new0(wmem_file_scope(), decompress_result_t);
 		if(err == Z_BUF_ERROR) {
 			data_to_save->domain = overflow_error;
-			size_overflow = true;
+			blip_convo->size_overflow = true;
 			expert_add_info_format(pinfo, field, &ei_blip_decompress_buffer_error, "Unable to decompress message, buffer too small (%u Kb).  Please adjust in settings.", max_uncompressed_size);
 		} else {
 			data_to_save->domain = zlib_error;
@@ -366,13 +378,23 @@ decompress(packet_info* pinfo, proto_tree* tree, tvbuff_t* tvb, unsigned offset,
 			expert_add_info_format(pinfo, field, &ei_blip_decompress_buffer_error, "Unable to decompress message, got zlib error %d", err);
 		}
 
-		p_add_proto_data(wmem_file_scope(), pinfo, proto_blip, 0, data_to_save);
+		p_add_proto_data(wmem_file_scope(), pinfo, proto_blip, pinfo->curr_proto_layer_num, data_to_save);
 		return NULL;
 	}
 
 	// Shrink the buffer so that there is not wasted space on the end of it since
 	// it will be long lived in the file scope
 	size_t bodyLength = decompress_stream->total_out - start;
+	if(bodyLength > BLIP_MAX_KEPT_BYTES - blip_convo->decompressed_kept) {
+		// Do not keep more than the limit; the stream state has advanced already
+		proto_item* field = proto_tree_add_string(tree, hf_blip_message_body, tvb, offset, tvb_reported_length_remaining(tvb, offset), "<Error decompressing data>");
+		decompress_result_t* data_to_save = wmem_new0(wmem_file_scope(), decompress_result_t);
+		data_to_save->domain = limit_error;
+		expert_add_info_format(pinfo, field, &ei_blip_decompress_buffer_error, "Message not shown, decompressed data limit for this connection reached (%u Mb)", BLIP_MAX_KEPT_BYTES / (1024u * 1024u));
+		p_add_proto_data(wmem_file_scope(), pinfo, proto_blip, pinfo->curr_proto_layer_num, data_to_save);
+		return NULL;
+	}
+	blip_convo->decompressed_kept += bodyLength;
 	Bytef* shortened_buffer = (Bytef *)wmem_memdup(wmem_file_scope(), decompress_buffer, bodyLength);
 
 	tvbuff_t* decompressedChild = tvb_new_child_real_data(tvb, shortened_buffer, (unsigned)bodyLength, (unsigned)bodyLength);
@@ -380,7 +402,7 @@ decompress(packet_info* pinfo, proto_tree* tree, tvbuff_t* tvb, unsigned offset,
 	decompress_result_t* data_to_save = wmem_new0(wmem_file_scope(), decompress_result_t);
 	data_to_save->size = (size_t)bodyLength;
 	data_to_save->buf = shortened_buffer;
-	p_add_proto_data(wmem_file_scope(), pinfo, proto_blip, 0, data_to_save);
+	p_add_proto_data(wmem_file_scope(), pinfo, proto_blip, pinfo->curr_proto_layer_num, data_to_save);
 
 	return decompressedChild;
 }
@@ -468,6 +490,10 @@ dissect_blip(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, _U_ void *data
 
 	if(compressed) {
 #ifdef USE_ZLIB_OR_ZLIBNG
+		/* Throw on every pass, not only on the first one inside decompress() */
+		if (tvb_reported_length_remaining(tvb, offset) < BLIP_BODY_CHECKSUM_SIZE) {
+			THROW(ReportedBoundsError);
+		}
 		tvb_to_use = decompress(pinfo, blip_tree, tvb, offset, tvb_reported_length_remaining(tvb, offset) - BLIP_BODY_CHECKSUM_SIZE);
 		if(!tvb_to_use) {
 			return tvb_reported_length(tvb);
@@ -498,6 +524,11 @@ dissect_blip(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, _U_ void *data
 		proto_tree_add_item(blip_tree, hf_blip_properties_length, tvb_to_use, offset, value_properties_length_varint_length, ENC_VARINT_PROTOBUF);
 
 		offset += value_properties_length_varint_length;
+
+		/* Do not cut a 64-bit length to an int */
+		if (value_properties_length > (uint64_t)tvb_reported_length_remaining(tvb_to_use, offset)) {
+			THROW(ReportedBoundsError);
+		}
 
 		// ------------------------ BLIP Frame: Properties --------------------------------------------------
 

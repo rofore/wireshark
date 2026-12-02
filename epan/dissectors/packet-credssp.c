@@ -19,6 +19,7 @@
 #include <epan/packet.h>
 #include <epan/asn1.h>
 #include <epan/tap.h>
+#include <epan/exceptions.h>
 #include <epan/exported_pdu.h>
 #include <wsutil/array.h>
 
@@ -52,7 +53,7 @@ static int exported_pdu_tap = -1;
 static int proto_credssp;
 
 /* List of dissectors to call for negoToken data */
-static heur_dissector_list_t credssp_heur_subdissector_list;
+//static heur_dissector_list_t credssp_heur_subdissector_list;
 
 static dissector_handle_t gssapi_handle;
 static dissector_handle_t gssapi_wrap_handle;
@@ -228,6 +229,7 @@ static unsigned
 dissect_credssp_T_packageName(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
 	tvbuff_t *pname = NULL;
 
+	credssp_TS_RGC_package = TS_RGC_UNKNOWN;
   offset = dissect_ber_octet_string(implicit_tag, actx, tree, tvb, offset, -1,
                                        &pname);
 
@@ -339,6 +341,9 @@ dissect_credssp_T_credentials(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned
                                        &creds_tvb);
 
 
+	if (!creds_tvb)
+		return offset;
+
 	switch(creds_type) {
 	case TS_PASSWORD_CREDS:
 		dissect_credssp_TSPasswordCreds(false, creds_tvb, 0, actx, tree, hf_credssp_TSPasswordCreds);
@@ -393,6 +398,10 @@ dissect_credssp_T_authInfo(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned of
                                        &auth_tvb);
 
 
+	/* Not an OCTET STRING */
+	if (!auth_tvb)
+		return offset;
+
 	memset(&gssapi_encrypt, 0, sizeof(gssapi_encrypt));
 	gssapi_encrypt.decrypt_gssapi_tvb=DECRYPT_GSSAPI_NORMAL;
 	call_dissector_with_data(gssapi_wrap_handle, auth_tvb, actx->pinfo, tree, &gssapi_encrypt);
@@ -416,6 +425,10 @@ dissect_credssp_T_pubKeyAuth(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned 
 	  offset = dissect_ber_octet_string(implicit_tag, actx, tree, tvb, offset, hf_index,
                                        &auth_tvb);
 
+
+	/* Not an OCTET STRING */
+	if (!auth_tvb)
+		return offset;
 
 	memset(&gssapi_encrypt, 0, sizeof(gssapi_encrypt));
 	gssapi_encrypt.decrypt_gssapi_tvb=DECRYPT_GSSAPI_NORMAL;
@@ -513,25 +526,26 @@ dissect_credssp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree, void
 
 	creds_type = 0;
 	credssp_ver = 0;
+	credssp_TS_RGC_package = TS_RGC_UNKNOWN;
 
 	return dissect_TSRequest_PDU(tvb, pinfo, tree, data);
 }
 
+/* Look for SEQUENCE, CONTEXT 0, and INTEGER 2. The BER lengths can reach
+ * past the data checked by the caller, so a short tvb must not throw out
+ * of the heuristic. */
 static bool
-dissect_credssp_heur(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree, void *data)
+credssp_heur_check(tvbuff_t *tvb)
 {
-  asn1_ctx_t asn1_ctx;
-  int offset = 0;
-  int8_t ber_class;
-  bool pc;
-  int32_t tag;
-  uint32_t length;
-  int8_t ver;
+  volatile bool match = false;
 
-  asn1_ctx_init(&asn1_ctx, ASN1_ENC_BER, true, pinfo);
+  TRY {
+    unsigned offset = 0;
+    int8_t ber_class;
+    bool pc;
+    int32_t tag;
+    uint32_t length;
 
-  /* Look for SEQUENCE, CONTEXT 0, and INTEGER 2 */
-  if(tvb_captured_length(tvb) > 7) {
     offset = get_ber_identifier(tvb, offset, &ber_class, &pc, &tag);
     if((ber_class == BER_CLASS_UNI) && (tag == BER_UNI_TAG_SEQUENCE) && (pc == true)) {
       offset = get_ber_length(tvb, offset, NULL, NULL);
@@ -541,23 +555,37 @@ dissect_credssp_heur(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree,
         offset = get_ber_identifier(tvb, offset, &ber_class, &pc, &tag);
         if((ber_class == BER_CLASS_UNI) && (tag == BER_UNI_TAG_INTEGER)) {
           offset = get_ber_length(tvb, offset, &length, NULL);
-          ver = tvb_get_uint8(tvb, offset);
+          int8_t ver = (int8_t)tvb_get_uint8(tvb, offset);
           if((length == 1) && (ver > 1) && (ver < 99)) {
-            if (have_tap_listener(exported_pdu_tap)) {
-              exp_pdu_data_t *exp_pdu_data = export_pdu_create_common_tags(pinfo, "credssp", EXP_PDU_TAG_DISSECTOR_NAME);
-
-              exp_pdu_data->tvb_captured_length = tvb_captured_length(tvb);
-              exp_pdu_data->tvb_reported_length = tvb_reported_length(tvb);
-              exp_pdu_data->pdu_tvb = tvb;
-
-              tap_queue_packet(exported_pdu_tap, pinfo, exp_pdu_data);
-            }
-            dissect_credssp(tvb, pinfo, parent_tree, data);
-            return true;
+            match = true;
           }
         }
       }
     }
+  }
+  CATCH_BOUNDS_ERRORS {
+    match = false;
+  }
+  ENDTRY;
+
+  return match;
+}
+
+static bool
+dissect_credssp_heur(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree, void *data)
+{
+  if(tvb_captured_length(tvb) > 7 && credssp_heur_check(tvb)) {
+    if (have_tap_listener(exported_pdu_tap)) {
+      exp_pdu_data_t *exp_pdu_data = export_pdu_create_common_tags(pinfo, "credssp", EXP_PDU_TAG_DISSECTOR_NAME);
+
+      exp_pdu_data->tvb_captured_length = tvb_captured_length(tvb);
+      exp_pdu_data->tvb_reported_length = tvb_reported_length(tvb);
+      exp_pdu_data->pdu_tvb = tvb;
+
+      tap_queue_packet(exported_pdu_tap, pinfo, exp_pdu_data);
+    }
+    dissect_credssp(tvb, pinfo, parent_tree, data);
+    return true;
   }
   return false;
 }
@@ -729,7 +757,7 @@ void proto_register_credssp(void) {
   proto_register_subtree_array(ett, array_length(ett));
 
   /* heuristic dissectors for any preamble e.g. CredSSP before RDP */
-  credssp_heur_subdissector_list = register_heur_dissector_list_with_description("credssp", "Unused", proto_credssp);
+  /* credssp_heur_subdissector_list = */ register_heur_dissector_list_with_description("credssp", "Unused", proto_credssp);
 
 }
 

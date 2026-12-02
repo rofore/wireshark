@@ -6436,6 +6436,8 @@ static int ett_nbap_Outcome;
 static expert_field ei_nbap_no_find_port_info;
 static expert_field ei_nbap_no_set_comm_context_id;
 static expert_field ei_nbap_hsdsch_entity_not_specified;
+static expert_field ei_nbap_invalid_transport_format;
+static expert_field ei_nbap_too_many_ddi_entries;
 
 static int proto_fp;
 
@@ -6486,11 +6488,12 @@ typedef struct
 {
   address crnc_address;
   uint16_t crnc_port;
+  /* fp_edch_channel_info_t */
   int no_ddi_entries;
   uint8_t edch_ddi[MAX_EDCH_DDIS];
   unsigned edch_macd_pdu_size[MAX_EDCH_DDIS];
-  uint8_t edch_type;  /* 1 means T2 */
   uint8_t lchId[MAX_EDCH_DDIS]; /*Logical channel ids.*/
+  uint8_t edch_type;  /* 1 means T2 */
 } nbap_edch_channel_info_t;
 
 
@@ -6541,7 +6544,7 @@ typedef struct nbap_ib_segment_t {
 
 static nbap_ib_segment_t* nbap_parse_ib_sg_data_var1(packet_info *pinfo, tvbuff_t *tvb,bool is_short)
 {
-  uint8_t bit_length;
+  unsigned bit_length;
   uint8_t* data;
   nbap_ib_segment_t* output;
   if ( tvb_captured_length(tvb) < 2 ) {
@@ -6599,6 +6602,10 @@ typedef struct nbap_private_data_t
   uint32_t segment_type;
   bool crnc_context_present; /* Whether 'com_context_id' is set */
   uint8_t dch_crc_present;
+  /* Current TransportFormatSet-DynamicPartList item */
+  uint32_t tf_num_tbs;
+  uint32_t tf_tb_size;
+  bool tf_tb_size_present;
   /* Arrays */
   nbap_dch_channel_info_t nbap_dch_chnl_info[256];
   nbap_edch_channel_info_t nbap_edch_channel_info[maxNrOfEDCHMACdFlows];
@@ -6788,6 +6795,8 @@ static void delete_setup_conv(nbap_setup_conv_t *conv);
 
 /*Easy way to add hsdhsch binds for corner cases*/
 static void add_hsdsch_bind(packet_info * pinfo);
+
+static void nbap_store_transport_format(asn1_ctx_t *actx, proto_item *item);
 
 /*--- Cyclic dependencies ---*/
 
@@ -8547,7 +8556,7 @@ dissect_nbap_UL_ScramblingCodeNumber(tvbuff_t *tvb _U_, uint32_t offset _U_, asn
 
   nbap_get_private_data(actx->pinfo)->ul_scrambling_code = ul_scrambling_code;
   com_context_id = nbap_get_private_data(actx->pinfo)->com_context_id;
-  if(ul_scrambling_code != 0 && com_context_id != 0) {
+  if(!PINFO_FD_VISITED(actx->pinfo) && ul_scrambling_code != 0 && com_context_id != 0) {
     wmem_tree_insert32(nbap_scrambling_code_crncc_map,ul_scrambling_code,GUINT_TO_POINTER(com_context_id));
   }
 
@@ -10439,9 +10448,13 @@ nbap_hsdsch_channel_info = nbap_private_data->nbap_hsdsch_channel_info;
                                CONVERSATION_UDP, nbap_hsdsch_channel_info[i].crnc_port, 0, NO_ADDR_B);
             if(conversation != NULL){
                 umts_fp_conversation_info = (umts_fp_conversation_info_t *)conversation_get_proto_data(conversation, proto_fp);
-                DISSECTOR_ASSERT(umts_fp_conversation_info != NULL);
+                /* Only HS-DSCH conversations have an fp_hsdsch_channel_info_t */
+                if (umts_fp_conversation_info == NULL || umts_fp_conversation_info->channel_specific_info == NULL ||
+                    (umts_fp_conversation_info->channel != CHANNEL_HSDSCH &&
+                     umts_fp_conversation_info->channel != CHANNEL_HSDSCH_COMMON)) {
+                    continue;
+                }
                 fp_hsdsch_channel_info = (fp_hsdsch_channel_info_t*)umts_fp_conversation_info->channel_specific_info;
-                DISSECTOR_ASSERT(fp_hsdsch_channel_info != NULL);
                 fp_hsdsch_channel_info->hrnti = nbap_private_data->hrnti;
             }
          }
@@ -15010,50 +15023,11 @@ dissect_nbap_T_dCH_ID(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx_t *actx _
 static unsigned
 dissect_nbap_TransportFormatSet_NrOfTransportBlocks(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
 uint32_t NrOfTransportBlocks;
-unsigned num_items;
-uint32_t dch_id;
-uint32_t common_physical_channel_id;
-uint32_t common_transport_channel_id;
-nbap_dch_channel_info_t* nbap_dch_chnl_info;
-nbap_private_data_t* nbap_private_data = nbap_get_private_data(actx->pinfo);
-nbap_dch_chnl_info = nbap_private_data->nbap_dch_chnl_info;
 
   offset = dissect_per_constrained_integer(tvb, offset, actx, tree, hf_index,
                                                             0U, 512U, &NrOfTransportBlocks, false);
 
-
-    if(nbap_private_data->num_items>0){
-        num_items = nbap_private_data->num_items;
-        dch_id = nbap_private_data->dch_id;
-        if (num_items > 0 && num_items < MAX_FP_CHANS + 1 && dch_id != 0xffffffff) {
-            common_physical_channel_id = nbap_private_data->common_physical_channel_id;
-            common_transport_channel_id = nbap_private_data->common_transport_channel_id;
-            switch(nbap_private_data->transport_format_set_type){
-                case NBAP_DCH_UL:
-                    nbap_dch_chnl_info[dch_id].num_ul_chans++;
-                    nbap_dch_chnl_info[dch_id].ul_chan_num_tbs[num_items-1] = NrOfTransportBlocks;
-                    break;
-                case NBAP_DCH_DL:
-                    nbap_dch_chnl_info[dch_id].num_dl_chans++;
-                    nbap_dch_chnl_info[dch_id].dl_chan_num_tbs[num_items-1] = NrOfTransportBlocks;
-                    break;
-                case NBAP_CPCH:
-                    nbap_dch_chnl_info[common_physical_channel_id].num_ul_chans++;
-                    nbap_dch_chnl_info[common_physical_channel_id].ul_chan_num_tbs[num_items-1] = NrOfTransportBlocks;
-                    nbap_dch_chnl_info[common_physical_channel_id].num_dl_chans++;
-                    nbap_dch_chnl_info[common_physical_channel_id].dl_chan_num_tbs[num_items-1] = NrOfTransportBlocks;
-                    break;
-                case NBAP_PCH:
-                    nbap_dch_chnl_info[common_transport_channel_id].num_ul_chans++;
-                    nbap_dch_chnl_info[common_transport_channel_id].ul_chan_num_tbs[num_items-1] = NrOfTransportBlocks;
-                    nbap_dch_chnl_info[common_transport_channel_id].num_dl_chans++;
-                    nbap_dch_chnl_info[common_transport_channel_id].dl_chan_num_tbs[num_items-1] = NrOfTransportBlocks;
-                    break;
-                default:
-                    break;
-            }
-        }
-    }
+    nbap_get_private_data(actx->pinfo)->tf_num_tbs = NrOfTransportBlocks;
 
 
   return offset;
@@ -15064,44 +15038,13 @@ nbap_dch_chnl_info = nbap_private_data->nbap_dch_chnl_info;
 static unsigned
 dissect_nbap_TransportFormatSet_TransportBlockSize(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
 uint32_t TransportBlockSize;
-unsigned num_items;
-uint32_t dch_id;
-uint32_t common_physical_channel_id;
-uint32_t common_transport_channel_id;
-nbap_dch_channel_info_t* nbap_dch_chnl_info;
 nbap_private_data_t* nbap_private_data = nbap_get_private_data(actx->pinfo);
-nbap_dch_chnl_info = nbap_private_data->nbap_dch_chnl_info;
 
   offset = dissect_per_constrained_integer(tvb, offset, actx, tree, hf_index,
                                                             0U, 5000U, &TransportBlockSize, false);
 
-
-    if(nbap_private_data->num_items>0){
-        num_items = nbap_private_data->num_items;
-        dch_id = nbap_private_data->dch_id;
-        if (num_items > 0 && num_items < MAX_FP_CHANS + 1 && dch_id != 0xffffffff) {
-            common_physical_channel_id = nbap_private_data->common_physical_channel_id;
-            common_transport_channel_id = nbap_private_data->common_transport_channel_id;
-            switch(nbap_private_data->transport_format_set_type){
-                case NBAP_DCH_UL:
-                    nbap_dch_chnl_info[dch_id].ul_chan_tf_size[num_items-1] = TransportBlockSize;
-                    break;
-                case NBAP_DCH_DL:
-                    nbap_dch_chnl_info[dch_id].dl_chan_tf_size[num_items-1] = TransportBlockSize;
-                    break;
-                case NBAP_CPCH:
-                    nbap_dch_chnl_info[common_physical_channel_id].ul_chan_tf_size[num_items-1] = TransportBlockSize;
-                    nbap_dch_chnl_info[common_physical_channel_id].dl_chan_tf_size[num_items-1] = TransportBlockSize;
-                    break;
-                case NBAP_PCH:
-                    nbap_dch_chnl_info[common_transport_channel_id].ul_chan_tf_size[num_items-1] = TransportBlockSize;
-                    nbap_dch_chnl_info[common_transport_channel_id].dl_chan_tf_size[num_items-1] = TransportBlockSize;
-                    break;
-                default:
-                    break;
-            }
-        }
-    }
+    nbap_private_data->tf_tb_size = TransportBlockSize;
+    nbap_private_data->tf_tb_size_present = true;
 
 
   return offset;
@@ -15202,10 +15145,16 @@ static const per_sequence_t TransportFormatSet_DynamicPartList_item_sequence[] =
 
 static unsigned
 dissect_nbap_TransportFormatSet_DynamicPartList_item(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
-    nbap_get_private_data(actx->pinfo)->num_items++;
+nbap_private_data_t* nbap_private_data = nbap_get_private_data(actx->pinfo);
+    nbap_private_data->num_items++;
+    nbap_private_data->tf_num_tbs = 0;
+    nbap_private_data->tf_tb_size = 0;
+    nbap_private_data->tf_tb_size_present = false;
 
   offset = dissect_per_sequence(tvb, offset, actx, tree, hf_index,
                                    ett_nbap_TransportFormatSet_DynamicPartList_item, TransportFormatSet_DynamicPartList_item_sequence);
+
+    nbap_store_transport_format(actx, actx->created_item);
 
   return offset;
 }
@@ -18481,6 +18430,12 @@ nbap_edch_channel_info = nbap_private_data->nbap_edch_channel_info;
         return offset;
 
     no_ddi_entries = fp_edch_channel_info->no_ddi_entries = nbap_edch_channel_info[e_dch_macdflow_id].no_ddi_entries;
+    /* The count comes from the shared num_items, which nested lists in
+     * extensions can change, so it is not bounded by the PER constraint. */
+    if (no_ddi_entries > MAX_EDCH_DDIS) {
+        no_ddi_entries = fp_edch_channel_info->no_ddi_entries = MAX_EDCH_DDIS;
+        expert_add_info(actx->pinfo, NULL, &ei_nbap_too_many_ddi_entries);
+    }
     for (i = 0; i < no_ddi_entries; i++) {
         fp_edch_channel_info->edch_ddi[i]            = nbap_edch_channel_info[e_dch_macdflow_id].edch_ddi[i];
         fp_edch_channel_info->edch_macd_pdu_size[i]  = nbap_edch_channel_info[e_dch_macdflow_id].edch_macd_pdu_size[i];
@@ -18772,6 +18727,12 @@ nbap_private_data->num_items = 1;
         return offset;
 
     no_ddi_entries = fp_edch_channel_info->no_ddi_entries = nbap_edch_channel_info[e_dch_macdflow_id].no_ddi_entries;
+    /* The count comes from the shared num_items, which nested lists in
+     * extensions can change, so it is not bounded by the PER constraint. */
+    if (no_ddi_entries > MAX_EDCH_DDIS) {
+        no_ddi_entries = fp_edch_channel_info->no_ddi_entries = MAX_EDCH_DDIS;
+        expert_add_info(actx->pinfo, NULL, &ei_nbap_too_many_ddi_entries);
+    }
     for (i = 0; i < no_ddi_entries; i++) {
         fp_edch_channel_info->edch_ddi[i]            = nbap_edch_channel_info[e_dch_macdflow_id].edch_ddi[i];
         fp_edch_channel_info->edch_macd_pdu_size[i]  = nbap_edch_channel_info[e_dch_macdflow_id].edch_macd_pdu_size[i];
@@ -26561,7 +26522,7 @@ dissect_nbap_IB_SG_DATA(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx_t *actx
   wmem_list_t *list = NULL;
   wmem_list_frame_t *curr_frame;
   uint8_t *final_arr;
-  uint8_t final_byte_off = 0;
+  uint32_t final_byte_off = 0;
   uint8_t final_bit_off = 0x80;
   uint8_t *source;
   uint32_t bit_length;
@@ -29186,7 +29147,9 @@ nbap_private_data->dch_id = 0xFFFFFFFF;
                     /* Set data for associated DCH's if we have any */
                     i = dch_id;
                     umts_fp_conversation_info->dch_ids_in_flow_list[0] = dch_id;
-                    while(nbap_dch_chnl_info[i].next_dch != 0 && umts_fp_conversation_info->num_dch_in_flow < FP_maxNrOfDCHs){
+                    /* Inside the loop num_dch_in_flow is the index of the last entry
+                     * added; it becomes the count afterwards. */
+                    while(nbap_dch_chnl_info[i].next_dch != 0 && umts_fp_conversation_info->num_dch_in_flow + 1 < FP_maxNrOfDCHs){
                         i = nbap_dch_chnl_info[i].next_dch;
                         umts_fp_conversation_info->num_dch_in_flow++;
                         umts_fp_conversation_info->dch_ids_in_flow_list[umts_fp_conversation_info->num_dch_in_flow] = i;   /*Set transport channel id*/
@@ -29207,7 +29170,6 @@ nbap_private_data->dch_id = 0xFFFFFFFF;
                         }
                     }
                     umts_fp_conversation_info->num_dch_in_flow++;
-                    umts_fp_conversation_info->dch_ids_in_flow_list[umts_fp_conversation_info->num_dch_in_flow] = i;
                     set_umts_fp_conv_data(conversation, umts_fp_conversation_info);
                 }
                 ws_debug("Frame %u RL-Specific-DCH-Info-Item Start", actx->pinfo->num);
@@ -32873,7 +32835,9 @@ nbap_private_data->transport_format_set_type = NBAP_CPCH;
     /* Set data for associated DCH's if we have any */
     i = common_physical_channel_id;
     umts_fp_conversation_info->dch_ids_in_flow_list[0] = common_physical_channel_id;
-    while(nbap_dch_chnl_info[i].next_dch != 0 && umts_fp_conversation_info->num_dch_in_flow < FP_maxNrOfDCHs){
+    /* Inside the loop num_dch_in_flow is the index of the last entry
+     * added; it becomes the count afterwards. */
+    while(nbap_dch_chnl_info[i].next_dch != 0 && umts_fp_conversation_info->num_dch_in_flow + 1 < FP_maxNrOfDCHs){
       i = nbap_dch_chnl_info[i].next_dch;
       umts_fp_conversation_info->num_dch_in_flow++;
       umts_fp_conversation_info->dch_ids_in_flow_list[umts_fp_conversation_info->num_dch_in_flow] = i;
@@ -32892,7 +32856,6 @@ nbap_private_data->transport_format_set_type = NBAP_CPCH;
       }
     }
     umts_fp_conversation_info->num_dch_in_flow++;
-    umts_fp_conversation_info->dch_ids_in_flow_list[umts_fp_conversation_info->num_dch_in_flow] = i;
     set_umts_fp_conv_data(conversation, umts_fp_conversation_info);
 
     /* Add Setup Conversation to list, we need it in response msg */
@@ -33048,7 +33011,9 @@ nbap_private_data->num_items = 1;
     ws_debug("    commontransportchannelid %u next ch %u",common_transport_channel_id, nbap_dch_chnl_info[i].next_dch);
 
     umts_fp_conversation_info->dch_ids_in_flow_list[0] = common_transport_channel_id;
-    while(nbap_dch_chnl_info[i].next_dch != 0 && umts_fp_conversation_info->num_dch_in_flow < FP_maxNrOfDCHs){
+    /* Inside the loop num_dch_in_flow is the index of the last entry
+     * added; it becomes the count afterwards. */
+    while(nbap_dch_chnl_info[i].next_dch != 0 && umts_fp_conversation_info->num_dch_in_flow + 1 < FP_maxNrOfDCHs){
       i = nbap_dch_chnl_info[i].next_dch;
       umts_fp_conversation_info->num_dch_in_flow++;
       umts_fp_conversation_info->dch_ids_in_flow_list[umts_fp_conversation_info->num_dch_in_flow] = i;
@@ -33070,7 +33035,6 @@ nbap_private_data->num_items = 1;
 
     ws_debug("    num_dch_in_flow %u", umts_fp_conversation_info->num_dch_in_flow);
 
-    umts_fp_conversation_info->dch_ids_in_flow_list[umts_fp_conversation_info->num_dch_in_flow] = i;
     set_umts_fp_conv_data(conversation, umts_fp_conversation_info);
 
     /* Add Setup Conversation to list, we need it in response msg */
@@ -55505,6 +55469,85 @@ static int dissect_UnsuccessfulOutcomeValue(tvbuff_t *tvb, packet_info *pinfo, p
   if (!ProcedureID) return 0;
   return (dissector_try_string_with_data(nbap_proc_uout_dissector_table, ProcedureID, tvb, pinfo, tree, true, NULL)) ? tvb_captured_length(tvb) : 0;
 }
+/* Limits from TransportFormatSet-NrOfTransportBlocks and
+ * TransportFormatSet-TransportBlockSize in NBAP-IEs.asn. Aligned PER encodes
+ * both in two octets, so larger values can appear on the wire. */
+#define NBAP_MAX_NR_OF_TBS 512
+#define NBAP_MAX_TB_SIZE   5000
+
+/* Store the transport format of the TransportFormatSet-DynamicPartList item
+ * just dissected, for use by FP. */
+static void nbap_store_transport_format(asn1_ctx_t *actx, proto_item *item)
+{
+    nbap_private_data_t *nbap_private_data = nbap_get_private_data(actx->pinfo);
+    nbap_dch_channel_info_t *nbap_dch_chnl_info = nbap_private_data->nbap_dch_chnl_info;
+    unsigned num_items = nbap_private_data->num_items;
+    uint32_t dch_id = nbap_private_data->dch_id;
+    uint32_t common_physical_channel_id = nbap_private_data->common_physical_channel_id;
+    uint32_t common_transport_channel_id = nbap_private_data->common_transport_channel_id;
+    uint32_t num_tbs = nbap_private_data->tf_num_tbs;
+    uint32_t tb_size = nbap_private_data->tf_tb_size;
+
+    if (num_tbs > NBAP_MAX_NR_OF_TBS) {
+        expert_add_info_format(actx->pinfo, item, &ei_nbap_invalid_transport_format,
+                               "Number of Transport Blocks %u exceeds %u; transport format ignored",
+                               num_tbs, NBAP_MAX_NR_OF_TBS);
+        num_tbs = 0;
+        tb_size = 0;
+    } else if (num_tbs > 0 && !nbap_private_data->tf_tb_size_present) {
+        /* NBAP-IEs.asn: "This IE shall be present if the Number of
+         * Transport Blocks IE is set to a value greater than 0" */
+        expert_add_info_format(actx->pinfo, item, &ei_nbap_invalid_transport_format,
+                               "Transport Block Size missing with %u Transport Blocks; transport format ignored",
+                               num_tbs);
+        num_tbs = 0;
+    } else if (tb_size > NBAP_MAX_TB_SIZE) {
+        expert_add_info_format(actx->pinfo, item, &ei_nbap_invalid_transport_format,
+                               "Transport Block Size %u exceeds %u; transport format ignored",
+                               tb_size, NBAP_MAX_TB_SIZE);
+        num_tbs = 0;
+        tb_size = 0;
+    }
+
+    if (num_items == 0 || num_items > MAX_FP_CHANS || dch_id == 0xffffffff) {
+        return;
+    }
+
+    /* Set the channel counts from num_items instead of incrementing
+     * them; not every TransportFormatSet resets the counts, and they
+     * must not exceed MAX_FP_CHANS. */
+    switch (nbap_private_data->transport_format_set_type) {
+        case NBAP_DCH_UL:
+            nbap_dch_chnl_info[dch_id].num_ul_chans = num_items;
+            nbap_dch_chnl_info[dch_id].ul_chan_num_tbs[num_items-1] = num_tbs;
+            nbap_dch_chnl_info[dch_id].ul_chan_tf_size[num_items-1] = tb_size;
+            break;
+        case NBAP_DCH_DL:
+            nbap_dch_chnl_info[dch_id].num_dl_chans = num_items;
+            nbap_dch_chnl_info[dch_id].dl_chan_num_tbs[num_items-1] = num_tbs;
+            nbap_dch_chnl_info[dch_id].dl_chan_tf_size[num_items-1] = tb_size;
+            break;
+        case NBAP_CPCH:
+            nbap_dch_chnl_info[common_physical_channel_id].num_ul_chans = num_items;
+            nbap_dch_chnl_info[common_physical_channel_id].ul_chan_num_tbs[num_items-1] = num_tbs;
+            nbap_dch_chnl_info[common_physical_channel_id].ul_chan_tf_size[num_items-1] = tb_size;
+            nbap_dch_chnl_info[common_physical_channel_id].num_dl_chans = num_items;
+            nbap_dch_chnl_info[common_physical_channel_id].dl_chan_num_tbs[num_items-1] = num_tbs;
+            nbap_dch_chnl_info[common_physical_channel_id].dl_chan_tf_size[num_items-1] = tb_size;
+            break;
+        case NBAP_PCH:
+            nbap_dch_chnl_info[common_transport_channel_id].num_ul_chans = num_items;
+            nbap_dch_chnl_info[common_transport_channel_id].ul_chan_num_tbs[num_items-1] = num_tbs;
+            nbap_dch_chnl_info[common_transport_channel_id].ul_chan_tf_size[num_items-1] = tb_size;
+            nbap_dch_chnl_info[common_transport_channel_id].num_dl_chans = num_items;
+            nbap_dch_chnl_info[common_transport_channel_id].dl_chan_num_tbs[num_items-1] = num_tbs;
+            nbap_dch_chnl_info[common_transport_channel_id].dl_chan_tf_size[num_items-1] = tb_size;
+            break;
+        default:
+            break;
+    }
+}
+
 static void add_hsdsch_bind(packet_info *pinfo){
   address null_addr;
   conversation_t *conversation = NULL;
@@ -70585,6 +70628,8 @@ void proto_register_nbap(void)
     { &ei_nbap_no_set_comm_context_id, { "nbap.no_set_comm_context_id", PI_MALFORMED, PI_WARN, "Couldn't not set Communication Context-ID, fragments over reconfigured channels might fail", EXPFILL }},
     { &ei_nbap_no_find_port_info, { "nbap.no_find_port_info", PI_MALFORMED, PI_WARN, "Couldn't not find port information for reconfigured E-DCH flow, unable to reconfigure", EXPFILL }},
     { &ei_nbap_hsdsch_entity_not_specified, { "nbap.hsdsch_entity_not_specified", PI_MALFORMED,PI_ERROR, "HSDSCH Entity not specified!", EXPFILL }},
+    { &ei_nbap_invalid_transport_format, { "nbap.invalid_transport_format", PI_MALFORMED, PI_WARN, "Invalid transport format", EXPFILL }},
+    { &ei_nbap_too_many_ddi_entries, { "nbap.too_many_ddi_entries", PI_MALFORMED, PI_WARN, "Too many E-DCH DDI entries, ignoring the excess", EXPFILL }},
   };
 
   expert_module_t* expert_nbap;

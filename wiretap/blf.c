@@ -795,12 +795,11 @@ blf_decompress_zlib(uint8_t *compressed_data, unsigned compressed_len, uint64_t 
      * on 32-bit platforms. */
     uint64_t total_out = 0;
 
-    /* blf_pull_logcontainer_into_memory already checks for 0 */
-    ws_assert(decompressed_len != 0);
-
-    /* blf_pull_logcontainer_into_memory already checks for 0 by
-     * checking the return value of g_[try_]malloc. */
-    ws_assert(compressed_len != 0);
+    if (decompressed_len == 0 || compressed_len == 0) {
+        *err = WTAP_ERR_BAD_FILE;
+        *err_info = ws_strdup("blf: compressed or decompressed container has 0 length");
+        return NULL;
+    }
 
     /* Typical compression ratios are between 2:1-5:1; the theoretical max
      * is somewhat above 1030:1; depending on what's being compressed, that
@@ -1012,11 +1011,9 @@ blf_pull_logcontainer_into_memory(blf_params_t *params, blf_log_container_t *con
         return false;
     }
     if (container->infile_length < container->infile_data_start - (uint64_t)container->infile_start_pos) {
-        /*
-         * XXX - does this represent a bug (WTAP_ERR_INTERNAL) or a
-         * malformed file (WTAP_ERR_BAD_FILE)?
-         */
-        *err = WTAP_ERR_INTERNAL;
+        /* The object length comes from the file, and is only checked
+         * against the block header length, not the container header. */
+        *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup_printf("blf_pull_logcontainer_into_memory: container.infile_length (%" PRIu64 ") < (container.infile_data_start (%" PRIu64 ") - container.infile_start_pos (%" PRId64 ")) = %" PRIu64,
             container->infile_length,
             container->infile_data_start, container->infile_start_pos,
@@ -1075,11 +1072,13 @@ blf_pull_logcontainer_into_memory(blf_params_t *params, blf_log_container_t *con
 
     } else if (container->compression_method == BLF_COMPRESSION_ZLIB) {
 #ifdef USE_ZLIB_OR_ZLIBNG
+        if (data_length == 0) {
+            *err = WTAP_ERR_BAD_FILE;
+            *err_info = ws_strdup("blf_pull_logcontainer_into_memory: compressed container has 0 length");
+            return false;
+        }
         unsigned char *compressed_data = g_try_malloc((size_t)data_length);
         if (compressed_data == NULL) {
-            /* g_try_malloc returns NULL if data_length is 0. Can data_length
-             * be zero, and in a way that we should just skip it, as above if
-             * the decompressed length is 0? */
             *err = WTAP_ERR_INTERNAL;
             *err_info = ws_strdup("blf_pull_logcontainer_into_memory: cannot allocate memory");
             return false;
@@ -1454,6 +1453,23 @@ blf_read_bytes(blf_params_t *params, uint64_t real_pos, void *target_buffer, uin
     return true;
 }
 
+/*
+ * Read count bytes at real_pos and append them to buf.  Reading
+ * 0 bytes succeeds and appends nothing.
+ */
+static bool
+blf_read_bytes_buffer(blf_params_t *params, uint64_t real_pos, Buffer *buf, uint32_t count, int *err, char **err_info) {
+    if (count == 0) {
+        return true;
+    }
+    ws_buffer_assure_space(buf, count);
+    if (!blf_read_bytes(params, real_pos, ws_buffer_end_ptr(buf), count, err, err_info)) {
+        return false;
+    }
+    ws_buffer_increase_length(buf, count);
+    return true;
+}
+
 static void
 blf_init_rec(blf_params_t *params, uint32_t flags, uint64_t object_timestamp, int pkt_encap, uint16_t channel, uint16_t hwchannel, unsigned caplen, unsigned len) {
     wtap_setup_packet_rec(params->rec, pkt_encap);
@@ -1567,12 +1583,12 @@ blf_read_log_object_header3(blf_params_t *params, int *err, char **err_info, int
 }
 
 static bool
-blf_read_ethernetframe(blf_params_t *params, int *err, char **err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp) {
+blf_read_ethernetframe(blf_params_t *params, int *err, char **err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp) {
     blf_ethernetframeheader_t ethheader;
     uint8_t tmpbuf[18];
     unsigned caplen, len;
 
-    if (object_length < (data_start - block_start) + (int) sizeof(blf_ethernetframeheader_t)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(blf_ethernetframeheader_t))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: ETHERNET_FRAME: not enough bytes for ethernet frame header in object");
         ws_debug("not enough bytes for ethernet frame header in object");
@@ -1584,6 +1600,13 @@ blf_read_ethernetframe(blf_params_t *params, int *err, char **err_info, int64_t 
         return false;
     }
     fix_endianness_blf_ethernetframeheader(&ethheader);
+
+    uint16_t payload_length = ethheader.payloadlength;
+    uint16_t payload_length_valid = payload_length;
+    if (payload_length_valid > object_remaining) {
+        ws_debug("shortening payload because not enough bytes for frame in object");
+        payload_length_valid = (uint16_t)object_remaining;
+    }
 
     /*
      * BLF breaks up and reorders the Ethernet header and VLAN tag fields.
@@ -1606,27 +1629,24 @@ blf_read_ethernetframe(blf_params_t *params, int *err, char **err_info, int64_t 
     tmpbuf[10] = ethheader.src_addr[4];
     tmpbuf[11] = ethheader.src_addr[5];
 
-    if (ethheader.tpid != 0 && ethheader.tci != 0) {
+    if (ethheader.tpid != 0) {  /* A valid VLAN tag can have a TCI of 0. */
         phtonu16(tmpbuf + 12, ethheader.tpid);
         phtonu16(tmpbuf + 14, ethheader.tci);
         phtonu16(tmpbuf + 16, ethheader.ethtype);
-        ws_buffer_assure_space(&params->rec->data, (size_t)18 + ethheader.payloadlength);
         ws_buffer_append(&params->rec->data, tmpbuf, (size_t)18);
-        caplen = ((uint32_t)18 + ethheader.payloadlength);
-        len = ((uint32_t)18 + ethheader.payloadlength);
+        caplen = ((uint32_t)18 + payload_length_valid);
+        len = ((uint32_t)18 + payload_length);
     } else {
         phtonu16(tmpbuf + 12, ethheader.ethtype);
-        ws_buffer_assure_space(&params->rec->data, (size_t)14 + ethheader.payloadlength);
         ws_buffer_append(&params->rec->data, tmpbuf, (size_t)14);
-        caplen = ((uint32_t)14 + ethheader.payloadlength);
-        len = ((uint32_t)14 + ethheader.payloadlength);
+        caplen = ((uint32_t)14 + payload_length_valid);
+        len = ((uint32_t)14 + payload_length);
     }
 
-    if (!blf_read_bytes(params, data_start + sizeof(blf_ethernetframeheader_t), ws_buffer_end_ptr(&params->rec->data), ethheader.payloadlength, err, err_info)) {
+    if (!blf_read_bytes_buffer(params, data_start + sizeof(blf_ethernetframeheader_t), &params->rec->data, payload_length_valid, err, err_info)) {
         ws_debug("copying ethernet frame failed");
         return false;
     }
-    ws_buffer_increase_length(&params->rec->data, ethheader.payloadlength);
 
     blf_init_rec(params, flags, object_timestamp, WTAP_ENCAP_ETHERNET, ethheader.channel, UINT16_MAX, caplen, len);
     blf_add_direction_option(params, ethheader.direction);
@@ -1635,11 +1655,11 @@ blf_read_ethernetframe(blf_params_t *params, int *err, char **err_info, int64_t 
 }
 
 static bool
-blf_read_ethernetframe_ext(blf_params_t *params, int *err, char **err_info, int64_t block_start,int64_t data_start,
-                            int64_t object_length, uint32_t flags, uint64_t object_timestamp, bool error) {
+blf_read_ethernetframe_ext(blf_params_t *params, int *err, char **err_info, int64_t data_start,
+                           uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp, bool error) {
     blf_ethernetframeheader_ex_t ethheader;
 
-    if (object_length < (data_start - block_start) + (int) sizeof(blf_ethernetframeheader_ex_t)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(blf_ethernetframeheader_ex_t))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup_printf("blf: %s: not enough bytes for ethernet frame header in object", error ? "ETHERNET_ERROR_EX" : "ETHERNET_FRAME_EX");
         ws_debug("not enough bytes for ethernet frame header in object");
@@ -1652,26 +1672,22 @@ blf_read_ethernetframe_ext(blf_params_t *params, int *err, char **err_info, int6
     }
     fix_endianness_blf_ethernetframeheader_ex(&ethheader);
 
-    if (object_length - (data_start - block_start) - sizeof(blf_ethernetframeheader_ex_t) < ethheader.frame_length) {
-        *err = WTAP_ERR_BAD_FILE;
-        *err_info = ws_strdup_printf("blf: %s: frame too short", error ? "ETHERNET_ERROR_EX" : "ETHERNET_FRAME_EX");
-        ws_debug("frame too short");
-        return false;
+    uint16_t caplen = ethheader.frame_length;
+    if (caplen > object_remaining) {
+        ws_debug("shortening frame because not enough bytes for frame in object");
+        caplen = (uint16_t)object_remaining;
     }
 
-    ws_buffer_assure_space(&params->rec->data, ethheader.frame_length);
-
-    if (!blf_read_bytes(params, data_start + sizeof(blf_ethernetframeheader_ex_t), ws_buffer_end_ptr(&params->rec->data), ethheader.frame_length, err, err_info)) {
+    if (!blf_read_bytes_buffer(params, data_start + sizeof(blf_ethernetframeheader_ex_t), &params->rec->data, caplen, err, err_info)) {
         ws_debug("copying ethernet frame failed");
         return false;
     }
-    ws_buffer_increase_length(&params->rec->data, ethheader.frame_length);
 
     if (ethheader.flags & BLF_ETHERNET_EX_HARDWARECHANNEL) {
-        blf_init_rec(params, flags, object_timestamp, WTAP_ENCAP_ETHERNET, ethheader.channel, ethheader.hw_channel, ethheader.frame_length, ethheader.frame_length);
+        blf_init_rec(params, flags, object_timestamp, WTAP_ENCAP_ETHERNET, ethheader.channel, ethheader.hw_channel, caplen, ethheader.frame_length);
         wtap_block_add_uint32_option(params->rec->block, OPT_PKT_QUEUE, ethheader.hw_channel);
     } else {
-        blf_init_rec(params, flags, object_timestamp, WTAP_ENCAP_ETHERNET, ethheader.channel, UINT16_MAX, ethheader.frame_length, ethheader.frame_length);
+        blf_init_rec(params, flags, object_timestamp, WTAP_ENCAP_ETHERNET, ethheader.channel, UINT16_MAX, caplen, ethheader.frame_length);
     }
 
     blf_add_direction_option(params, ethheader.direction);
@@ -1680,10 +1696,10 @@ blf_read_ethernetframe_ext(blf_params_t *params, int *err, char **err_info, int6
 }
 
 static bool
-blf_read_ethernet_rxerror(blf_params_t* params, int* err, char** err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp) {
+blf_read_ethernet_rxerror(blf_params_t* params, int* err, char** err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp) {
     blf_ethernet_rxerror_t ethheader;
 
-    if (object_length < (data_start - block_start) + (int)sizeof(blf_ethernet_rxerror_t)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(blf_ethernet_rxerror_t))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: ETHERNET_RXERROR: not enough bytes for ethernet frame header in object");
         ws_debug("not enough bytes for ethernet rx error header in object");
@@ -1696,26 +1712,22 @@ blf_read_ethernet_rxerror(blf_params_t* params, int* err, char** err_info, int64
     }
     fix_endianness_blf_ethernet_rxerror(&ethheader);
 
-    if (object_length - (data_start - block_start) < ethheader.frame_length) {
-        *err = WTAP_ERR_BAD_FILE;
-        *err_info = ws_strdup("blf: ETHERNET_RXERROR: frame too short");
-        ws_debug("frame too short");
-        return false;
+    uint16_t caplen = ethheader.frame_length;
+    if (caplen > object_remaining) {
+        ws_debug("shortening frame because not enough bytes for frame in object");
+        caplen = (uint16_t)object_remaining;
     }
 
-    ws_buffer_assure_space(&params->rec->data, ethheader.frame_length);
-
-    if (!blf_read_bytes(params, data_start + sizeof(blf_ethernet_rxerror_t), ws_buffer_end_ptr(&params->rec->data), ethheader.frame_length, err, err_info)) {
+    if (!blf_read_bytes_buffer(params, data_start + sizeof(blf_ethernet_rxerror_t), &params->rec->data, caplen, err, err_info)) {
         ws_debug("copying ethernet rx error failed");
         return false;
     }
-    ws_buffer_increase_length(&params->rec->data, ethheader.frame_length);
 
     if (ethheader.hw_channel != 0) {    /* In this object type, a value of 0 is considered invalid. */
-        blf_init_rec(params, flags, object_timestamp, WTAP_ENCAP_ETHERNET, ethheader.channel, ethheader.hw_channel, ethheader.frame_length, ethheader.frame_length);
+        blf_init_rec(params, flags, object_timestamp, WTAP_ENCAP_ETHERNET, ethheader.channel, ethheader.hw_channel, caplen, ethheader.frame_length);
         wtap_block_add_uint32_option(params->rec->block, OPT_PKT_QUEUE, ethheader.hw_channel);
     } else {
-        blf_init_rec(params, flags, object_timestamp, WTAP_ENCAP_ETHERNET, ethheader.channel, UINT16_MAX, ethheader.frame_length, ethheader.frame_length);
+        blf_init_rec(params, flags, object_timestamp, WTAP_ENCAP_ETHERNET, ethheader.channel, UINT16_MAX, caplen, ethheader.frame_length);
     }
     blf_add_direction_option(params, ethheader.direction);
 
@@ -1726,10 +1738,10 @@ blf_read_ethernet_rxerror(blf_params_t* params, int* err, char** err_info, int64
  * XXX - provide radio information to our caller in the pseudo-header.
  */
 static bool
-blf_read_wlanframe(blf_params_t* params, int* err, char** err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp) {
+blf_read_wlanframe(blf_params_t* params, int* err, char** err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp) {
     blf_wlanframeheader_t wlanheader;
 
-    if (object_length < (data_start - block_start) + (int)sizeof(blf_wlanframeheader_t)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(blf_wlanframeheader_t))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: WLAN_FRAME: not enough bytes for wlan frame header in object");
         ws_debug("not enough bytes for wlan frame header in object");
@@ -1742,22 +1754,18 @@ blf_read_wlanframe(blf_params_t* params, int* err, char** err_info, int64_t bloc
     }
     fix_endianness_blf_wlanframeheader(&wlanheader);
 
-    if (object_length - (data_start - block_start) - sizeof(blf_wlanframeheader_t) < wlanheader.frame_length) {
-        *err = WTAP_ERR_BAD_FILE;
-        *err_info = ws_strdup("blf: WLAN_FRAME: frame too short");
-        ws_debug("frame too short");
-        return false;
+    uint16_t caplen = wlanheader.frame_length;
+    if (caplen > object_remaining) {
+        ws_debug("shortening frame because not enough bytes for frame in object");
+        caplen = (uint16_t)object_remaining;
     }
 
-    ws_buffer_assure_space(&params->rec->data, wlanheader.frame_length);
-
-    if (!blf_read_bytes(params, data_start + sizeof(blf_wlanframeheader_t), ws_buffer_end_ptr(&params->rec->data), wlanheader.frame_length, err, err_info)) {
+    if (!blf_read_bytes_buffer(params, data_start + sizeof(blf_wlanframeheader_t), &params->rec->data, caplen, err, err_info)) {
         ws_debug("copying wlan frame failed");
         return false;
     }
-    ws_buffer_increase_length(&params->rec->data, wlanheader.frame_length);
 
-    blf_init_rec(params, flags, object_timestamp, WTAP_ENCAP_IEEE_802_11, wlanheader.channel, UINT16_MAX, wlanheader.frame_length, wlanheader.frame_length);
+    blf_init_rec(params, flags, object_timestamp, WTAP_ENCAP_IEEE_802_11, wlanheader.channel, UINT16_MAX, caplen, wlanheader.frame_length);
     blf_add_direction_option(params, wlanheader.direction);
 
     return true;
@@ -1778,16 +1786,14 @@ blf_can_fill_buf_and_rec(blf_params_t *params, int *err, char **err_info, uint32
     tmpbuf[6] = 0;
     tmpbuf[7] = 0;
 
-    ws_buffer_assure_space(&params->rec->data, sizeof(tmpbuf) + payload_length_valid);
     ws_buffer_append(&params->rec->data, tmpbuf, sizeof(tmpbuf));
     caplen = sizeof(tmpbuf) + payload_length_valid;
     len = sizeof(tmpbuf) + payload_length;
 
-    if (payload_length_valid > 0 && !blf_read_bytes(params, start_position, ws_buffer_end_ptr(&params->rec->data), payload_length_valid, err, err_info)) {
+    if (!blf_read_bytes_buffer(params, start_position, &params->rec->data, payload_length_valid, err, err_info)) {
         ws_debug("copying can payload failed");
         return false;
     }
-    ws_buffer_increase_length(&params->rec->data, payload_length_valid);
 
     blf_init_rec(params, flags, object_timestamp, WTAP_ENCAP_SOCKETCAN, channel, UINT16_MAX, caplen, len);
 
@@ -1795,14 +1801,15 @@ blf_can_fill_buf_and_rec(blf_params_t *params, int *err, char **err_info, uint32
 }
 
 static bool
-blf_read_canmessage(blf_params_t *params, int *err, char **err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp, bool can_message2) {
+blf_read_canmessage(blf_params_t *params, int *err, char **err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp, bool can_message2) {
     blf_canmessage_t canheader;
     blf_canmessage2_trailer_t can2trailer;
 
     uint32_t canid;
     uint8_t  payload_length;
 
-    if (object_length < (data_start - block_start) + (int) sizeof(canheader)) {
+    /* The canheader is followed by 8 bytes, which need to be present! */
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(canheader) + 8)) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup_printf("blf: %s: not enough bytes for can header in object",
                                     can_message2 ? "CAN_MESSAGE2" : "CAN_MESSAGE");
@@ -1820,7 +1827,7 @@ blf_read_canmessage(blf_params_t *params, int *err, char **err_info, int64_t blo
 
     payload_length = canheader.dlc;
     if (payload_length > 8) {
-        ws_debug("regular CAN tries more than 8 bytes? Cutting to 8!");
+        ws_debug("regular CAN tries more than 8 bytes? Cutting to 8.");
         payload_length = 8;
     }
 
@@ -1837,7 +1844,7 @@ blf_read_canmessage(blf_params_t *params, int *err, char **err_info, int64_t blo
 
     /* actually, we do not really need the data, right now.... */
     if (can_message2) {
-        if (object_length < (data_start - block_start) + (int) sizeof(canheader) + 8 + (int) sizeof(can2trailer)) {
+        if (object_remaining < sizeof(can2trailer)) {
             *err = WTAP_ERR_BAD_FILE;
             *err_info = ws_strdup("blf: CAN_MESSAGE2: not enough bytes for can message 2 trailer");
             ws_debug("not enough bytes for can message 2 trailer");
@@ -1856,7 +1863,7 @@ blf_read_canmessage(blf_params_t *params, int *err, char **err_info, int64_t blo
 }
 
 static bool
-blf_read_canfdmessage(blf_params_t *params, int *err, char **err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp) {
+blf_read_canfdmessage(blf_params_t *params, int *err, char **err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp) {
     blf_canfdmessage_t canheader;
 
     bool     canfd;
@@ -1865,7 +1872,7 @@ blf_read_canfdmessage(blf_params_t *params, int *err, char **err_info, int64_t b
     uint8_t  payload_length_valid;
     uint8_t  canfd_flags;
 
-    if (object_length < (data_start - block_start) + (int) sizeof(canheader)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(canheader))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: CAN_FD_MESSAGE: not enough bytes for canfd header in object");
         ws_debug("not enough bytes for canfd header in object");
@@ -1893,7 +1900,7 @@ blf_read_canfdmessage(blf_params_t *params, int *err, char **err_info, int64_t b
     }
 
     if (payload_length > canheader.validDataBytes) {
-        ws_debug("shortening canfd payload because valid data bytes shorter!");
+        ws_debug("shortening canfd payload because valid data bytes shorter.");
         payload_length = canheader.validDataBytes;
     }
 
@@ -1906,9 +1913,9 @@ blf_read_canfdmessage(blf_params_t *params, int *err, char **err_info, int64_t b
 
     payload_length_valid = payload_length;
 
-    if (payload_length_valid > object_length - (data_start - block_start) + sizeof(canheader)) {
-        ws_debug("shortening can payload because buffer is too short!");
-        payload_length_valid = (uint8_t)(object_length - (data_start - block_start));
+    if (payload_length_valid > object_remaining) {
+        ws_debug("shortening can payload because buffer is too short.");
+        payload_length_valid = (uint8_t)object_remaining;
     }
 
     if (!blf_can_fill_buf_and_rec(params, err, err_info, canid, payload_length, payload_length_valid, data_start + sizeof(canheader), flags, object_timestamp, canheader.channel, canfd_flags)) {
@@ -1921,7 +1928,7 @@ blf_read_canfdmessage(blf_params_t *params, int *err, char **err_info, int64_t b
 }
 
 static bool
-blf_read_canfdmessage64(blf_params_t *params, int *err, char **err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp) {
+blf_read_canfdmessage64(blf_params_t *params, int *err, char **err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp) {
     blf_canfdmessage64_t canheader;
 
     bool     canfd;
@@ -1930,7 +1937,7 @@ blf_read_canfdmessage64(blf_params_t *params, int *err, char **err_info, int64_t
     uint8_t  payload_length_valid;
     uint8_t  canfd_flags;
 
-    if (object_length < (data_start - block_start) + (int) sizeof(canheader)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(canheader))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: CAN_FD_MESSAGE_64: not enough bytes for canfd header in object");
         ws_debug("not enough bytes for canfd header in object");
@@ -1958,7 +1965,7 @@ blf_read_canfdmessage64(blf_params_t *params, int *err, char **err_info, int64_t
     }
 
     if (payload_length > canheader.validDataBytes) {
-        ws_debug("shortening canfd payload because valid data bytes shorter!");
+        ws_debug("shortening canfd payload because valid data bytes shorter.");
         payload_length = canheader.validDataBytes;
     }
 
@@ -1971,9 +1978,9 @@ blf_read_canfdmessage64(blf_params_t *params, int *err, char **err_info, int64_t
 
     payload_length_valid = payload_length;
 
-    if (payload_length_valid > object_length - (data_start - block_start)) {
-        ws_debug("shortening can payload because buffer is too short!");
-        payload_length_valid = (uint8_t)(object_length - (data_start - block_start));
+    if (payload_length_valid > object_remaining) {
+        ws_debug("shortening can payload because buffer is too short.");
+        payload_length_valid = (uint8_t)object_remaining;
     }
 
     if (!blf_can_fill_buf_and_rec(params, err, err_info, canid, payload_length, payload_length_valid, data_start + sizeof(canheader), flags, object_timestamp, canheader.channel, canfd_flags)) {
@@ -1986,13 +1993,13 @@ blf_read_canfdmessage64(blf_params_t *params, int *err, char **err_info, int64_t
 }
 
 static bool
-blf_read_canerror(blf_params_t *params, int *err, char **err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp, bool overload) {
+blf_read_canerror(blf_params_t *params, int *err, char **err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp, bool overload) {
     blf_canerror_t canheader;
     uint32_t canid;
     uint8_t  payload_length;
     uint8_t  tmpbuf[16] = {0};
 
-    if (object_length < (data_start - block_start) + (int) sizeof(canheader)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(canheader))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: CAN_ERROR: not enough bytes for canerror header in object");
         ws_debug("not enough bytes for canerror header in object");
@@ -2026,7 +2033,7 @@ blf_read_canerror(blf_params_t *params, int *err, char **err_info, int64_t block
 }
 
 static bool
-blf_read_canerrorext(blf_params_t *params, int *err, char **err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp) {
+blf_read_canerrorext(blf_params_t *params, int *err, char **err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp) {
     blf_canerrorext_t canheader;
 
     bool     err_ack = false;
@@ -2036,7 +2043,7 @@ blf_read_canerrorext(blf_params_t *params, int *err, char **err_info, int64_t bl
     uint8_t  payload_length;
     uint8_t  tmpbuf[16] = {0};
 
-    if (object_length < (data_start - block_start) + (int) sizeof(canheader)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(canheader))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: CAN_ERROR_EXT: not enough bytes for canerrorext header in object");
         ws_debug("not enough bytes for canerrorext header in object");
@@ -2111,7 +2118,7 @@ blf_read_canerrorext(blf_params_t *params, int *err, char **err_info, int64_t bl
 }
 
 static bool
-blf_read_canfderror64(blf_params_t *params, int *err, char **err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp) {
+blf_read_canfderror64(blf_params_t *params, int *err, char **err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp) {
     blf_canfderror64_t canheader;
 
     bool     err_ack = false;
@@ -2121,7 +2128,7 @@ blf_read_canfderror64(blf_params_t *params, int *err, char **err_info, int64_t b
     uint8_t  payload_length;
     uint8_t  tmpbuf[16] = {0};
 
-    if (object_length < (data_start - block_start) + (int) sizeof(canheader)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(canheader))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: CAN_FD_ERROR_64: not enough bytes for canfderror header in object");
         ws_debug("not enough bytes for canfderror header in object");
@@ -2197,10 +2204,10 @@ blf_read_canfderror64(blf_params_t *params, int *err, char **err_info, int64_t b
 }
 
 static bool
-blf_read_canxlchannelframe(blf_params_t *params, int *err, char **err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp) {
+blf_read_canxlchannelframe(blf_params_t *params, int *err, char **err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp) {
     blf_canxlchannelframe_t canxlheader;
 
-    if (object_length < (data_start - block_start) + (int)sizeof(canxlheader)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(canxlheader))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: CAN_XL_CHANNEL_HEADER: not enough bytes for canxlchannelframe header in object");
         ws_debug("not enough bytes for canxlchannelframe header in object");
@@ -2240,16 +2247,20 @@ blf_read_canxlchannelframe(blf_params_t *params, int *err, char **err_info, int6
         phtoleu16(tmpbuf + 6, payload_length);
         phtoleu32(tmpbuf + 8, canxlheader.acceptanceField);
 
-        ws_buffer_assure_space(&params->rec->data, sizeof(tmpbuf) + payload_length);
+        uint16_t payload_length_valid = payload_length;
+        if (payload_length_valid > object_remaining) {
+            ws_debug("shortening canxl payload because not enough bytes for payload in object");
+            payload_length_valid = (uint16_t)object_remaining;
+        }
+
         ws_buffer_append(&params->rec->data, tmpbuf, sizeof(tmpbuf));
 
-        if (payload_length > 0 && !blf_read_bytes(params, data_start + sizeof(blf_canxlchannelframe_t), ws_buffer_end_ptr(&params->rec->data), payload_length, err, err_info)) {
-            ws_error("copying canxl payload failed");
+        if (!blf_read_bytes_buffer(params, data_start + sizeof(blf_canxlchannelframe_t), &params->rec->data, payload_length_valid, err, err_info)) {
+            ws_debug("copying canxl payload failed");
             return false;
         }
-        ws_buffer_increase_length(&params->rec->data, payload_length);
 
-        blf_init_rec(params, flags, object_timestamp, WTAP_ENCAP_SOCKETCAN, canxlheader.channel, UINT16_MAX, sizeof(tmpbuf) + payload_length, sizeof(tmpbuf) + payload_length);
+        blf_init_rec(params, flags, object_timestamp, WTAP_ENCAP_SOCKETCAN, canxlheader.channel, UINT16_MAX, sizeof(tmpbuf) + payload_length_valid, sizeof(tmpbuf) + payload_length);
     } else {
         // Support for CAN or CAN-FD in CAN-XL Channel Frame format is experimental as of 2025!
         // If you have samples traces, please create a ticket and attach them to it: https://gitlab.com/wireshark/wireshark/-/issues
@@ -2258,6 +2269,18 @@ blf_read_canxlchannelframe(blf_params_t *params, int *err, char **err_info, int6
         uint8_t canfd_flags = 0;
 
         if (canfd) {
+            if (payload_length > 64) {
+                ws_debug("CANFD should not have payload_length > 64. Shortening!");
+                payload_length = 64;
+            }
+
+            if (canxlheader.dlc > 0x0f) {
+                ws_debug("CANFD should not have DLC > 0x0f.");
+            } else if (payload_length > canfd_dlc_to_length[canxlheader.dlc]) {
+                ws_debug("CANFD payload_length and DLC not compatible!");
+            }
+
+
             if ((canxlheader.flags & BLF_CANXLCHANNELFRAME_FLAG_BRS) == BLF_CANXLCHANNELFRAME_FLAG_BRS) {
                 canfd_flags |= CANFD_BRS;
             }
@@ -2268,8 +2291,15 @@ blf_read_canxlchannelframe(blf_params_t *params, int *err, char **err_info, int6
                 canfd_flags |= CANFD_FDF;
             }
         } else {
+            if (payload_length > 8) {
+                ws_debug("Regular CAN should not have payload_length > 8. Shortening!");
+                payload_length = 8;
+            }
+
             if (canxlheader.dlc > 8) {
-                ws_debug("Regular CAN should not have DLC > 8!");
+                ws_debug("Regular CAN should not have DLC > 8.");
+            } else if (payload_length != canxlheader.dlc) {
+                ws_debug("CAN payload_length and DLC not compatible!");
             }
 
             canfd_flags = 0;
@@ -2287,7 +2317,13 @@ blf_read_canxlchannelframe(blf_params_t *params, int *err, char **err_info, int6
             payload_length = 0;
         }
 
-        if (!blf_can_fill_buf_and_rec(params, err, err_info, canid, (uint8_t)payload_length, (uint8_t)payload_length, data_start + sizeof(canxlheader), flags, object_timestamp, canxlheader.channel, canfd_flags)) {
+        uint16_t payload_length_valid = payload_length;
+        if (payload_length_valid > object_remaining) {
+            ws_debug("shortening can/canfd payload in canxl because not enough bytes for payload in object");
+            payload_length_valid = (uint16_t)object_remaining;
+        }
+
+        if (!blf_can_fill_buf_and_rec(params, err, err_info, canid, (uint8_t)payload_length, (uint8_t)payload_length_valid, data_start + sizeof(canxlheader), flags, object_timestamp, canxlheader.channel, canfd_flags)) {
             return false;
         }
     }
@@ -2298,7 +2334,7 @@ blf_read_canxlchannelframe(blf_params_t *params, int *err, char **err_info, int6
 }
 
 static bool
-blf_read_flexraydata(blf_params_t *params, int *err, char **err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp) {
+blf_read_flexraydata(blf_params_t *params, int *err, char **err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp) {
     blf_flexraydata_t frheader;
 
     uint8_t  payload_length;
@@ -2306,7 +2342,7 @@ blf_read_flexraydata(blf_params_t *params, int *err, char **err_info, int64_t bl
     uint8_t  tmpbuf[7];
     unsigned caplen, len;
 
-    if (object_length < (data_start - block_start) + (int) sizeof(frheader)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(frheader))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: FLEXRAY_DATA: not enough bytes for flexrayheader in object");
         ws_debug("not enough bytes for flexrayheader in object");
@@ -2326,9 +2362,9 @@ blf_read_flexraydata(blf_params_t *params, int *err, char **err_info, int64_t bl
         ws_debug("reading odd length in FlexRay!?");
     }
 
-    if (payload_length_valid > object_length - (data_start - block_start) - sizeof(frheader)) {
-        ws_debug("shortening FlexRay payload because buffer is too short!");
-        payload_length_valid = (uint8_t)(object_length - (data_start - block_start) - sizeof(frheader));
+    if (payload_length_valid > object_remaining) {
+        ws_debug("shortening FlexRay payload because buffer is too short.");
+        payload_length_valid = (uint8_t)object_remaining;
     }
 
     if (frheader.channel != 0 && frheader.channel != 1) {
@@ -2352,16 +2388,14 @@ blf_read_flexraydata(blf_params_t *params, int *err, char **err_info, int64_t bl
     tmpbuf[5] = (0x03fc & frheader.crc) >> 2;
     tmpbuf[6] = ((0x0003 & frheader.crc) << 6) | (0x3f & frheader.mux);
 
-    ws_buffer_assure_space(&params->rec->data, sizeof(tmpbuf) + payload_length_valid);
     ws_buffer_append(&params->rec->data, tmpbuf, sizeof(tmpbuf));
     caplen = sizeof(tmpbuf) + payload_length_valid;
     len = sizeof(tmpbuf) + payload_length;
 
-    if (payload_length_valid > 0 && !blf_read_bytes(params, data_start + sizeof(frheader), ws_buffer_end_ptr(&params->rec->data), payload_length_valid, err, err_info)) {
+    if (!blf_read_bytes_buffer(params, data_start + sizeof(frheader), &params->rec->data, payload_length_valid, err, err_info)) {
         ws_debug("copying flexray payload failed");
         return false;
     }
-    ws_buffer_increase_length(&params->rec->data, payload_length_valid);
 
     blf_init_rec(params, flags, object_timestamp, WTAP_ENCAP_FLEXRAY, frheader.channel, UINT16_MAX, caplen, len);
     blf_add_direction_option(params, frheader.dir);
@@ -2370,7 +2404,7 @@ blf_read_flexraydata(blf_params_t *params, int *err, char **err_info, int64_t bl
 }
 
 static bool
-blf_read_flexraymessage(blf_params_t *params, int *err, char **err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp) {
+blf_read_flexraymessage(blf_params_t *params, int *err, char **err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp) {
     blf_flexraymessage_t frheader;
 
     uint8_t  payload_length;
@@ -2378,7 +2412,7 @@ blf_read_flexraymessage(blf_params_t *params, int *err, char **err_info, int64_t
     uint8_t  tmpbuf[7];
     unsigned caplen, len;
 
-    if (object_length < (data_start - block_start) + (int) sizeof(frheader)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(frheader))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: FLEXRAY_MESSAGE: not enough bytes for flexrayheader in object");
         ws_debug("not enough bytes for flexrayheader in object");
@@ -2398,9 +2432,9 @@ blf_read_flexraymessage(blf_params_t *params, int *err, char **err_info, int64_t
         ws_debug("reading odd length in FlexRay!?");
     }
 
-    if (payload_length_valid > object_length - (data_start - block_start) - sizeof(frheader)) {
-        ws_debug("shortening FlexRay payload because buffer is too short!");
-        payload_length_valid = (uint8_t)(object_length - (data_start - block_start) - sizeof(frheader));
+    if (payload_length_valid > object_remaining) {
+        ws_debug("shortening FlexRay payload because buffer is too short.");
+        payload_length_valid = (uint8_t)object_remaining;
     }
 
     if (frheader.channel != 0 && frheader.channel != 1) {
@@ -2441,16 +2475,14 @@ blf_read_flexraymessage(blf_params_t *params, int *err, char **err_info, int64_t
     tmpbuf[5] = (0x03fc & frheader.headerCrc) >> 2;
     tmpbuf[6] = ((0x0003 & frheader.headerCrc) << 6) | (0x3f & frheader.cycle);
 
-    ws_buffer_assure_space(&params->rec->data, sizeof(tmpbuf) + payload_length_valid);
     ws_buffer_append(&params->rec->data, tmpbuf, sizeof(tmpbuf));
     caplen = sizeof(tmpbuf) + payload_length_valid;
     len = sizeof(tmpbuf) + payload_length;
 
-    if (payload_length_valid > 0 && !blf_read_bytes(params, data_start + sizeof(frheader), ws_buffer_end_ptr(&params->rec->data), payload_length_valid, err, err_info)) {
+    if (!blf_read_bytes_buffer(params, data_start + sizeof(frheader), &params->rec->data, payload_length_valid, err, err_info)) {
         ws_debug("copying flexray payload failed");
         return false;
     }
-    ws_buffer_increase_length(&params->rec->data, payload_length_valid);
 
     blf_init_rec(params, flags, object_timestamp, WTAP_ENCAP_FLEXRAY, frheader.channel, UINT16_MAX, caplen, len);
     blf_add_direction_option(params, frheader.dir);
@@ -2459,20 +2491,21 @@ blf_read_flexraymessage(blf_params_t *params, int *err, char **err_info, int64_t
 }
 
 static bool
-blf_read_flexrayrcvmessageex(blf_params_t *params, int *err, char **err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp, bool ext) {
+blf_read_flexrayrcvmessageex(blf_params_t *params, int *err, char **err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp, bool ext) {
     blf_flexrayrcvmessage_t frheader;
 
     uint16_t payload_length;
     uint16_t payload_length_valid;
+    uint16_t headerCrc;
     uint8_t  tmpbuf[7];
-    int      frheadersize = sizeof(frheader);
+    unsigned frheadersize = sizeof(frheader);
     unsigned caplen, len;
 
     if (ext) {
         frheadersize += 40;
     }
 
-    if ((int64_t)object_length < (data_start - block_start) + frheadersize) {
+    if (ckd_sub(&object_remaining, object_remaining, frheadersize)) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup_printf("blf: %s: not enough bytes for flexrayheader in object",
                                     ext ? "FLEXRAY_RCVMESSAGE_EX" : "FLEXRAY_RCVMESSAGE");
@@ -2498,18 +2531,18 @@ blf_read_flexrayrcvmessageex(blf_params_t *params, int *err, char **err_info, in
         ws_debug("reading odd length in FlexRay!?");
     }
 
-    if (payload_length_valid > object_length - (data_start - block_start) - frheadersize) {
-        ws_debug("shortening FlexRay payload because buffer is too short!");
-        payload_length_valid = (uint8_t)(object_length - (data_start - block_start) - frheadersize);
+    if (payload_length_valid > payload_length) {
+        ws_debug("shortening FlexRay valid payload to the payload length.");
+        payload_length_valid = payload_length;
+    }
+
+    if (payload_length_valid > object_remaining) {
+        ws_debug("shortening FlexRay payload because buffer is too short.");
+        payload_length_valid = (uint16_t)object_remaining;
     }
 
     /* Measurement Header */
-    /* TODO: It seems that this format support both channels at the same time!? */
-    if (frheader.channelMask == BLF_FLEXRAYRCVMSG_CHANNELMASK_A) {
-        tmpbuf[0] = BLF_FLEXRAYDATA_FRAME;
-    } else {
-        tmpbuf[0] = BLF_FLEXRAYDATA_FRAME | BLF_FLEXRAYDATA_CHANNEL_B;
-    }
+    tmpbuf[0] = BLF_FLEXRAYDATA_FRAME;
 
     /* Error Flags */
     tmpbuf[1] = 0;
@@ -2534,35 +2567,56 @@ blf_read_flexrayrcvmessageex(blf_params_t *params, int *err, char **err_info, in
     }
 
     tmpbuf[3] = 0x00ff & frheader.frameId;
-    tmpbuf[4] = (0xfe & frheader.payloadLength) | ((frheader.headerCrc1 & 0x0400) >> 10);
-    tmpbuf[5] = (0x03fc & frheader.headerCrc1) >> 2;
-    tmpbuf[6] = ((0x0003 & frheader.headerCrc1) << 6) | (0x3f & frheader.cycle);
 
-    ws_buffer_assure_space(&params->rec->data, sizeof(tmpbuf) + payload_length_valid);
-    ws_buffer_append(&params->rec->data, tmpbuf, sizeof(tmpbuf));
     caplen = sizeof(tmpbuf) + payload_length_valid;
     len = sizeof(tmpbuf) + payload_length;
 
-    if (payload_length_valid > 0 && !blf_read_bytes(params, data_start + frheadersize, ws_buffer_end_ptr(&params->rec->data), payload_length_valid, err, err_info)) {
+    /* XXX - The format supports both Channel A and B in a single entry, but
+     * we have no way to represent that in the FlexRay header, nor we can
+     * create two different packets from the same entry.
+     * Keep only channel A in that case.
+     */
+    if (frheader.channelMask & BLF_FLEXRAYRCVMSG_CHANNELMASK_A) {
+        headerCrc = frheader.headerCrc1;
+    }
+    else if (frheader.channelMask & BLF_FLEXRAYRCVMSG_CHANNELMASK_B) {
+        headerCrc = frheader.headerCrc2;
+
+        tmpbuf[0] |= BLF_FLEXRAYDATA_CHANNEL_B;
+    }
+    else {
+        *err = WTAP_ERR_BAD_FILE;
+        *err_info = ws_strdup_printf("blf: %s: channel mask 0x%04x has neither channel A nor channel B",
+                                     ext ? "FLEXRAY_RCVMESSAGE_EX" : "FLEXRAY_RCVMESSAGE", frheader.channelMask);
+        ws_debug("FlexRay channel mask not recognized.");
+        return false;
+    }
+
+    tmpbuf[4] = (0xfe & frheader.payloadLength) | ((headerCrc & 0x0400) >> 10);
+    tmpbuf[5] = (0x03fc & headerCrc) >> 2;
+    tmpbuf[6] = ((0x0003 & headerCrc) << 6) | (0x3f & frheader.cycle);
+
+    ws_buffer_append(&params->rec->data, tmpbuf, sizeof(tmpbuf));
+
+    if (!blf_read_bytes_buffer(params, data_start + frheadersize, &params->rec->data, payload_length_valid, err, err_info)) {
         ws_debug("copying flexray payload failed");
         return false;
     }
-    ws_buffer_increase_length(&params->rec->data, payload_length_valid);
 
-    blf_init_rec(params, flags, object_timestamp, WTAP_ENCAP_FLEXRAY, frheader.channelMask, UINT16_MAX, caplen, len);
+    blf_init_rec(params, flags, object_timestamp, WTAP_ENCAP_FLEXRAY, frheader.channel, UINT16_MAX, caplen, len);
     blf_add_direction_option(params, frheader.dir);
 
     return true;
 }
 
 static bool
-blf_read_linmessage(blf_params_t* params, int* err, char** err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp, bool crc_error) {
+blf_read_linmessage(blf_params_t* params, int* err, char** err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp, bool crc_error) {
     blf_linmessage_t         linmessage;
 
     uint8_t  payload_length;
     unsigned len;
 
-    if (object_length < (data_start - block_start) + (int)sizeof(linmessage)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(linmessage))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup_printf("blf: %s: not enough bytes for %s in object", crc_error ? "LIN_CRC_ERROR" : "LIN_MESSAGE", crc_error ? "lincrcerror" : "linmessage");
         ws_debug("not enough bytes for %s in object", crc_error ? "lincrcerror" : "linmessage");
@@ -2615,10 +2669,10 @@ blf_read_linmessage(blf_params_t* params, int* err, char** err_info, int64_t blo
 }
 
 static bool
-blf_read_linrcverror(blf_params_t* params, int* err, char** err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp) {
+blf_read_linrcverror(blf_params_t* params, int* err, char** err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp) {
     blf_linrcverror_t   linmessage;
 
-    if (object_length < (data_start - block_start) + (int)sizeof(linmessage)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(linmessage))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: LIN_RCV_ERROR: not enough bytes for linrcverror in object");
         ws_debug("not enough bytes for linrcverror in object");
@@ -2658,10 +2712,10 @@ blf_read_linrcverror(blf_params_t* params, int* err, char** err_info, int64_t bl
 }
 
 static bool
-blf_read_linsenderror(blf_params_t* params, int* err, char** err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp) {
+blf_read_linsenderror(blf_params_t* params, int* err, char** err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp) {
     blf_linsenderror_t         linmessage;
 
-    if (object_length < (data_start - block_start) + (int)sizeof(linmessage)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(linmessage))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: LIN_SND_ERROR: not enough bytes for linsenderror in object");
         ws_debug("not enough bytes for linsenderror in object");
@@ -2698,10 +2752,10 @@ blf_read_linsenderror(blf_params_t* params, int* err, char** err_info, int64_t b
 }
 
 static bool
-blf_read_linwakeupevent(blf_params_t* params, int* err, char** err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp) {
+blf_read_linwakeupevent(blf_params_t* params, int* err, char** err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp) {
     blf_linwakeupevent_t    linevent;
 
-    if (object_length < (data_start - block_start) + (int)sizeof(linevent)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(linevent))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: LIN_WAKEUP: not enough bytes for linwakeup in object");
         ws_debug("not enough bytes for linwakeup in object");
@@ -2738,13 +2792,13 @@ blf_read_linwakeupevent(blf_params_t* params, int* err, char** err_info, int64_t
 }
 
 static bool
-blf_read_linmessage2(blf_params_t* params, int* err, char** err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp, uint16_t object_version) {
+blf_read_linmessage2(blf_params_t* params, int* err, char** err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp, uint16_t object_version) {
     blf_linmessage2_t         linmessage;
 
     uint8_t  payload_length;
     unsigned len;
 
-    if (object_length < (data_start - block_start) + (int)sizeof(linmessage)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(linmessage))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: LIN_MESSAGE2: not enough bytes for linmessage2 in object");
         ws_debug("not enough bytes for linmessage2 in object");
@@ -2805,13 +2859,13 @@ blf_read_linmessage2(blf_params_t* params, int* err, char** err_info, int64_t bl
 }
 
 static bool
-blf_read_lincrcerror2(blf_params_t* params, int* err, char** err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp, uint16_t object_version) {
+blf_read_lincrcerror2(blf_params_t* params, int* err, char** err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp, uint16_t object_version) {
     blf_lincrcerror2_t         linmessage;
 
     uint8_t  payload_length;
     unsigned len;
 
-    if (object_length < (data_start - block_start) + (int)sizeof(linmessage)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(linmessage))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: LIN_CRC_ERROR2: not enough bytes for lincrcerror2 in object");
         ws_debug("not enough bytes for lincrcerror2 in object");
@@ -2866,13 +2920,13 @@ blf_read_lincrcerror2(blf_params_t* params, int* err, char** err_info, int64_t b
 }
 
 static bool
-blf_read_linrcverror2(blf_params_t* params, int* err, char** err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp, uint16_t object_version) {
+blf_read_linrcverror2(blf_params_t* params, int* err, char** err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp, uint16_t object_version) {
     blf_linrcverror2_t         linmessage;
 
     uint8_t  payload_length;
     unsigned len;
 
-    if (object_length < (data_start - block_start) + (int)sizeof(linmessage)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(linmessage))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: LIN_RCV_ERROR2: not enough bytes for linrcverror2 in object");
         ws_debug("not enough bytes for linrcverror2 in object");
@@ -2935,10 +2989,10 @@ blf_read_linrcverror2(blf_params_t* params, int* err, char** err_info, int64_t b
 }
 
 static bool
-blf_read_linsenderror2(blf_params_t* params, int* err, char** err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp, uint16_t object_version) {
+blf_read_linsenderror2(blf_params_t* params, int* err, char** err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp, uint16_t object_version) {
     blf_linsenderror2_t         linmessage;
 
-    if (object_length < (data_start - block_start) + (int)sizeof(linmessage)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(linmessage))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: LIN_SND_ERROR2: not enough bytes for linsenderror2 in object");
         ws_debug("not enough bytes for linsenderror2 in object");
@@ -2988,10 +3042,10 @@ blf_read_linsenderror2(blf_params_t* params, int* err, char** err_info, int64_t 
 }
 
 static bool
-blf_read_linwakeupevent2(blf_params_t* params, int* err, char** err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp) {
+blf_read_linwakeupevent2(blf_params_t* params, int* err, char** err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp) {
     blf_linwakeupevent2_t   linevent;
 
-    if (object_length < (data_start - block_start) + (int)sizeof(linevent)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(linevent))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: LIN_WAKEUP2: not enough bytes for linwakeup2 in object");
         ws_debug("not enough bytes for linwakeup2 in object");
@@ -3028,10 +3082,10 @@ blf_read_linwakeupevent2(blf_params_t* params, int* err, char** err_info, int64_
 }
 
 static bool
-blf_read_linsleepmodeevent(blf_params_t* params, int* err, char** err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp) {
+blf_read_linsleepmodeevent(blf_params_t* params, int* err, char** err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp) {
     blf_linsleepmodeevent_t   linevent;
 
-    if (object_length < (data_start - block_start) + (int)sizeof(linevent)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(linevent))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: LIN_SLEEP: not enough bytes for linsleep in object");
         ws_debug("not enough bytes for linsleep in object");
@@ -3327,10 +3381,10 @@ blf_set_xml_channels(blf_params_t* params, const char* text, size_t len) {
 }
 
 static int
-blf_read_apptextmessage(blf_params_t *params, int *err, char **err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp, blf_metadata_info_t* metadata_info) {
+blf_read_apptextmessage(blf_params_t *params, int *err, char **err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp, blf_metadata_info_t* metadata_info) {
     blf_apptext_t            apptextheader;
 
-    if (object_length < (data_start - block_start) + (int)sizeof(apptextheader)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(apptextheader))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: APP_TEXT: not enough bytes for apptext header in object");
         ws_debug("not enough bytes for apptext header in object");
@@ -3342,6 +3396,22 @@ blf_read_apptextmessage(blf_params_t *params, int *err, char **err_info, int64_t
         return BLF_APPTEXT_FAILED;
     }
     fix_endianness_blf_apptext_header(&apptextheader);
+
+    /*
+     * Unlike the frame objects, whose payload we shorten to the bytes
+     * in the object while keeping the declared length as the packet
+     * length, reject text that doesn't fit. The text isn't a frame
+     * with a captured and a reported length, and a metadata text can
+     * be continued in later objects and joined to them, so a shortened
+     * piece would silently leave a gap in the middle of the XML.
+     */
+    if (apptextheader.textLength > object_remaining) {
+        *err = WTAP_ERR_BAD_FILE;
+        *err_info = ws_strdup_printf("blf: APP_TEXT: text length %u is larger than the object",
+                                     apptextheader.textLength);
+        ws_debug("text length larger than the object");
+        return BLF_APPTEXT_FAILED;
+    }
 
     if (metadata_info->valid && apptextheader.source != BLF_APPTEXT_METADATA) {
         /* If we're in the middle of a sequence of metadata objects,
@@ -3503,12 +3573,12 @@ blf_read_apptextmessage(blf_params_t *params, int *err, char **err_info, int64_t
 }
 
 static bool
-blf_read_ethernet_status(blf_params_t* params, int* err, char** err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp, uint16_t object_version) {
+blf_read_ethernet_status(blf_params_t* params, int* err, char** err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp, uint16_t object_version) {
     blf_ethernet_status_t            ethernet_status_header;
     uint8_t tmpbuf[24];
     uint64_t linkUpDuration;
 
-    if (object_length < (data_start - block_start) + (int)sizeof(ethernet_status_header) + (int)(object_version >= 1 ? 8 : 0)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(ethernet_status_header) + (object_version >= 1 ? 8 : 0))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: ETHERNET_STATUS: not enough bytes for ethernet status header in object");
         ws_debug("not enough bytes for ethernet status header in object");
@@ -3573,11 +3643,11 @@ blf_read_ethernet_status(blf_params_t* params, int* err, char** err_info, int64_
 }
 
 static bool
-blf_read_ethernet_phystate(blf_params_t* params, int* err, char** err_info, int64_t block_start, int64_t data_start, int64_t object_length, uint32_t flags, uint64_t object_timestamp) {
+blf_read_ethernet_phystate(blf_params_t* params, int* err, char** err_info, int64_t data_start, uint32_t object_remaining, uint32_t flags, uint64_t object_timestamp) {
     blf_ethernet_phystate_t ethernet_phystate_header;
     uint8_t tmpbuf[8];
 
-    if (object_length < (data_start - block_start) + (int)sizeof(ethernet_phystate_header)) {
+    if (ckd_sub(&object_remaining, object_remaining, sizeof(ethernet_phystate_header))) {
         *err = WTAP_ERR_BAD_FILE;
         *err_info = ws_strdup("blf: ETHERNET_PHY_STATE: not enough bytes for ethernet phystate header in object");
         ws_debug("not enough bytes for ethernet phystate header in object");
@@ -3633,6 +3703,7 @@ blf_read_block(blf_params_t *params, int64_t start_pos, int *err, char **err_inf
     uint32_t                 flags;
     uint64_t                 object_timestamp;
     uint16_t                 object_version;
+    uint32_t                 object_remaining;
     blf_metadata_info_t      metadata_info = { 0, 0, false };
     int64_t                  last_metadata_start = 0;
 
@@ -3666,6 +3737,19 @@ blf_read_block(blf_params_t *params, int64_t start_pos, int *err, char **err_inf
             /* TODO: better understand how this paddings works... */
             start_pos++;
         }
+
+        /*
+         * The object readers reject an object too short for their own
+         * header; objects of other types are skipped below, using
+         * the larger of the object and header lengths.
+         */
+        if (header.object_length > header.header_length) {
+            object_remaining = header.object_length - header.header_length;
+        } else {
+            /* XXX - This should possibly be treated as WTAP_ERR_BAD_FILE */
+            object_remaining = 0;
+        }
+
         params->blf_data->start_of_last_obj = start_pos;
 
         if (!params->random) {
@@ -3728,95 +3812,95 @@ blf_read_block(blf_params_t *params, int64_t start_pos, int *err, char **err_inf
             return false;
 
         case BLF_OBJTYPE_ETHERNET_FRAME:
-            return blf_read_ethernetframe(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp);
+            return blf_read_ethernetframe(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp);
 
         case BLF_OBJTYPE_ETHERNET_FRAME_EX:
-            return blf_read_ethernetframe_ext(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp, false);
+            return blf_read_ethernetframe_ext(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp, false);
 
         case BLF_OBJTYPE_ETHERNET_RX_ERROR:
-            return blf_read_ethernet_rxerror(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp);
+            return blf_read_ethernet_rxerror(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp);
 
         case BLF_OBJTYPE_ETHERNET_ERROR_EX:
-            return blf_read_ethernetframe_ext(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp, true);
+            return blf_read_ethernetframe_ext(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp, true);
 
         case BLF_OBJTYPE_WLAN_FRAME:
-            return blf_read_wlanframe(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp);
+            return blf_read_wlanframe(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp);
 
         case BLF_OBJTYPE_CAN_MESSAGE:
-            return blf_read_canmessage(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp, false);
+            return blf_read_canmessage(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp, false);
 
         case BLF_OBJTYPE_CAN_ERROR:
-            return blf_read_canerror(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp, false);
+            return blf_read_canerror(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp, false);
 
         case BLF_OBJTYPE_CAN_OVERLOAD:
-            return blf_read_canerror(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp, true);
+            return blf_read_canerror(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp, true);
 
         case BLF_OBJTYPE_CAN_MESSAGE2:
-            return blf_read_canmessage(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp, true);
+            return blf_read_canmessage(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp, true);
 
         case BLF_OBJTYPE_CAN_ERROR_EXT:
-            return blf_read_canerrorext(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp);
+            return blf_read_canerrorext(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp);
 
         case BLF_OBJTYPE_CAN_FD_MESSAGE:
-            return blf_read_canfdmessage(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp);
+            return blf_read_canfdmessage(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp);
 
         case BLF_OBJTYPE_CAN_FD_MESSAGE_64:
-            return blf_read_canfdmessage64(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp);
+            return blf_read_canfdmessage64(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp);
 
         case BLF_OBJTYPE_CAN_FD_ERROR_64:
-            return blf_read_canfderror64(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp);
+            return blf_read_canfderror64(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp);
 
         case BLF_OBJTYPE_CAN_XL_CHANNEL_FRAME:
-            return blf_read_canxlchannelframe(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp);
+            return blf_read_canxlchannelframe(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp);
 
         case BLF_OBJTYPE_FLEXRAY_DATA:
-            return blf_read_flexraydata(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp);
+            return blf_read_flexraydata(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp);
 
         case BLF_OBJTYPE_FLEXRAY_MESSAGE:
-            return blf_read_flexraymessage(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp);
+            return blf_read_flexraymessage(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp);
 
         case BLF_OBJTYPE_FLEXRAY_RCVMESSAGE:
-            return blf_read_flexrayrcvmessageex(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp, false);
+            return blf_read_flexrayrcvmessageex(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp, false);
 
         case BLF_OBJTYPE_FLEXRAY_RCVMESSAGE_EX:
-            return blf_read_flexrayrcvmessageex(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp, true);
+            return blf_read_flexrayrcvmessageex(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp, true);
 
         case BLF_OBJTYPE_LIN_MESSAGE:
-            return blf_read_linmessage(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp, false);
+            return blf_read_linmessage(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp, false);
 
         case BLF_OBJTYPE_LIN_CRC_ERROR:
-            return blf_read_linmessage(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp, true);
+            return blf_read_linmessage(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp, true);
 
         case BLF_OBJTYPE_LIN_RCV_ERROR:
-            return blf_read_linrcverror(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp);
+            return blf_read_linrcverror(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp);
 
         case BLF_OBJTYPE_LIN_SND_ERROR:
-            return blf_read_linsenderror(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp);
+            return blf_read_linsenderror(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp);
 
         case BLF_OBJTYPE_LIN_WAKEUP:
-            return blf_read_linwakeupevent(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp);
+            return blf_read_linwakeupevent(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp);
 
         case BLF_OBJTYPE_LIN_MESSAGE2:
-            return blf_read_linmessage2(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp, object_version);
+            return blf_read_linmessage2(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp, object_version);
 
         case BLF_OBJTYPE_LIN_CRC_ERROR2:
-            return blf_read_lincrcerror2(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp, object_version);
+            return blf_read_lincrcerror2(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp, object_version);
 
         case BLF_OBJTYPE_LIN_RCV_ERROR2:
-            return blf_read_linrcverror2(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp, object_version);
+            return blf_read_linrcverror2(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp, object_version);
 
         case BLF_OBJTYPE_LIN_SND_ERROR2:
-            return blf_read_linsenderror2(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp, object_version);
+            return blf_read_linsenderror2(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp, object_version);
 
         case BLF_OBJTYPE_LIN_WAKEUP2:
-            return blf_read_linwakeupevent2(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp);
+            return blf_read_linwakeupevent2(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp);
 
         case BLF_OBJTYPE_LIN_SLEEP:
-            return blf_read_linsleepmodeevent(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp);
+            return blf_read_linsleepmodeevent(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp);
 
         case BLF_OBJTYPE_APP_TEXT:
         {
-            int result = blf_read_apptextmessage(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp, &metadata_info);
+            int result = blf_read_apptextmessage(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp, &metadata_info);
             if (result == BLF_APPTEXT_CONT) {
                 if (!metadata_info.valid) {
                     /* First object of a sequence, save its start position */
@@ -3852,10 +3936,10 @@ blf_read_block(blf_params_t *params, int64_t start_pos, int *err, char **err_inf
             break;
 
         case BLF_OBJTYPE_ETHERNET_STATUS:
-            return blf_read_ethernet_status(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp, object_version);
+            return blf_read_ethernet_status(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp, object_version);
 
         case BLF_OBJTYPE_ETHERNET_PHY_STATE:
-            return blf_read_ethernet_phystate(params, err, err_info, start_pos, start_pos + header.header_length, header.object_length, flags, object_timestamp);
+            return blf_read_ethernet_phystate(params, err, err_info, start_pos + header.header_length, object_remaining, flags, object_timestamp);
 
         case BLF_OBJTYPE_ENV_INTEGER:
         case BLF_OBJTYPE_ENV_DOUBLE:
@@ -4049,7 +4133,6 @@ typedef struct _blf_writer_data {
     blf_fileheader_t *fileheader;
     uint32_t object_count;
     uint64_t start_time;
-    bool start_time_set;
     uint64_t end_time;
 
     uint64_t logcontainer_start;
@@ -4099,7 +4182,7 @@ blf_dump_expand_interface_mapping(wtap_dumper *wdh, unsigned new_size) {
 static bool
 blf_dump_set_interface_mapping(wtap_dumper *wdh, uint32_t interface_id, int pkt_encap, uint16_t channel, uint16_t hw_channel) {
     if (channel == 0) {
-        ws_warning("Trying to set channel to 0! That will probably lead to an unreadable file! Replacing by 1 to limit problem!");
+        ws_warning("Trying to set channel to 0. That will probably lead to an unreadable file. Replacing by 1 to limit problem.");
         channel = 1;
     }
 
@@ -4136,7 +4219,7 @@ blf_dump_get_interface_mapping(wtap_dumper *wdh, const wtap_rec *rec, int *err, 
 
     *err = WTAP_ERR_INTERNAL;
     *err_info = ws_strdup_printf("blf: cannot find interface mapping for %u", interface_id);
-    ws_critical("BLF Interface Mapping cannot be found!");
+    ws_critical("BLF Interface Mapping cannot be found.");
 
     return NULL;
 }
@@ -4145,7 +4228,7 @@ static bool
 blf_init_file_header(wtap_dumper *wdh, int *err) {
     if (wdh == NULL || wdh->priv == NULL) {
         *err = WTAP_ERR_INTERNAL;
-        ws_debug("internal error: blf private data not found!");
+        ws_debug("internal error: blf private data not found.");
         return false;
     }
 
@@ -4233,12 +4316,11 @@ blf_finalize_file_header(wtap_dumper *wdh, int *err) {
 
     fileheader->obj_count = writer_data->object_count;
 
-    if (writer_data->start_time_set) {
-        blf_write_date_to_blf_header(fileheader, true, writer_data->start_time);
-    }
-
+    blf_write_date_to_blf_header(fileheader, true, writer_data->start_time);
     blf_write_date_to_blf_header(fileheader, false, writer_data->end_time);
 
+    /* Save the length before the header is converted to little-endian. */
+    uint32_t header_length = fileheader->header_length;
     fix_endianness_blf_fileheader(fileheader);
 
     /* seek to start of file */
@@ -4247,27 +4329,23 @@ blf_finalize_file_header(wtap_dumper *wdh, int *err) {
         return false;
     }
 
-    if (!wtap_dump_file_write(wdh, fileheader, fileheader->header_length, err)) {
+    if (!wtap_dump_file_write(wdh, fileheader, header_length, err)) {
         return false;
     }
 
     return true;
 }
 
-static bool blf_dump_write_logcontainer(wtap_dumper *wdh, int *err, char **err_info) {
+static bool blf_dump_write_logcontainer(wtap_dumper *wdh, int *err, char **err_info _U_) {
     blf_writer_data_t *writer_data = (blf_writer_data_t *)wdh->priv;
 
     if (!wtap_dump_file_write(wdh, &(writer_data->logcontainer_block_header), sizeof(blf_blockheader_t), err)) {
-        *err = WTAP_ERR_INTERNAL;
-        *err_info = ws_strdup_printf("blf: cannot write Log Container Block Header");
-        ws_warning("Cannot write Log Container Block Header");
+        ws_debug("Cannot write Log Container Block Header");
         return false;
     }
 
     if (!wtap_dump_file_write(wdh, &(writer_data->logcontainer_header), sizeof(blf_logcontainerheader_t), err)) {
-        *err = WTAP_ERR_INTERNAL;
-        *err_info = ws_strdup_printf("blf: cannot write Log Container");
-        ws_warning("Cannot write Log Container");
+        ws_debug("Cannot write Log Container");
         return false;
     }
 
@@ -4437,6 +4515,9 @@ static bool blf_dump_objheader(wtap_dumper *wdh, int *err, uint64_t obj_timestam
         return false;
     }
 
+    /* Successful writing done, time to update count */
+    writer_data->object_count += 1;
+
     return true;
 }
 
@@ -4470,9 +4551,8 @@ static bool blf_dump_ethernet(wtap_dumper *wdh, const wtap_rec *rec, int *err, c
 
     /* 14 bytes is the full Ethernet Header up to EtherType */
     if (length < 14) {
-        *err = WTAP_ERR_INTERNAL;
-        *err_info = ws_strdup_printf("blf: record length %u for Ethernet message is lower than minimum of 14", (uint32_t)length);
-        ws_warning("LINKTYPE_ETHERNET Data is too short!");
+        *err = WTAP_ERR_UNWRITABLE_REC_DATA;
+        *err_info = ws_strdup_printf("blf: record length %zu for Ethernet message is less than minimum of 14", length);
         return false;
     }
 
@@ -4501,6 +4581,11 @@ static bool blf_dump_ethernet(wtap_dumper *wdh, const wtap_rec *rec, int *err, c
     offset += 2;
 
     if (eth_type == 0x8100 || eth_type == 0x9100 || eth_type == 0x88a8) {
+        if (length < 18) {
+            *err = WTAP_ERR_UNWRITABLE_REC_DATA;
+            *err_info = ws_strdup_printf("blf: record length %zu for VLAN-tagged Ethernet frame is less than minimum of 18", length);
+            return false;
+        }
         ethheader.tpid = eth_type;
         ethheader.tci = pntohu16(pd + offset);
         offset += 2;
@@ -4513,11 +4598,19 @@ static bool blf_dump_ethernet(wtap_dumper *wdh, const wtap_rec *rec, int *err, c
     }
 
     ethheader.ethtype = eth_type;
-    ethheader.payloadlength = rec->rec_header.packet_header.caplen - offset;
+    if (ckd_sub(&ethheader.payloadlength, length, offset)) {
+        /* Congratulations! You may have spotted a IPv6 Jumbogram (RFC 2675)!
+         * You're another lucky winner of a Wiretap No-Prize! */
+        *err = WTAP_ERR_UNWRITABLE_REC_DATA;
+        *err_info = ws_strdup_printf("blf: Ethernet payload length %zu is too big", length - offset);
+        return false;
+    }
     ethheader.res = 0;
+    /* Save the length before the header is converted to little-endian. */
+    uint16_t payload_length = ethheader.payloadlength;
     fix_endianness_blf_ethernetframeheader(&ethheader);
 
-    if (!blf_dump_objheader(wdh, err, obj_timestamp, BLF_OBJTYPE_ETHERNET_FRAME, sizeof(blf_ethernetframeheader_t) + ethheader.payloadlength)) {
+    if (!blf_dump_objheader(wdh, err, obj_timestamp, BLF_OBJTYPE_ETHERNET_FRAME, sizeof(blf_ethernetframeheader_t) + payload_length)) {
         return false;
     }
 
@@ -4525,16 +4618,16 @@ static bool blf_dump_ethernet(wtap_dumper *wdh, const wtap_rec *rec, int *err, c
         return false;
     }
 
-    if (!wtap_dump_file_write(wdh, &(pd[offset]), ethheader.payloadlength, err)) {
+    if (!wtap_dump_file_write(wdh, &(pd[offset]), payload_length, err)) {
         return false;
     }
 
     /* Add strange padding to 4 bytes. */
-    uint8_t padding_needed = (sizeof(blf_ethernetframeheader_t) + ethheader.payloadlength) % 4;
+    uint8_t padding_needed = (sizeof(blf_ethernetframeheader_t) + payload_length) % 4;
     return blf_write_add_padding(wdh, err, padding_needed);
 }
 
-static bool blf_dump_socketcanxl(wtap_dumper *wdh, const wtap_rec *rec, int *err _U_, char **err_info _U_, uint64_t obj_timestamp,
+static bool blf_dump_socketcanxl(wtap_dumper *wdh, const wtap_rec *rec, int *err, char **err_info, uint64_t obj_timestamp,
                                  const uint8_t *pd, size_t length, bool is_rx, bool is_tx) {
     /* LINKTYPE_CAN_SOCKETCAN */
     /* https://www.tcpdump.org/linktypes/LINKTYPE_CAN_SOCKETCAN.html */
@@ -4545,6 +4638,13 @@ static bool blf_dump_socketcanxl(wtap_dumper *wdh, const wtap_rec *rec, int *err
         return false;
     }
 
+    if (length < 12) {
+        *err = WTAP_ERR_UNWRITABLE_REC_DATA;
+        *err_info = ws_strdup_printf("blf: record length %u for Socket CAN XL message header is lower than minimum of 12", (uint32_t)length);
+        ws_debug("LINKTYPE_CAN_SOCKETCAN header is too short (CAN XL).");
+        return false;
+    }
+
     uint8_t  socketcan_vcid = pd[1];
     uint16_t socketcan_id = pntohu16(pd + 2) & CAN_SFF_MASK;
     uint8_t  socketcan_flags = pd[4];
@@ -4552,16 +4652,16 @@ static bool blf_dump_socketcanxl(wtap_dumper *wdh, const wtap_rec *rec, int *err
     uint16_t socketcan_payload_length = pletohu16(pd + 6);
 
     if ((socketcan_flags & CANXL_XLF) != CANXL_XLF) {
-        *err = WTAP_ERR_INTERNAL;
-        *err_info = ws_strdup_printf("blf: Socket CAN XL message does not have XL Flag set!");
-        ws_error("LINKTYPE_CAN_SOCKETCAN CAN XL flag not set for CAN XL?");
+        *err = WTAP_ERR_UNWRITABLE_REC_DATA;
+        *err_info = ws_strdup_printf("blf: Socket CAN XL message does not have XL Flag set.");
+        ws_debug("LINKTYPE_CAN_SOCKETCAN CAN XL flag not set for CAN XL?");
         return false;
     }
 
     if (length < (size_t)socketcan_payload_length + 12) {
-        *err = WTAP_ERR_INTERNAL;
+        *err = WTAP_ERR_UNWRITABLE_REC_DATA;
         *err_info = ws_strdup_printf("blf: Socket CAN message (length %u) does not contain full payload (%u) (CAN XL)", (uint32_t)length, socketcan_payload_length);
-        ws_error("LINKTYPE_CAN_SOCKETCAN header is too short (CAN XL)!");
+        ws_debug("LINKTYPE_CAN_SOCKETCAN header is too short (CAN XL).");
         return false;
     }
     uint32_t socketcan_acceptance_field = pletohu32(pd + 8);
@@ -4622,9 +4722,9 @@ static bool blf_dump_socketcan(wtap_dumper *wdh, const wtap_rec *rec, int *err, 
     /* https://www.tcpdump.org/linktypes/LINKTYPE_CAN_SOCKETCAN.html */
 
     if (length < 8) {
-        *err = WTAP_ERR_INTERNAL;
+        *err = WTAP_ERR_UNWRITABLE_REC_DATA;
         *err_info = ws_strdup_printf("blf: record length %u for Socket CAN message header is lower than minimum of 8", (uint32_t)length);
-        ws_warning("LINKTYPE_CAN_SOCKETCAN header is too short!");
+        ws_debug("LINKTYPE_CAN_SOCKETCAN header is too short.");
         return false;
     }
 
@@ -4642,9 +4742,9 @@ static bool blf_dump_socketcan(wtap_dumper *wdh, const wtap_rec *rec, int *err, 
     uint8_t payload_length = pd[4];
 
     if (length < (size_t)payload_length + 8) {
-        *err = WTAP_ERR_INTERNAL;
+        *err = WTAP_ERR_UNWRITABLE_REC_DATA;
         *err_info = ws_strdup_printf("blf: Socket CAN message (length %u) does not contain full payload (%u)", (uint32_t)length, payload_length);
-        ws_warning("LINKTYPE_CAN_SOCKETCAN header is too short!");
+        ws_debug("LINKTYPE_CAN_SOCKETCAN header is too short.");
         return false;
     }
 
@@ -4795,9 +4895,9 @@ static bool blf_dump_sll(wtap_dumper *wdh, const wtap_rec *rec, int *err, char *
     size_t length = ws_buffer_length(&rec->data);
 
     if (length < 16) {
-        *err = WTAP_ERR_INTERNAL;
+        *err = WTAP_ERR_UNWRITABLE_REC_DATA;
         *err_info = ws_strdup_printf("blf: record length %u for CAN message header (LINKTYPE_LINUX_SLL) is lower than minimum of 16", (uint32_t)length);
-        ws_warning("LINKTYPE_LINUX_SLL header is too short!");
+        ws_debug("LINKTYPE_LINUX_SLL header is too short.");
         return false;
     }
 
@@ -4840,9 +4940,9 @@ static bool blf_dump_flexray(wtap_dumper *wdh, const wtap_rec *rec, int *err, ch
     size_t length = ws_buffer_length(&rec->data);
 
     if (length < 1) {
-        *err = WTAP_ERR_INTERNAL;
+        *err = WTAP_ERR_UNWRITABLE_REC_DATA;
         *err_info = ws_strdup_printf("blf: record length %u for FlexRay header (LINKTYPE_FLEXRAY) is lower than minimum of 1", (uint32_t)length);
-        ws_warning("LINKTYPE_FLEXRAY header is too short (< 1 Byte)!");
+        ws_debug("LINKTYPE_FLEXRAY header is too short (< 1 Byte).");
         return false;
     }
 
@@ -4851,9 +4951,9 @@ static bool blf_dump_flexray(wtap_dumper *wdh, const wtap_rec *rec, int *err, ch
         /* Symbol */
 
         if (length < 2) {
-            *err = WTAP_ERR_INTERNAL;
+            *err = WTAP_ERR_UNWRITABLE_REC_DATA;
             *err_info = ws_strdup_printf("blf: record length %u for FlexRay Symbol (LINKTYPE_FLEXRAY) is lower than minimum of 2", (uint32_t)length);
-            ws_warning("LINKTYPE_FLEXRAY Symbol is too short (< 2 Byte)!");
+            ws_debug("LINKTYPE_FLEXRAY Symbol is too short (< 2 Byte).");
             return false;
         }
 
@@ -4866,9 +4966,9 @@ static bool blf_dump_flexray(wtap_dumper *wdh, const wtap_rec *rec, int *err, ch
         /* Frame */
 
         if (length < 2 + FLEXRAY_HEADER_LENGTH) {
-            *err = WTAP_ERR_INTERNAL;
+            *err = WTAP_ERR_UNWRITABLE_REC_DATA;
             *err_info = ws_strdup_printf("blf: record length %u for FlexRay Frame header (LINKTYPE_FLEXRAY) is lower than minimum of 7", (uint32_t)length);
-            ws_warning("LINKTYPE_FLEXRAY Frame Header is too short (< 7 Byte)!");
+            ws_debug("LINKTYPE_FLEXRAY Frame Header is too short (< 7 Byte).");
             return false;
         }
 
@@ -4907,7 +5007,7 @@ static bool blf_dump_flexray(wtap_dumper *wdh, const wtap_rec *rec, int *err, ch
         bool null_frame = (pd[2] & FLEXRAY_NFI_MASK) != FLEXRAY_NFI_MASK;
 
         if (null_frame) {
-            frmsg.frameFlags &= BLF_FLEXRAYRCVMSG_FRAME_FLAG_NULL_FRAME;
+            frmsg.frameFlags |= BLF_FLEXRAYRCVMSG_FRAME_FLAG_NULL_FRAME;
             /* LINKTYPE_FLEXRAY has no payload for Null Frames present */
             payload_length = 0;
         }
@@ -4915,52 +5015,52 @@ static bool blf_dump_flexray(wtap_dumper *wdh, const wtap_rec *rec, int *err, ch
         /* TODO: check truncated data */
         if (payload_length > 0) {
             /* Data Valid*/
-            frmsg.frameFlags &= BLF_FLEXRAYRCVMSG_FRAME_FLAG_VALID_DATA;
+            frmsg.frameFlags |= BLF_FLEXRAYRCVMSG_FRAME_FLAG_VALID_DATA;
         }
 
         if ((pd[2] & FLEXRAY_SFI_MASK) == FLEXRAY_SFI_MASK) {
-            frmsg.frameFlags &= BLF_FLEXRAYRCVMSG_FRAME_FLAG_SYNC;
+            frmsg.frameFlags |= BLF_FLEXRAYRCVMSG_FRAME_FLAG_SYNC;
         }
 
         if ((pd[2] & FLEXRAY_STFI_MASK) == FLEXRAY_STFI_MASK) {
-            frmsg.frameFlags &= BLF_FLEXRAYRCVMSG_FRAME_FLAG_STARTUP;
+            frmsg.frameFlags |= BLF_FLEXRAYRCVMSG_FRAME_FLAG_STARTUP;
         }
 
         if ((pd[2] & FLEXRAY_PPI_MASK) == FLEXRAY_PPI_MASK) {
-            frmsg.frameFlags &= BLF_FLEXRAYRCVMSG_FRAME_FLAG_PAYLOAD_PREAM;
+            frmsg.frameFlags |= BLF_FLEXRAYRCVMSG_FRAME_FLAG_PAYLOAD_PREAM;
         }
 
         if ((pd[2] & FLEXRAY_RES_MASK) == FLEXRAY_RES_MASK) {
-            frmsg.frameFlags &= BLF_FLEXRAYRCVMSG_FRAME_FLAG_RES_20;
+            frmsg.frameFlags |= BLF_FLEXRAYRCVMSG_FRAME_FLAG_RES_20;
         }
 
         /* if any error flag is set */
         if ((pd[1] & FLEXRAY_ERRORS_DEFINED) != 0x00) {
-            frmsg.frameFlags &= BLF_FLEXRAYRCVMSG_FRAME_FLAG_ERROR;
+            frmsg.frameFlags |= BLF_FLEXRAYRCVMSG_FRAME_FLAG_ERROR;
         }
 
         /* Not sure how to determine this as we do not know the low level parameters */
         //if ( ) {
         //    /* DYNAMIC SEG =1 (Bit 20)*/
-        //    frmsg.frameFlags &= 0x100000;
+        //    frmsg.frameFlags |= 0x100000;
         //}
 
         frmsg.appParameter = 0;
 
         fix_endianness_blf_flexrayrcvmessage(&frmsg);
 
+        if (length < (size_t)payload_length + 2 + FLEXRAY_HEADER_LENGTH) {
+            *err = WTAP_ERR_UNWRITABLE_REC_DATA;
+            *err_info = ws_strdup_printf("blf: record length %u for FlexRay Frame (LINKTYPE_FLEXRAY) is truncated", (uint32_t)length);
+            ws_debug("LINKTYPE_FLEXRAY Frame truncated.");
+            return false;
+        }
+
         if (!blf_dump_objheader(wdh, err, obj_timestamp, BLF_OBJTYPE_FLEXRAY_RCVMESSAGE, sizeof(blf_flexrayrcvmessage_t) + 254)) {
             return false;
         }
 
         if (!wtap_dump_file_write(wdh, &(frmsg), sizeof(blf_flexrayrcvmessage_t), err)) {
-            return false;
-        }
-
-        if (length < (size_t)payload_length + 2 + FLEXRAY_HEADER_LENGTH) {
-            *err = WTAP_ERR_INTERNAL;
-            *err_info = ws_strdup_printf("blf: record length %u for FlexRay Frame (LINKTYPE_FLEXRAY) is truncated", (uint32_t)length);
-            ws_warning("LINKTYPE_FLEXRAY Frame truncated!");
             return false;
         }
 
@@ -5000,9 +5100,9 @@ static bool blf_dump_lin(wtap_dumper *wdh, const wtap_rec *rec, int *err, char *
     size_t length = ws_buffer_length(&rec->data);
 
     if (length < 8) {
-        *err = WTAP_ERR_INTERNAL;
+        *err = WTAP_ERR_UNWRITABLE_REC_DATA;
         *err_info = ws_strdup_printf("blf: record length %u for LIN message/symbol/error is lower than minimum of 8", (uint32_t)length);
-        ws_warning("LIN Data is too short (less than 8 bytes)!");
+        ws_debug("LIN Data is too short (less than 8 bytes).");
         return false;
     }
 
@@ -5023,9 +5123,9 @@ static bool blf_dump_lin(wtap_dumper *wdh, const wtap_rec *rec, int *err, char *
 
     /* we need to have at least the data */
     if (length < (size_t)dlc + 8) {
-        *err = WTAP_ERR_INTERNAL;
+        *err = WTAP_ERR_UNWRITABLE_REC_DATA;
         *err_info = ws_strdup_printf("blf: record length %u for LIN message is too low for data. DLC: %u.", (uint32_t)length, dlc);
-        ws_error("LIN Data is too short (less than needed)!");
+        ws_debug("LIN Data is too short (less than needed).");
         return false;
     }
 
@@ -5089,9 +5189,9 @@ static bool blf_dump_upper_pdu(wtap_dumper *wdh, const wtap_rec *rec, int *err, 
     bool done = false;
     while (!done) {
         if (length - pos < 4) {
-            *err = WTAP_ERR_INTERNAL;
+            *err = WTAP_ERR_UNWRITABLE_REC_DATA;
             *err_info = ws_strdup_printf("blf: Upper PDU has no or truncated tags (pos: %u, length: %u)", (uint32_t)pos, (uint32_t)length);
-            ws_warning("Upper PDU has truncated tags!");
+            ws_debug("Upper PDU has truncated tags.");
             return false;
         }
 
@@ -5099,9 +5199,9 @@ static bool blf_dump_upper_pdu(wtap_dumper *wdh, const wtap_rec *rec, int *err, 
         uint16_t tag_len = pntohu16(pd + pos + 2);
 
         if ((length - pos) < (size_t)tag_len + 4) {
-            *err = WTAP_ERR_INTERNAL;
+            *err = WTAP_ERR_UNWRITABLE_REC_DATA;
             *err_info = ws_strdup_printf("blf: Upper PDU has truncated tags (pos: %u, tag_type: %u, tag_len: %u)", (uint32_t)pos, tag_type, tag_len);
-            ws_warning("Upper PDU has truncated tags!");
+            ws_debug("Upper PDU has truncated tags.");
             return false;
         }
 
@@ -5130,16 +5230,16 @@ static bool blf_dump_upper_pdu(wtap_dumper *wdh, const wtap_rec *rec, int *err, 
         pos += tag_len;
     }
 
-    /* strip zero termination, if existing */
-    while (pd[tag_diss_pos + tag_diss_len - 1] == 0) {
+    /* strip zero termination, if existing (a missing tag has length 0) */
+    while (tag_diss_len > 0 && pd[tag_diss_pos + tag_diss_len - 1] == 0) {
         tag_diss_len -= 1;
     }
 
-    while (pd[col_proto_pos + col_proto_len - 1] == 0) {
+    while (col_proto_len > 0 && pd[col_proto_pos + col_proto_len - 1] == 0) {
         col_proto_len -= 1;
     }
 
-    while (pd[col_info_pos + col_info_len - 1] == 0) {
+    while (col_info_len > 0 && pd[col_info_pos + col_info_len - 1] == 0) {
         col_info_len -= 1;
     }
 
@@ -5183,7 +5283,7 @@ static bool blf_dump_upper_pdu(wtap_dumper *wdh, const wtap_rec *rec, int *err, 
             }
 
             if (payload_len > 2048 && (apptext_header.source != BLF_APPTEXT_METADATA)) {
-                ws_warning("Only Meta Data can be broken into smaller chunks!");
+                ws_warning("Only Meta Data can be broken into smaller chunks.");
             }
 
             uint32_t chunk_size;
@@ -5389,8 +5489,10 @@ static bool blf_dump(wtap_dumper *wdh, const wtap_rec *rec, int *err, char **err
 
     uint64_t obj_timestamp = (rec->ts.secs * 1000 * 1000 * 1000 + rec->ts.nsecs);
 
-    /* Due to all object timestamps being relative the file header start time, we only want to do this once */
-    if (!writer_data->start_time_set) {
+    /* Due to all object timestamps being relative the file header start time, we only want to do this once. */
+    /* Packets can be skipped due to writing of that specfic event type not being supported or just not yet */
+    /* implemented, so use the object_count to know if any events has been output to file yet. */
+    if (writer_data->object_count == 0) {
         /* TODO: refine method. Right now assume no event will ever be more than 1 second prior to first packet time. */
         /* Suggested improvement 1: For 2-pass or preloaded data use the time of the actual first event. */
         /* Suggested improvement 2: For single step conversion, make safety margin configurable. */
@@ -5399,7 +5501,6 @@ static bool blf_dump(wtap_dumper *wdh, const wtap_rec *rec, int *err, char **err
         } else {
             writer_data->start_time = 0;
         }
-        writer_data->start_time_set = true;
     }
 
     if (obj_timestamp < writer_data->start_time) {
@@ -5414,7 +5515,6 @@ static bool blf_dump(wtap_dumper *wdh, const wtap_rec *rec, int *err, char **err
 
     /* reduce by BLF start offset */
     obj_timestamp = obj_timestamp - writer_data->start_time;
-    writer_data->object_count += 1;
 
     switch (rec->rec_header.packet_header.pkt_encap) {
     case WTAP_ENCAP_ETHERNET: /* 1 */
@@ -5445,8 +5545,7 @@ static bool blf_dump(wtap_dumper *wdh, const wtap_rec *rec, int *err, char **err
         break;
 
     default:
-        /* we did not write, so correct count */
-        writer_data->object_count -= 1;
+        break;
     }
 
     return true;
@@ -5514,7 +5613,7 @@ blf_dump_open(wtap_dumper *wdh, int *err, char **err_info) {
 
     if (wdh == NULL || wdh->priv != NULL) {
         *err = WTAP_ERR_INTERNAL;
-        ws_debug("internal error: blf wdh is NULL or private data already set!");
+        ws_debug("internal error: blf wdh is NULL or private data already set.");
         return false;
     }
 
@@ -5534,7 +5633,6 @@ blf_dump_open(wtap_dumper *wdh, int *err, char **err_info) {
     writer_data->fileheader = NULL;
     writer_data->object_count = 0;
     writer_data->start_time = 0;
-    writer_data->start_time_set = false;
     writer_data->end_time = 0;
 
     writer_data->logcontainer_start = LOG_CONTAINER_NONE;

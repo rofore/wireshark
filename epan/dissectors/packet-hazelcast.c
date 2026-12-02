@@ -30,7 +30,7 @@ void proto_reg_handoff_hazelcast(void);
 static dissector_handle_t hazelcast_handle;
 
 static int proto_hazelcast;
-static int hazelcast_tap;
+//static int hazelcast_tap;
 
 static int hf_hazelcast_headerLength;
 static int hf_hazelcast_headerKeyLength;
@@ -243,7 +243,11 @@ static unsigned get_hazelcast_message_len(packet_info *pinfo _U_, tvbuff_t *tvb,
     /*
      *    * That length doesn't include the length of the header itself add that in.
      */
-    return messageLength + headerKeyLength + headerValueLength + 13;
+    {
+        /* The sum of three 32-bit values can wrap; clamp it. */
+        uint64_t total = (uint64_t)messageLength + headerKeyLength + headerValueLength + 13;
+        return (total > INT32_MAX) ? INT32_MAX : (unsigned)total;
+    }
 
 }
 
@@ -552,7 +556,7 @@ void proto_register_hazelcast(void) {
                                    " To use this option, you must also enable \"Allow subdissectors to reassemble TCP streams\" in the TCP protocol settings.",
                                    &hazelcast_desegment);
 
-    hazelcast_tap = register_tap("hzlcst");
+    /* hazelcast_tap = */ register_tap("hzlcst");
 
     hazelcast_handle = register_dissector("hzlcst", dissect_hazelcast, proto_hazelcast);
 }

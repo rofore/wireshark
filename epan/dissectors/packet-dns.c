@@ -74,7 +74,9 @@
 #include "packet-tls.h"
 #include "packet-dtls.h"
 #include "packet-http2.h"
+#include "packet-http3.h"
 #include <wsutil/array.h>
+#include <epan/unit_strings.h>
 
 // parent knob to turn on-off the entire query-response statistics (at runtime)
 // qr = Query-Response
@@ -134,7 +136,7 @@ static int st_node_qr_qt_packets = -1;   // qt = Query-Type
 static int st_node_qr_ql_packets = -1;   // ql = Query-Label
 static int st_node_qr_qp_packets = -1;   // qp = Query-Payload
 static int st_node_qr_qs_packets = -1;   // qs = Query-Servicing
-static int st_node_qr_qs_a_packets = -1;         // a = Answered (ms)
+//static int st_node_qr_qs_a_packets = -1;         // a = Answered (ms)
 static int st_node_qr_qs_u_packets = -1;         // u = Unanswered
 static int st_node_qr_qs_r_packets = -1;         // r = Retransmission
 static int st_node_qr_r_packets = -1;    // r  = Response
@@ -146,7 +148,7 @@ static int st_node_qr_ru_packets = -1;   // ru = Response-aUthority
 static int st_node_qr_rd_packets = -1;   // rd = Response-aDditional
 static int st_node_qr_rp_packets = -1;   // rp = Response-Payload
 static int st_node_qr_rs_packets = -1;   // rs = Response-Servicing
-static int st_node_qr_rs_a_packets = -1;         // a = Answered (ms)
+//static int st_node_qr_rs_a_packets = -1;         // a = Answered (ms)
 static int st_node_qr_rs_u_packets = -1;         // u = Unsolicited
 static int st_node_qr_rs_r_packets = -1;         // r = Retransmission
 static int st_node_qr_rt_packets = -1;   // rt = Response-TTL
@@ -185,21 +187,26 @@ static bool dns_qr_rt_a_statistics_enabled = true;       // a = Answer
 static bool dns_qr_rt_u_statistics_enabled = true;       // u = aUthority
 static bool dns_qr_rt_d_statistics_enabled = true;       // d = aDditional
 
-// storage to store ttls of each answer-authority-additional record and is
-// overwritten for each response
+// ttls of each answer-authority-additional record are stored per PDU, next to
+// the tap data (allocated from pinfo->pool), so that each PDU has its own
 #define TTL_MAXIMUM_ELEMENTS 4096
-static unsigned dns_qr_r_ra_ttls[TTL_MAXIMUM_ELEMENTS]; // ra = Answer array
-static unsigned dns_qr_r_ru_ttls[TTL_MAXIMUM_ELEMENTS]; // ru = aUthority array
-static unsigned dns_qr_r_rd_ttls[TTL_MAXIMUM_ELEMENTS]; // rd = aDditional array
-static unsigned dns_qr_r_ra_ttl_index; // ra = Answer index
-static unsigned dns_qr_r_ru_ttl_index; // ru = aUthority index
-static unsigned dns_qr_r_rd_ttl_index; // rd = aDditional index
+#define TTL_ARRAY_ANSWER     0 // Answer array
+#define TTL_ARRAY_AUTHORITY  1 // aUthority array
+#define TTL_ARRAY_ADDITIONAL 2 // aDditional array
 
-// pointers that point and index into context arrays, i.e., points to answer
-// array when processing an answer, points to authority array when processing an
-// authority and points to additional array when processing an additional
+typedef struct dns_tap_ttls {
+  struct DnsTap tap;                    // must be first (the tap data)
+  unsigned     *ttls[3];                // per array, NULL if not collected
+  unsigned      ttl_count[3];           // per array, number of stored ttls
+} dns_tap_ttls_t;
+
+// pointers that point into the arrays of the PDU being dissected, i.e., point
+// to the answer array when processing an answer, to the authority array when
+// processing an authority and to the additional array when processing an
+// additional
 static unsigned* p_dns_qr_r_rx_ttls;
 static unsigned* p_dns_qr_r_rx_ttl_index;
+static unsigned  dns_qr_r_rx_ttl_max;
 
 // forward declaration (definitions are called at each launch of statistics)
 static void qname_host_and_domain(char* name, int name_len, char* host, char* domain);
@@ -244,24 +251,24 @@ static int st_node_packet_qnames = -1;
 static int st_node_packet_qclasses = -1;
 static int st_node_packet_rcodes = -1;
 static int st_node_packet_opcodes = -1;
-static int st_node_packets_avg_size = -1;
+//static int st_node_packets_avg_size = -1;
 static int st_node_query_stats = -1;
-static int st_node_query_qname_len = -1;
+//static int st_node_query_qname_len = -1;
 static int st_node_query_domains = -1;
-static int st_node_query_domains_l1 = -1;
-static int st_node_query_domains_l2 = -1;
-static int st_node_query_domains_l3 = -1;
-static int st_node_query_domains_lmore = -1;
+//static int st_node_query_domains_l1 = -1;
+//static int st_node_query_domains_l2 = -1;
+//static int st_node_query_domains_l3 = -1;
+//static int st_node_query_domains_lmore = -1;
 static int st_node_response_stats = -1;
 static int st_node_rr_types = -1;
-static int st_node_response_nquestions = -1;
-static int st_node_response_nanswers = -1;
-static int st_node_response_nauthorities = -1;
-static int st_node_response_nadditionals = -1;
+//static int st_node_response_nquestions = -1;
+//static int st_node_response_nanswers = -1;
+//static int st_node_response_nauthorities = -1;
+//static int st_node_response_nadditionals = -1;
 static int st_node_service_stats = -1;
-static int st_node_service_unsolicited = -1;
-static int st_node_service_retransmission = -1;
-static int st_node_service_rrt = -1;
+//static int st_node_service_unsolicited = -1;
+//static int st_node_service_retransmission = -1;
+//static int st_node_service_rrt = -1;
 
 static int proto_dns;
 static int proto_mdns;
@@ -325,6 +332,7 @@ static int hf_dns_rr_ext_rcode;
 static int hf_dns_rr_edns0_version;
 static int hf_dns_rr_z;
 static int hf_dns_rr_z_do;
+static int hf_dns_rr_z_co;
 static int hf_dns_rr_z_reserved;
 static int hf_dns_rr_ttl;
 static int hf_dns_rr_len;
@@ -385,6 +393,8 @@ static int hf_svc_param_port;
 static int hf_svc_param_ipv4hint_ip;
 static int hf_svc_param_ipv6hint_ip;
 static int hf_svc_param_dohpath;
+static int hf_svc_param_docpath_length;
+static int hf_svc_param_docpath;
 static int hf_svc_param_odohconfig;
 
 static int hf_dns_dsync_type;
@@ -394,6 +404,8 @@ static int hf_dns_dsync_target_name;
 static int hf_dns_openpgpkey;
 static int hf_dns_spf_length;
 static int hf_dns_spf;
+static int hf_dns_resinfo_length;
+static int hf_dns_resinfo;
 static int hf_dns_ilnp_nodeid_preference;
 static int hf_dns_ilnp_nodeid;
 static int hf_dns_ilnp_locator32_preference;
@@ -508,6 +520,17 @@ static int hf_dns_opt_zoneversion_labelcount;
 static int hf_dns_opt_zoneversion_type;
 static int hf_dns_opt_zoneversion_soa;
 static int hf_dns_opt_zoneversion_version;
+static int hf_dns_opt_mqtype;
+static int hf_dns_opt_key_tag;
+static int hf_dns_opt_ul_lease;
+static int hf_dns_opt_ul_key_lease;
+static int hf_dns_opt_nsid;
+static int hf_dns_opt_edns_expire;
+static int hf_dns_opt_llq_version;
+static int hf_dns_opt_llq_opcode;
+static int hf_dns_opt_llq_error;
+static int hf_dns_opt_llq_id;
+static int hf_dns_opt_llq_lease;
 static int hf_dns_nsec3_algo;
 static int hf_dns_nsec3_flags;
 static int hf_dns_nsec3_flag_optout;
@@ -520,6 +543,10 @@ static int hf_dns_tlsa_certificate_usage;
 static int hf_dns_tlsa_selector;
 static int hf_dns_tlsa_matching_type;
 static int hf_dns_tlsa_certificate_association_data;
+static int hf_dns_smimea_certificate_usage;
+static int hf_dns_smimea_selector;
+static int hf_dns_smimea_matching_type;
+static int hf_dns_smimea_certificate_association_data;
 static int hf_dns_tsig_algorithm_name;
 static int hf_dns_tsig_time_signed;
 static int hf_dns_tsig_error;
@@ -617,6 +644,7 @@ static int hf_dns_dso_tlv_keepalive_inactivity;
 static int hf_dns_dso_tlv_keepalive_interval;
 static int hf_dns_dso_tlv_retrydelay_retrydelay;
 static int hf_dns_dso_tlv_encpad_padding;
+static int hf_dns_dso_tlv_unsubscribe_id;
 
 static int hf_dns_dnscrypt;
 static int hf_dns_dnscrypt_magic;
@@ -651,6 +679,7 @@ static int ett_dns_dnscrypt;
 
 static expert_field ei_dns_a_class_undecoded;
 static expert_field ei_dns_opt_bad_length;
+static expert_field ei_dns_a6_prefix_len;
 static expert_field ei_dns_depr_opc;
 static expert_field ei_ttl_high_bit_set;
 static expert_field ei_dns_tsig_alg;
@@ -668,6 +697,8 @@ static expert_field ei_dns_svcb_param_key_order;
 static expert_field ei_dns_svcb_param_mandatory_duplicate;
 static expert_field ei_dns_svcb_param_mandatory_missing;
 static expert_field ei_dns_svcb_param_noalpn_missing_alpn;
+static expert_field ei_dns_dso_tlv_length_mismatch;
+static expert_field ei_dns_dso_unidirectional_response;
 
 static dissector_table_t dns_tsig_dissector_table;
 
@@ -759,8 +790,8 @@ typedef struct _dns_conv_info_t {
 #define F_RCODE         (0xF<<0)        /* reply code */
 
 /* Optcode values for EDNS0 options (RFC 2671) */
-#define O_LLQ            1              /* Long-lived query (on-hold, draft-sekar-dns-llq) */
-#define O_UL             2              /* Update lease (on-hold, draft-sekar-dns-ul) */
+#define O_LLQ            1              /* Long-Lived Queries (RFC8764) */
+#define O_UL             2              /* Update Lease (RFC9664) */
 #define O_NSID           3              /* Name Server Identifier (RFC 5001) */
 #define O_OWNER          4              /* Owner, reserved (draft-cheshire-edns0-owner-option) */
 #define O_DAU            5              /* DNSSEC Algorithm Understood (RFC6975) */
@@ -773,9 +804,12 @@ typedef struct _dns_conv_info_t {
 #define O_EDNS_TCP_KA   11              /* edns-tcp-keepalive EDNS0 Option (RFC7828) */
 #define O_PADDING       12              /* EDNS(0) Padding Option (RFC7830) */
 #define O_CHAIN         13              /* draft-ietf-dnsop-edns-chain-query */
+#define O_EDNS_KEY_TAG  14              /* Signaling Trust Anchor Knowledge in DNSSEC (RFC8145) */
 #define O_EXT_ERROR     15              /* Extended DNS Errors (RFC8914) */
 #define O_REPORT_CHANNEL 18             /* DNS Error Reporting (RFC9567) */
 #define O_ZONEVERSION   19              /* DNS Zone Version (ZONEVERSION) Option (RFC9660) */
+#define O_MQTYPE_QUERY  20              /* Multiple QTYPE Query (RFC10029) */
+#define O_MQTYPE_RESP   21              /* Multiple QTYPE Response (RFC10029) */
 
 static const true_false_string tfs_flags_response = {
   "Message is a response",
@@ -835,6 +869,11 @@ static const true_false_string tfs_flags_checkdisable = {
 static const true_false_string tfs_dns_rr_z_do = {
   "Accepts DNSSEC security RRs",
   "Cannot handle DNSSEC security RRs"
+};
+
+static const true_false_string tfs_dns_rr_z_co = {
+  "Compact Answers OK",
+  "None"
 };
 
 static const value_string opcode_vals[] = {
@@ -1043,6 +1082,7 @@ static const value_string dns_types_vals[] = {
   { DNS_T_NSEC3,      "NSEC3"      }, /* RFC 5155 */
   { DNS_T_NSEC3PARAM, "NSEC3PARAM" }, /* RFC 5155 */
   { DNS_T_TLSA,       "TLSA"       },
+  { DNS_T_SMIMEA,     "SMIMEA"     }, /* RFC 8162 */
   { DNS_T_HIP,        "HIP"        }, /* RFC 5205 */
   { DNS_T_RKEY,       "RKEY"       },
   { DNS_T_TALINK,     "TALINK"     },
@@ -1054,6 +1094,8 @@ static const value_string dns_types_vals[] = {
   { DNS_T_SVCB,       "SVCB"       }, /* draft-ietf-dnsop-svcb-https-01 */
   { DNS_T_HTTPS,      "HTTPS"      }, /* draft-ietf-dnsop-svcb-https-01 */
   { DNS_T_DSYNC,      "DSYNC"      }, /* draft-ietf-dnsop-generalized-notify */
+  { DNS_T_HHIT,       "HHIT"       }, /* RFC9886 */
+  { DNS_T_BRID,       "BRID"       }, /* RFC9886 */
   { DNS_T_SPF,        "SPF"        }, /* RFC 4408 */
   { DNS_T_UINFO,      "UINFO"      }, /* IANA reserved */
   { DNS_T_UID,        "UID"        }, /* IANA reserved */
@@ -1145,6 +1187,7 @@ static const value_string dns_types_description_vals[] = {
   { DNS_T_NSEC3,      "" },
   { DNS_T_NSEC3PARAM, "" },
   { DNS_T_TLSA,       "" },
+  { DNS_T_SMIMEA,     "(S/MIME cert association)" }, /* RFC 8162 */ /* RFC 8162 */
   { DNS_T_HIP,        "(Host Identity Protocol)" }, /* RFC 5205 */
   { DNS_T_RKEY,       "" },
   { DNS_T_TALINK,     "(Trust Anchor LINK)" },
@@ -1156,6 +1199,8 @@ static const value_string dns_types_description_vals[] = {
   { DNS_T_SVCB,       "(General Purpose Service Endpoints)" }, /*  draft-ietf-dnsop-svcb-https*/
   { DNS_T_HTTPS,      "(HTTPS Specific Service Endpoints)" }, /*  draft-ietf-dnsop-svcb-https*/
   { DNS_T_DSYNC,      "(Endpoint discovery for delegation synchronization)" }, /* draft-ietf-dnsop-generalized-notify */
+  { DNS_T_HHIT,       "(Hierarchical Host Identity Tag)" }, /* RFC 9886 */
+  { DNS_T_BRID,       "(UAS Broadcast Remote Identification)" }, /* RFC 9886 */
   { DNS_T_SPF,        "" }, /* RFC 4408 */
   { DNS_T_UINFO,      "" }, /* IANA reserved */
   { DNS_T_UID,        "" }, /* IANA reserved */
@@ -1167,6 +1212,7 @@ static const value_string dns_types_description_vals[] = {
   { DNS_T_LP,         "(Locator FQDN)" },
   { DNS_T_EUI48,      "" },
   { DNS_T_EUI64,      "" },
+  { DNS_T_NXNAME,     "NXNAME" }, /* RFC 9824 */
   { DNS_T_TKEY,       "(Transaction Key)"  },
   { DNS_T_TSIG,       "(Transaction Signature)" },
   { DNS_T_IXFR,       "(incremental transfer)" },
@@ -1193,23 +1239,26 @@ static value_string_ext dns_types_description_vals_ext = VALUE_STRING_EXT_INIT(d
 
 static const value_string edns0_opt_code_vals[] = {
   { 0,                       "Reserved" },
-  { O_LLQ,               "LLQ - Long-lived query" },
-  { O_UL,                "UL - Update lease" },
-  { O_NSID,              "NSID - Name Server Identifier" },
+  { O_LLQ,               "Long-Lived Query" },
+  { O_UL,                "Update Lease" },
+  { O_NSID,              "Name Server Identifier" },
   { O_OWNER,             "Owner (reserved)" },
   { O_DAU,               "DAU - DNSSEC Algorithm Understood (RFC6975)" },
   { O_DHU,               "DHU - DS Hash Understood (RFC6975)" },
   { O_N3U,               "N3U - NSEC3 Hash Understood (RFC6975)" },
   { O_CLIENT_SUBNET_EXP, "Experimental - CSUBNET - Client subnet"  },
   { O_CLIENT_SUBNET,     "CSUBNET - Client subnet"  },
-  { O_EDNS_EXPIRE,       "EDNS EXPIRE (RFC7314)" },
+  { O_EDNS_EXPIRE,       "EDNS Expire" },
   { O_COOKIE,            "COOKIE" },
   { O_EDNS_TCP_KA,       "EDNS TCP Keepalive" },
   { O_PADDING,           "PADDING" },
   { O_CHAIN,             "CHAIN" },
+  { O_EDNS_KEY_TAG,      "EDNS Key Tag" },
   { O_EXT_ERROR,         "Extended DNS Error" },
   { O_REPORT_CHANNEL,    "Report-Channel" },
   { O_ZONEVERSION,       "Zone Version" },
+  { O_MQTYPE_QUERY,      "MQTYPE-Query" },
+  { O_MQTYPE_RESP,       "MQTYPE-Response" },
   { 0,                       NULL }
  };
 /* DNS-Based Authentication of Named Entities (DANE) Parameters
@@ -1323,6 +1372,7 @@ static const range_string dns_dso_type_rvals[] = {
 #define DNS_SVCB_KEY_IPV6HINT         6
 #define DNS_SVCB_KEY_DOHPATH          7 /* draft-ietf-add-svcb-dns-08 */
 #define DNS_SVCB_KEY_OHTTP            8 /* rfc9540 */
+#define DNS_SVCB_KEY_DOCPATH         10 /* RFC9953 */
 #define DNS_SVCB_KEY_ODOHCONFIG   32769 /* draft-pauly-dprive-oblivious-doh-02 */
 #define DNS_SVCB_KEY_RESERVED     65535
 
@@ -1340,6 +1390,7 @@ static const value_string dns_svcb_param_key_vals[] = {
   { DNS_SVCB_KEY_IPV6HINT,      "ipv6hint" },
   { DNS_SVCB_KEY_DOHPATH,       "dohpath" },
   { DNS_SVCB_KEY_OHTTP,         "ohttp" },
+  { DNS_SVCB_KEY_DOCPATH,       "docpath" },
   { DNS_SVCB_KEY_ODOHCONFIG,    "odohconfig" },
   { DNS_SVCB_KEY_RESERVED,      "key65535" },
   { 0,                          NULL }
@@ -1404,7 +1455,8 @@ static const range_string dns_ext_err_info_code[] = {
   {    27,    27, "Unsupported NSEC3 Iterations Value" },
   {    28,    28, "Unable to conform to policy"  },
   {    29,    29, "Synthesized"                  },
-  {    30, 49151, "Unassigned"                   },
+  {    30,    30, "Invalid Query Type"           },
+  {    31, 49151, "Unassigned"                   },
   { 49152, 65535, "Reserved for Private Use"     },
   {     0,     0, NULL                           } };
 
@@ -1433,32 +1485,12 @@ static void qname_host_and_domain(char* name, int name_len, char* host, char* do
   }
 }
 
-/* This function counts how many '.' are in the string, plus 1, in order to count the number
- * of labels
- */
-static unsigned
-qname_labels_count(const char* name, int name_len)
-{
-    unsigned labels = 0;
-    int i;
-
-    if (name_len > 1) {
-        /* it was not a Zero-length name */
-        for (i = 0; i < name_len; i++) {
-            if (name[i] == '.')
-                labels++;
-        }
-        labels++;
-    }
-    return labels;
-}
-
 /* This function returns the number of bytes consumed and the expanded string
  * in *name.
  */
 static int
 expand_dns_name(wmem_allocator_t* scope, tvbuff_t *tvb, int offset, int max_len, int dns_data_offset,
-    const char **name, int* name_len)
+    const char **name, int* name_len, unsigned* labels_count)
 {
   int     start_offset    = offset;
   char   *np;
@@ -1477,9 +1509,18 @@ expand_dns_name(wmem_allocator_t* scope, tvbuff_t *tvb, int offset, int max_len,
   np=(char *)wmem_alloc(scope, maxname);
   *name=np;
   (*name_len) = 0;
+  if (labels_count) {
+    (*labels_count) = 0;
+  }
 
   for (;;) {
     if (max_len && offset - start_offset > max_len - 1) {
+      break;
+    }
+    if (len >= 0 && maxname <= 0) {
+      /* The consumed length is known (a pointer was followed) and the
+         name buffer is full: nothing more can be added, so stop instead
+         of walking labels and pointers whose result is discarded. */
       break;
     }
     component_len = tvb_get_uint8(tvb, offset);
@@ -1491,6 +1532,9 @@ expand_dns_name(wmem_allocator_t* scope, tvbuff_t *tvb, int offset, int max_len,
 
       case 0x00:
         /* Label */
+        if (labels_count) {
+          (*labels_count)++;
+        }
         if (np != *name) {
           /* Not the first component - put in a '.'. */
           if (maxname > 0) {
@@ -1518,6 +1562,9 @@ expand_dns_name(wmem_allocator_t* scope, tvbuff_t *tvb, int offset, int max_len,
 
       case 0x40:
         /* Extended label (RFC 2673) */
+        if (labels_count) {
+          (*labels_count)++;
+        }
         switch (component_len & 0x3f) {
 
           case 0x01:
@@ -1529,12 +1576,23 @@ expand_dns_name(wmem_allocator_t* scope, tvbuff_t *tvb, int offset, int max_len,
 
             bit_count = tvb_get_uint8(tvb, offset);
             offset++;
+            /* A count of 0 means 256 bits (RFC 2673 section 3.1) */
+            if (bit_count == 0) {
+              bit_count = 256;
+            }
             label_len = (bit_count - 1) / 8 + 1;
 
+            if (np != *name && maxname > 0) {
+              /* Not the first component - put in a '.'. */
+              *np++ = '.';
+              (*name_len)++;
+              maxname--;
+            }
             if (maxname > 0) {
               print_len = snprintf(np, maxname, "\\[x");
-              if (print_len <= maxname) {
+              if (print_len < maxname) {
                 np      += print_len;
+                (*name_len) += print_len;
                 maxname -= print_len;
               } else {
                 /* Nothing printed, as there's no room.
@@ -1546,8 +1604,9 @@ expand_dns_name(wmem_allocator_t* scope, tvbuff_t *tvb, int offset, int max_len,
               if (maxname > 0) {
                 print_len = snprintf(np, maxname, "%02x",
                                        tvb_get_uint8(tvb, offset));
-                if (print_len <= maxname) {
+                if (print_len < maxname) {
                   np      += print_len;
+                  (*name_len) += print_len;
                   maxname -= print_len;
                 } else {
                   /* Nothing printed, as there's no room.
@@ -1559,8 +1618,9 @@ expand_dns_name(wmem_allocator_t* scope, tvbuff_t *tvb, int offset, int max_len,
             }
             if (maxname > 0) {
               print_len = snprintf(np, maxname, "/%d]", bit_count);
-              if (print_len <= maxname) {
+              if (print_len < maxname) {
                 np      += print_len;
+                (*name_len) += print_len;
                 maxname -= print_len;
               } else {
                 /* Nothing printed, as there's no room.
@@ -1605,7 +1665,7 @@ expand_dns_name(wmem_allocator_t* scope, tvbuff_t *tvb, int offset, int max_len,
          * If we find a pointer to itself, it is a trivial loop. Otherwise if we
          * processed a large number of pointers, assume an indirect loop.
          */
-        if (indir_offset == offset + 2 || pointers_count > MAX_DNAME_LEN) {
+        if (indir_offset == offset - 2 || pointers_count > MAX_DNAME_LEN) {
           *name="<Name contains a pointer that loops>";
           *name_len = (unsigned)strlen(*name);
           if (len < min_len) {
@@ -1639,19 +1699,25 @@ expand_dns_name(wmem_allocator_t* scope, tvbuff_t *tvb, int offset, int max_len,
 
 /* return the bytes in the tvb consumed by the function. The converted string (that
    can contain null bytes, is written in name and its length in name_len. */
-int
-get_dns_name(wmem_allocator_t* scope, tvbuff_t *tvb, int offset, int max_len, int dns_data_offset,
-    const char **name, int* name_len)
+static int
+get_dns_name_root(wmem_allocator_t* scope, tvbuff_t *tvb, int offset, int max_len, int dns_data_offset,
+    const char **name, int* name_len, unsigned* labels_count, bool *is_root)
 {
   int len;
 
-  len = expand_dns_name(scope, tvb, offset, max_len, dns_data_offset, name, name_len);
+  len = expand_dns_name(scope, tvb, offset, max_len, dns_data_offset, name, name_len, labels_count);
 
   /* Zero-length name means "root server" */
   if (**name == '\0' && len <= MIN_DNAME_LEN) {
     *name="<Root>";
     *name_len = (int)strlen(*name);
+    if (is_root) {
+      *is_root = true;
+    }
     return len;
+  }
+  if (is_root) {
+    *is_root = false;
   }
 
   if ((len < MIN_DNAME_LEN) || (len > MIN_DNAME_LEN && *name_len == 0)) {
@@ -1661,13 +1727,22 @@ get_dns_name(wmem_allocator_t* scope, tvbuff_t *tvb, int offset, int max_len, in
   return len;
 }
 
+int
+get_dns_name(wmem_allocator_t* scope, tvbuff_t *tvb, int offset, int max_len, int dns_data_offset,
+    const char **name, int* name_len)
+{
+  return get_dns_name_root(scope, tvb, offset, max_len, dns_data_offset, name, name_len, NULL, NULL);
+}
+
+/* *is_root (if not NULL) is set if the name is the root; *name is then
+ * "<Root>" for display, but the name itself has no labels and length 0. */
 static int
 get_dns_name_type_class(wmem_allocator_t* scope, tvbuff_t *tvb, int offset, int dns_data_offset,
-    const char **name, int *name_len, uint16_t *type, uint16_t *dns_class)
+    const char **name, int *name_len, unsigned* labels_count, uint16_t *type, uint16_t *dns_class, bool *is_root)
 {
   int start_offset = offset;
 
-  offset += get_dns_name(scope, tvb, offset, 0, dns_data_offset, name, name_len);
+  offset += get_dns_name_root(scope, tvb, offset, 0, dns_data_offset, name, name_len, labels_count, is_root);
 
   *type = tvb_get_ntohs(tvb, offset);
   offset += 2;
@@ -1758,6 +1833,24 @@ rfc1876_angle(tvbuff_t *tvb, int offset, bool longitude)
   return buf;
 }
 
+/* Select the array that dissect_rr() stores the TTLs of the next records
+   in. At most "count" records follow, so no more than that is needed. */
+static void
+dns_set_ttl_array(packet_info *pinfo, dns_tap_ttls_t *tap_data, unsigned which, unsigned count)
+{
+  if (!dns_qr_statistics_enabled) {
+    return;
+  }
+  if (count > TTL_MAXIMUM_ELEMENTS) {
+    count = TTL_MAXIMUM_ELEMENTS;
+  }
+  tap_data->ttls[which] = wmem_alloc_array(pinfo->pool, unsigned, count);
+  tap_data->ttl_count[which] = 0;
+  p_dns_qr_r_rx_ttls = tap_data->ttls[which];
+  p_dns_qr_r_rx_ttl_index = &tap_data->ttl_count[which];
+  dns_qr_r_rx_ttl_max = count;
+}
+
 static int
 dissect_dns_query(tvbuff_t *tvb, int offset, int dns_data_offset,
   packet_info *pinfo, proto_tree *dns_tree, bool is_mdns,
@@ -1767,20 +1860,22 @@ dissect_dns_query(tvbuff_t *tvb, int offset, int dns_data_offset,
   const char   *name;
   char         *name_out;
   int           name_len;
+  unsigned      labels_count;
   uint16_t      type;
   uint16_t      dns_class;
   int           qu;
   const char   *type_name;
   int           data_start;
   uint16_t      labels;
+  bool          is_root;
   proto_tree   *q_tree;
   proto_item   *tq;
   proto_item   *ti;
 
   data_start = offset;
 
-  used_bytes = get_dns_name_type_class(pinfo->pool, tvb, offset, dns_data_offset, &name, &name_len,
-    &type, &dns_class);
+  used_bytes = get_dns_name_type_class(pinfo->pool, tvb, offset, dns_data_offset, &name, &name_len, &labels_count,
+    &type, &dns_class, &is_root);
 
   if (is_mdns) {
     /* Split the QU flag and the class */
@@ -1816,10 +1911,10 @@ dissect_dns_query(tvbuff_t *tvb, int offset, int dns_data_offset,
     /* The number of used bytes for qname is the total used bytes minus 2 bytes for qtype and 2 bytes for qclass */
     proto_tree_add_string(q_tree, hf_dns_qry_name, tvb, offset, used_bytes - 4, name_out);
 
-    tq = proto_tree_add_uint(q_tree, hf_dns_qry_name_len, tvb, offset, used_bytes - 4, name_len > 1 ? name_len : 0);
+    tq = proto_tree_add_uint(q_tree, hf_dns_qry_name_len, tvb, offset, used_bytes - 4, is_root ? 0 : name_len);
     proto_item_set_generated(tq);
 
-    labels = qname_labels_count(name, name_len);
+    labels = is_root ? 0 : labels_count;
     tq = proto_tree_add_uint(q_tree, hf_dns_count_labels, tvb, offset, used_bytes - 4, labels);
     proto_item_set_generated(tq);
 
@@ -1849,7 +1944,7 @@ dissect_dns_query(tvbuff_t *tvb, int offset, int dns_data_offset,
 static void
 add_rr_to_tree(proto_tree  *rr_tree, tvbuff_t *tvb, int offset,
   const char *name, int namelen, int type,
-  packet_info *pinfo, bool is_mdns)
+  packet_info *pinfo, bool is_mdns, bool is_dso_reconfirm)
 {
   uint32_t    ttl_value;
   proto_item *ttl_item;
@@ -1908,17 +2003,23 @@ add_rr_to_tree(proto_tree  *rr_tree, tvbuff_t *tvb, int offset,
     proto_tree_add_item(rr_tree, hf_dns_rr_class, tvb, offset, 2, ENC_BIG_ENDIAN);
   }
   offset += 2;
+
+  // RFC8765 RECONFIRM has no TTL or RDLEN
+  if (is_dso_reconfirm) {
+    return;
+  }
+
   ttl_item = proto_tree_add_item_ret_uint(rr_tree, hf_dns_rr_ttl, tvb, offset, 4, ENC_BIG_ENDIAN, &ttl_value);
   // storing ttl in the context-specific array and then increments its array's
   // index for storing ttl of the next record
-  if (dns_qr_statistics_enabled) {
+  if (dns_qr_statistics_enabled && p_dns_qr_r_rx_ttls && p_dns_qr_r_rx_ttl_index) {
     // cap (or limit check) has been put in-place to avoid overflow
     // check https://gitlab.com/wireshark/wireshark/-/issues/19700
-    if (*p_dns_qr_r_rx_ttl_index < TTL_MAXIMUM_ELEMENTS) {
+    if (*p_dns_qr_r_rx_ttl_index < dns_qr_r_rx_ttl_max) {
       p_dns_qr_r_rx_ttls[(*p_dns_qr_r_rx_ttl_index)++] = ttl_value;
     }
     else {
-      ws_debug("index(%u) >= (%u)TTL_MAXIMUM_ELEMENTS", *p_dns_qr_r_rx_ttl_index, TTL_MAXIMUM_ELEMENTS);
+      ws_debug("index(%u) >= (%u)", *p_dns_qr_r_rx_ttl_index, dns_qr_r_rx_ttl_max);
     }
   }
   proto_item_append_text(ttl_item, " (%s)", unsigned_time_secs_to_str(pinfo->pool, ttl_value));
@@ -1959,6 +2060,7 @@ add_opt_rr_to_tree(proto_tree *rr_tree, packet_info* pinfo, tvbuff_t *tvb, int o
   Z_item = proto_tree_add_item(rr_tree, hf_dns_rr_z, tvb, offset, 2, ENC_BIG_ENDIAN);
   Z_tree = proto_item_add_subtree(Z_item, ett_dns_rr);
   proto_tree_add_item(Z_tree, hf_dns_rr_z_do, tvb, offset, 2, ENC_BIG_ENDIAN);
+  proto_tree_add_item(Z_tree, hf_dns_rr_z_co, tvb, offset, 2, ENC_BIG_ENDIAN);
   proto_tree_add_item(Z_tree, hf_dns_rr_z_reserved, tvb, offset, 2, ENC_BIG_ENDIAN);
   offset += 2;
   proto_tree_add_item(rr_tree, hf_dns_rr_len, tvb, offset, 2, ENC_BIG_ENDIAN);
@@ -1972,7 +2074,7 @@ dissect_type_bitmap(proto_tree *rr_tree, packet_info* pinfo, tvbuff_t *tvb, int 
   uint8_t bits;
 
   initial_offset = cur_offset;
-  while (rr_len != 0) {
+  while (rr_len > 0) {
     blockbase = tvb_get_uint8(tvb, cur_offset);
     blocksize = tvb_get_uint8(tvb, cur_offset + 1);
     cur_offset += 2;
@@ -2008,7 +2110,7 @@ dissect_type_bitmap_nxt(proto_tree *rr_tree, packet_info* pinfo, tvbuff_t *tvb, 
 
   initial_offset = cur_offset;
   rr_type = 0;
-  while (rr_len != 0) {
+  while (rr_len > 0) {
     bits = tvb_get_uint8(tvb, cur_offset);
     mask = 1<<7;
     for (i = 0; i < 8; i++) {
@@ -2030,7 +2132,7 @@ dissect_type_bitmap_nxt(proto_tree *rr_tree, packet_info* pinfo, tvbuff_t *tvb, 
 
 /*
  * SIG, KEY, and CERT RR algorithms.
- * http://www.iana.org/assignments/dns-sec-alg-numbers/dns-sec-alg-numbers.txt (last updated 2026-06-28)
+ * http://www.iana.org/assignments/dns-sec-alg-numbers/dns-sec-alg-numbers.txt (last updated 2026-10-02)
  */
 #define DNS_ALGO_RSAMD5               1 /* RSA/MD5 */
 #define DNS_ALGO_DH                   2 /* Diffie-Hellman */
@@ -2046,6 +2148,7 @@ dissect_type_bitmap_nxt(proto_tree *rr_tree, packet_info* pinfo, tvbuff_t *tvb, 
 #define DNS_ALGO_ED25519             15 /* Ed25519 */
 #define DNS_ALGO_ED448               16 /* Ed448 */
 #define DNS_ALGO_SM2SM3              17 /* SM2 signing with SM3 hashing */
+#define DNS_ALGO_MLDSA44             18 /* ML-DSA-44 */
 #define DNS_ALGO_ECCGOST12           23 /* GOST R 34.10-2012 */
 #define DNS_ALGO_INDIRECT           252 /* Indirect key */
 #define DNS_ALGO_PRIVATEDNS         253 /* Private, domain name  */
@@ -2066,6 +2169,7 @@ static const value_string dnssec_algo_vals[] = {
   { DNS_ALGO_ED25519,           "Ed25519" },
   { DNS_ALGO_ED448,             "Ed448" },
   { DNS_ALGO_SM2SM3,            "SM2 signing with SM3 hashing" },
+  { DNS_ALGO_MLDSA44,           "ML-DSA-44" },
   { DNS_ALGO_ECCGOST12,         "GOST R 34.10-2012" },
   { DNS_ALGO_INDIRECT,          "Indirect key" },
   { DNS_ALGO_PRIVATEDNS,        "Private, domain name" },
@@ -2372,6 +2476,34 @@ dissect_svc_params(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* da
         cur_offset += svc_param_length;
         proto_item_append_text(svcb_param_ti, "=%s", dohpath);
         break;
+      case DNS_SVCB_KEY_DOCPATH:
+        if (svc_param_length == 0) {
+          proto_item_append_text(svcb_param_ti, "=/");
+          break;
+        }
+        for (svc_param_offset = 0; svc_param_offset < svc_param_length; ) {
+          const uint8_t *seg;
+          uint32_t seg_len;
+          if (cur_offset >= param_end) {
+            malformed = true;
+            expert_add_info_format(pinfo, svcb_param_ti, &ei_dns_svcb_param_bad_length,
+                                   "docpath SvcParamValue ended unexpectedly");
+            break;
+          }
+          proto_tree_add_item_ret_uint(svcb_param_tree, hf_svc_param_docpath_length, tvb, cur_offset, 1, ENC_BIG_ENDIAN, &seg_len);
+          cur_offset += 1;
+          if ((int)seg_len > (param_end - cur_offset)) {
+            malformed = true;
+            expert_add_info_format(pinfo, svcb_param_ti, &ei_dns_svcb_param_bad_length,
+                                   "Invalid docpath segment length %u in SvcParamValue", seg_len);
+            break;
+          }
+          proto_tree_add_item_ret_string(svcb_param_tree, hf_svc_param_docpath, tvb, cur_offset, seg_len, ENC_ASCII|ENC_NA, pinfo->pool, &seg);
+          cur_offset += seg_len;
+          proto_item_append_text(svcb_param_ti, "%c%s", (svc_param_offset == 0 ? '=' : ','), seg);
+          svc_param_offset += 1 + seg_len;
+        }
+        break;
       case DNS_SVCB_KEY_OHTTP:
         if (svc_param_length != 0) {
           malformed = true;
@@ -2478,7 +2610,7 @@ dissect_dnscrypt(proto_tree *tree, tvbuff_t *tvb, int offset, unsigned length)
 static int
 dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
   proto_tree *dns_tree, packet_info *pinfo,
-  bool is_mdns, wmem_list_t *dns_type_list)
+  bool is_mdns, bool is_dso_reconfirm, wmem_list_t *dns_type_list)
 {
   const char   *name;
   char         *name_out;
@@ -2499,8 +2631,8 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
   data_start = data_offset = offsetx;
   cur_offset = offsetx;
 
-  used_bytes = get_dns_name_type_class(pinfo->pool, tvb, offsetx, dns_data_offset, &name, &name_len,
-                                &dns_type, &dns_class);
+  used_bytes = get_dns_name_type_class(pinfo->pool, tvb, offsetx, dns_data_offset, &name, &name_len, NULL,
+                                &dns_type, &dns_class, NULL);
 
   /* The offset if the total used bytes minus 2 bytes for qtype and 2 bytes for qclass */
   data_offset += used_bytes;
@@ -2515,13 +2647,25 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
   type_name = val_to_str_ext(pinfo->pool, dns_type, &dns_types_vals_ext, "Unknown (%d)");
   class_name = val_to_str_const(dns_class, dns_classes, "Unknown");
 
-  data_offset += 4;
-  cur_offset += 4;
+  if (is_dso_reconfirm) {
+    unsigned remaining = tvb_reported_length_remaining(tvb, cur_offset);
+    if (remaining > UINT16_MAX) {
+      // Defensive check: should not be reachable as dissect_dso_data caps length.
+      ws_warning("uncapped tvb when parsing Reconfirm DSO TLV");
+      proto_tree_add_expert(dns_tree, pinfo, &ei_dns_extraneous_data, tvb,
+                            cur_offset + UINT16_MAX, remaining - UINT16_MAX);
+      remaining = UINT16_MAX;
+    }
+    data_len = (uint16_t)remaining;
+  } else {
+    data_offset += 4;
+    cur_offset += 4;
 
-  data_len = tvb_get_ntohs(tvb, data_offset);
+    data_len = tvb_get_ntohs(tvb, data_offset);
 
-  data_offset += 2;
-  cur_offset  += 2;
+    data_offset += 2;
+    cur_offset  += 2;
+  }
 
   col_append_fstr(pinfo->cinfo, COL_INFO, " %s", type_name);
   if (is_mdns && flush) {
@@ -2535,13 +2679,13 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
    * format it for display.
    */
   name_out = format_text(pinfo->pool, name, name_len);
-  if (dns_type != DNS_T_OPT) {
+  if (dns_type != DNS_T_OPT || is_dso_reconfirm) {
     rr_tree = proto_tree_add_subtree_format(dns_tree, tvb, offsetx,
                               (data_offset - data_start) + data_len,
                               ett_dns_rr, &trr, "%s: type %s, class %s",
                               name_out, type_name, class_name);
     add_rr_to_tree(rr_tree, tvb, offsetx, name_out, used_bytes - 4,
-                             dns_type, pinfo, is_mdns);
+                             dns_type, pinfo, is_mdns, is_dso_reconfirm);
   } else  {
     rr_tree = proto_tree_add_subtree_format(dns_tree, tvb, offsetx,
                               (data_offset - data_start) + data_len,
@@ -2786,7 +2930,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       rr_len     -= 1;
 
       port_num = 0;
-      while (rr_len != 0) {
+      while (rr_len > 0) {
         bits = tvb_get_uint8(tvb, cur_offset);
         if (bits != 0) {
           mask = 1<<7;
@@ -2948,19 +3092,18 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
     {
       int rr_len = data_len;
       int txt_offset;
-      int txt_len;
+      unsigned txt_len;
       const bool is_dnscrypt_name = (strstr(name, "2.dnscrypt-cert.") != NULL);
       #define DNSCRYPT_CERT_MAGIC 0x444E5343
 
       txt_offset = cur_offset;
-      while (rr_len != 0) {
-        txt_len = tvb_get_uint8(tvb, txt_offset);
-        proto_tree_add_item(rr_tree, hf_dns_txt_length, tvb, txt_offset, 1, ENC_BIG_ENDIAN);
+      while (rr_len > 0) {
+        proto_tree_add_item_ret_uint(rr_tree, hf_dns_txt_length, tvb, txt_offset, 1, ENC_BIG_ENDIAN, &txt_len);
         txt_offset += 1;
         rr_len     -= 1;
         if(  is_dnscrypt_name
           && txt_len == 124
-          && rr_len >= txt_len
+          && rr_len >= (int)txt_len
           && tvb_get_uint32(tvb, txt_offset, ENC_BIG_ENDIAN) == DNSCRYPT_CERT_MAGIC){
           dissect_dnscrypt(rr_tree, tvb, txt_offset, txt_len);
         } else {
@@ -3013,8 +3156,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
 
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
 
-      proto_tree_add_item(rr_tree, hf_dns_x25_length, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
-      x25_len = tvb_get_uint8(tvb, cur_offset);
+      proto_tree_add_item_ret_uint8(rr_tree, hf_dns_x25_length, tvb, cur_offset, 1, ENC_BIG_ENDIAN, &x25_len);
       cur_offset += 1;
 
       proto_tree_add_item(rr_tree, hf_dns_x25_psdn_address, tvb, cur_offset, x25_len, ENC_ASCII);
@@ -3029,8 +3171,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
 
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
 
-      proto_tree_add_item(rr_tree, hf_dns_isdn_length, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
-      isdn_address_len = tvb_get_uint8(tvb, cur_offset);
+      proto_tree_add_item_ret_uint8(rr_tree, hf_dns_isdn_length, tvb, cur_offset, 1, ENC_BIG_ENDIAN, &isdn_address_len);
       cur_offset += 1;
       rr_len     -= 1;
 
@@ -3039,8 +3180,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       rr_len     -= isdn_address_len;
 
       if (rr_len > 1)   /* ISDN SA is optional */ {
-        proto_tree_add_item(rr_tree, hf_dns_isdn_sa_length, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
-        isdn_sa_len = tvb_get_uint8(tvb, cur_offset);
+        proto_tree_add_item_ret_uint8(rr_tree, hf_dns_isdn_sa_length, tvb, cur_offset, 1, ENC_BIG_ENDIAN, &isdn_sa_len);
         cur_offset += 1;
 
         proto_tree_add_item(rr_tree, hf_dns_isdn_sa, tvb, cur_offset, isdn_sa_len, ENC_ASCII);
@@ -3117,8 +3257,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       cur_offset += 1;
       rr_len     -= 1;
 
-      proto_tree_add_item(rr_tree, hf_dns_key_algorithm, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
-      algo = tvb_get_uint8(tvb, cur_offset);
+      proto_tree_add_item_ret_uint8(rr_tree, hf_dns_key_algorithm, tvb, cur_offset, 1, ENC_BIG_ENDIAN, &algo);
       cur_offset += 1;
       rr_len     -= 1;
 
@@ -3159,22 +3298,19 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       uint8_t long_len, lat_len, alt_len;
 
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
-      proto_tree_add_item(rr_tree, hf_dns_gpos_longitude_length, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
-      long_len = tvb_get_uint8(tvb, cur_offset);
+      proto_tree_add_item_ret_uint8(rr_tree, hf_dns_gpos_longitude_length, tvb, cur_offset, 1, ENC_BIG_ENDIAN, &long_len);
       cur_offset += 1;
 
       proto_tree_add_item(rr_tree, hf_dns_gpos_longitude, tvb, cur_offset, long_len, ENC_ASCII);
       cur_offset += long_len;
 
-      proto_tree_add_item(rr_tree, hf_dns_gpos_latitude_length, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
-      lat_len = tvb_get_uint8(tvb, cur_offset);
+      proto_tree_add_item_ret_uint8(rr_tree, hf_dns_gpos_latitude_length, tvb, cur_offset, 1, ENC_BIG_ENDIAN, &lat_len);
       cur_offset += 1;
 
       proto_tree_add_item(rr_tree, hf_dns_gpos_latitude, tvb, cur_offset, lat_len, ENC_ASCII);
       cur_offset += lat_len;
 
-      proto_tree_add_item(rr_tree, hf_dns_gpos_altitude_length, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
-      alt_len = tvb_get_uint8(tvb, cur_offset);
+      proto_tree_add_item_ret_uint8(rr_tree, hf_dns_gpos_altitude_length, tvb, cur_offset, 1, ENC_BIG_ENDIAN, &alt_len);
       cur_offset += 1;
 
       proto_tree_add_item(rr_tree, hf_dns_gpos_altitude, tvb, cur_offset, alt_len, ENC_ASCII);
@@ -3392,6 +3528,11 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       a6_offset = cur_offset;
       pre_len = tvb_get_uint8(tvb, cur_offset);
       cur_offset++;
+      if (pre_len > 128) {
+        proto_tree_add_expert_format_remaining(rr_tree, pinfo, &ei_dns_a6_prefix_len, tvb, a6_offset,
+                                               "A6 prefix length %u is greater than 128", pre_len);
+        break;
+      }
       suf_len = 128 - pre_len;
       suf_octet_count = suf_len ? (suf_len - 1) / 8 + 1 : 0;
       /* Pad prefix */
@@ -3454,6 +3595,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       uint16_t optcode, optlen;
       proto_item *rropt, *rroptlen;
       proto_tree *rropt_tree;
+      int opt_end, rropt_len_end;
 
       while (rropt_len > 0) {
         optcode = tvb_get_ntohs(tvb, cur_offset);
@@ -3471,14 +3613,69 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
         cur_offset += 2;
 
         proto_tree_add_item(rropt_tree, hf_dns_opt_data, tvb, cur_offset, optlen, ENC_NA);
+        opt_end = cur_offset + optlen;
+        rropt_len_end = rropt_len - optlen;
         switch(optcode) {
+
+          case O_LLQ: /* Long-Lived Queries (RFC8764) */
+          {
+              if (optlen != 18) {
+                  expert_add_info(pinfo, rroptlen, &ei_dns_opt_bad_length);
+                  break;
+              }
+              proto_tree_add_item(rropt_tree, hf_dns_opt_llq_version, tvb, cur_offset, 2, ENC_BIG_ENDIAN);
+              cur_offset += 2;
+              proto_tree_add_item(rropt_tree, hf_dns_opt_llq_opcode, tvb, cur_offset, 2, ENC_BIG_ENDIAN);
+              cur_offset += 2;
+              proto_tree_add_item(rropt_tree, hf_dns_opt_llq_error, tvb, cur_offset, 2, ENC_BIG_ENDIAN);
+              cur_offset += 2;
+              proto_tree_add_item(rropt_tree, hf_dns_opt_llq_id, tvb, cur_offset, 8, ENC_BIG_ENDIAN);
+              cur_offset += 8;
+              proto_tree_add_item(rropt_tree, hf_dns_opt_llq_lease, tvb, cur_offset, 4, ENC_BIG_ENDIAN);
+          }
+          break;
+
+          case O_UL: /* Update Lease (RFC9664) */
+          {
+              if (optlen != 4 && optlen != 8) {
+                  expert_add_info(pinfo, rroptlen, &ei_dns_opt_bad_length);
+                  break;
+              }
+              proto_tree_add_item(rropt_tree, hf_dns_opt_ul_lease, tvb, cur_offset, 4, ENC_BIG_ENDIAN);
+              cur_offset += 4;
+              if (optlen == 8) { /* 8-byte variant: KEY-LEASE present */
+                  proto_tree_add_item(rropt_tree, hf_dns_opt_ul_key_lease, tvb, cur_offset, 4, ENC_BIG_ENDIAN);
+              }
+          }
+          break;
+
+          case O_NSID: /* Name Server Identifier (RFC5001) */
+          {
+              if (optlen == 0) {
+                  break; /* query: no data */
+              }
+              proto_tree_add_item(rropt_tree, hf_dns_opt_nsid, tvb, cur_offset, optlen, ENC_NA);
+          }
+          break;
+
+          case O_EDNS_EXPIRE: /* EDNS Expire (RFC7314) */
+          {
+              if (optlen == 0) {
+                  break; /* query: no data */
+              }
+              if (optlen != 4) {
+                  expert_add_info(pinfo, rroptlen, &ei_dns_opt_bad_length);
+                  break;
+              }
+              proto_tree_add_item(rropt_tree, hf_dns_opt_edns_expire, tvb, cur_offset, 4, ENC_BIG_ENDIAN);
+          }
+          break;
 
           case O_DAU: /* DNSSEC Algorithm Understood (RFC6975) */
           {
             while (optlen != 0) {
               proto_tree_add_item(rropt_tree, hf_dns_opt_dau, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
               cur_offset += 1;
-              rropt_len  -= 1;
               optlen -= 1;
             }
           }
@@ -3489,7 +3686,6 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
             while (optlen != 0) {
               proto_tree_add_item(rropt_tree, hf_dns_opt_dhu, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
               cur_offset += 1;
-              rropt_len  -= 1;
               optlen -= 1;
             }
           }
@@ -3500,7 +3696,6 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
             while (optlen != 0) {
               proto_tree_add_item(rropt_tree, hf_dns_opt_n3u, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
               cur_offset += 1;
-              rropt_len  -= 1;
               optlen -= 1;
             }
           }
@@ -3514,12 +3709,21 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
           case O_CLIENT_SUBNET:
           {
             uint16_t family;
-            uint16_t addr_len = optlen - 4;
+            uint16_t addr_len;
+            /* Initialize bytes, the largest member; {0} initializes only
+             * the first member (always strictly true, made explicit in C23);
+             * Clang 18, GCC 15 and later no longer clear the rest of the
+             * union, which the address may not fill. */
             union {
               uint32_t addr;
               uint8_t bytes[16];
-            } ip_addr = {0};
+            } ip_addr = {.bytes = {0}};
 
+            if (optlen < 4) {
+              expert_add_info(pinfo, rroptlen, &ei_dns_opt_bad_length);
+              break;
+            }
+            addr_len = optlen - 4;
             proto_tree_add_item_ret_uint16(rropt_tree, hf_dns_opt_client_family, tvb, cur_offset, 2, ENC_BIG_ENDIAN, &family);
             cur_offset += 2;
             proto_tree_add_item(rropt_tree, hf_dns_opt_client_netmask, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
@@ -3557,20 +3761,19 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
           }
               break;
             }
-            cur_offset += (optlen - 4);
-            rropt_len  -= optlen;
           }
           break;
 
           case O_COOKIE:
           {
+            if (optlen < 8) {
+              expert_add_info(pinfo, rroptlen, &ei_dns_opt_bad_length);
+              break;
+            }
             proto_tree_add_item(rropt_tree, hf_dns_opt_cookie_client, tvb, cur_offset, 8, ENC_NA);
             cur_offset += 8;
-            rropt_len  -= 8;
             optlen -= 8;
             proto_tree_add_item(rropt_tree, hf_dns_opt_cookie_server, tvb, cur_offset, optlen, ENC_NA);
-            cur_offset += optlen;
-            rropt_len  -= optlen;
           }
           break;
 
@@ -3579,16 +3782,12 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
             if (optlen == 2) {
               proto_tree_add_item(rropt_tree, hf_dns_opt_edns_tcp_keepalive_timeout, tvb, cur_offset, 2, ENC_BIG_ENDIAN);
             }
-            cur_offset += optlen;
-            rropt_len  -= optlen;
           }
           break;
 
           case O_PADDING:
           {
             proto_tree_add_item(rropt_tree, hf_dns_opt_padding, tvb, cur_offset, optlen, ENC_NA);
-            cur_offset += optlen;
-            rropt_len  -= optlen;
           }
           break;
 
@@ -3597,8 +3796,16 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
             if (optlen) {
               proto_tree_add_item(rropt_tree, hf_dns_opt_chain_fqdn, tvb, cur_offset, optlen, ENC_ASCII);
             }
-            cur_offset += optlen;
-            rropt_len  -= optlen;
+          }
+          break;
+
+          case O_EDNS_KEY_TAG:
+          {
+            while (optlen >= 2) {
+              proto_tree_add_item(rropt_tree, hf_dns_opt_key_tag, tvb, cur_offset, 2, ENC_BIG_ENDIAN);
+              cur_offset += 2;
+              optlen     -= 2;
+            }
           }
           break;
 
@@ -3607,11 +3814,8 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
             if (optlen >= 2) {
               proto_tree_add_item(rropt_tree, hf_dns_opt_ext_error_info_code, tvb, cur_offset, 2, ENC_BIG_ENDIAN);
               cur_offset += 2;
-              rropt_len  -= 2;
               if (optlen > 2) {
                 proto_tree_add_item(rropt_tree, hf_dns_opt_ext_error_extra_text, tvb, cur_offset, optlen - 2, ENC_UTF_8);
-                cur_offset += (optlen - 2);
-                rropt_len  -= (optlen - 2);
               }
             }
           }
@@ -3627,9 +3831,6 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
                                     &dname, &dname_len);
             name_out = format_text(pinfo->pool, dname, dname_len);
             proto_tree_add_string(rropt_tree, hf_dns_opt_agent_domain, tvb, cur_offset, used_bytes, name_out);
-
-            cur_offset += used_bytes;
-            rropt_len  -= used_bytes;
           }
           break;
 
@@ -3639,33 +3840,39 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
             if (optlen >= 2) {
               proto_tree_add_item(rropt_tree, hf_dns_opt_zoneversion_labelcount, tvb, cur_offset, 1, ENC_NA);
               cur_offset += 1;
-              rropt_len  -= 1;
               proto_tree_add_item_ret_uint(rropt_tree, hf_dns_opt_zoneversion_type, tvb, cur_offset, 1, ENC_NA, &type);
               cur_offset += 1;
-              rropt_len  -= 1;
               if (optlen > 2) {
                 switch (type) {
                   case DNS_ZONEVERSION_TYPE_SOA_SERIAL:
                     proto_tree_add_item(rropt_tree, hf_dns_opt_zoneversion_soa, tvb, cur_offset, 4, ENC_BIG_ENDIAN);
-                    cur_offset += 4;
-                    rropt_len  -= 4;
                     break;
                   default:
                     proto_tree_add_item(rropt_tree, hf_dns_opt_zoneversion_version, tvb, cur_offset, optlen - 2, ENC_NA);
-                    cur_offset += (optlen - 2);
-                    rropt_len  -= (optlen - 2);
                 }
               }
             }
           }
           break;
-          default:
+
+          case O_MQTYPE_QUERY: /* Multiple QTYPE Query (RFC10029) */
+          case O_MQTYPE_RESP:  /* Multiple QTYPE Response (RFC10029) */
           {
-            cur_offset += optlen;
-            rropt_len  -= optlen;
+            while (optlen >= 2) {
+              proto_tree_add_item(rropt_tree, hf_dns_opt_mqtype, tvb, cur_offset, 2, ENC_BIG_ENDIAN);
+              cur_offset += 2;
+              optlen     -= 2;
+            }
           }
           break;
+
+          default:
+            break;
         }
+        /* Continue with the next option at the end of this one,
+           whatever the option decoding consumed. */
+        cur_offset = opt_end;
+        rropt_len = rropt_len_end;
       }
     }
     break;
@@ -3679,8 +3886,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
 
       while (rr_len > 1) {
-        afamily = tvb_get_ntohs(tvb, cur_offset);
-        proto_tree_add_item(rr_tree, hf_dns_apl_address_family, tvb, cur_offset, 2, ENC_BIG_ENDIAN);
+        proto_tree_add_item_ret_uint16(rr_tree, hf_dns_apl_address_family, tvb, cur_offset, 2, ENC_BIG_ENDIAN, &afamily);
         cur_offset += 2;
         rr_len     -= 2;
 
@@ -3767,8 +3973,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       cur_offset += 1;
       rr_len     -= 1;
 
-      proto_tree_add_item(rr_tree, hf_dns_ipseckey_gateway_type, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
-      gw_type = tvb_get_uint8(tvb, cur_offset);
+      proto_tree_add_item_ret_uint8(rr_tree, hf_dns_ipseckey_gateway_type, tvb, cur_offset, 1, ENC_BIG_ENDIAN, &gw_type);
       cur_offset += 1;
       rr_len     -= 1;
 
@@ -3914,8 +4119,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       cur_offset += 1;
       rr_len     -= 1;
 
-      proto_tree_add_item(rr_tree, hf_dns_dnskey_algorithm, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
-      algo = tvb_get_uint8(tvb, cur_offset);
+      proto_tree_add_item_ret_uint8(rr_tree, hf_dns_dnskey_algorithm, tvb, cur_offset, 1, ENC_BIG_ENDIAN, &algo);
 
       cur_offset += 1;
       rr_len     -= 1;
@@ -3954,15 +4158,13 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       proto_tree_add_item(rr_tree, hf_dns_nsec3_iterations, tvb, cur_offset, 2, ENC_BIG_ENDIAN);
       cur_offset += 2;
 
-      proto_tree_add_item(rr_tree, hf_dns_nsec3_salt_length, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
-      salt_len = tvb_get_uint8(tvb, cur_offset);
+      proto_tree_add_item_ret_uint8(rr_tree, hf_dns_nsec3_salt_length, tvb, cur_offset, 1, ENC_BIG_ENDIAN, &salt_len);
       cur_offset += 1;
 
       proto_tree_add_item(rr_tree, hf_dns_nsec3_salt_value, tvb, cur_offset, salt_len, ENC_NA);
       cur_offset += salt_len;
 
-      proto_tree_add_item(rr_tree, hf_dns_nsec3_hash_length, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
-      hash_len = tvb_get_uint8(tvb, cur_offset);
+      proto_tree_add_item_ret_uint8(rr_tree, hf_dns_nsec3_hash_length, tvb, cur_offset, 1, ENC_BIG_ENDIAN, &hash_len);
       cur_offset += 1;
 
       /*
@@ -3991,7 +4193,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
 
     case DNS_T_NSEC3PARAM: /* NSEC3PARAM (51) */
     {
-      int salt_len;
+      unsigned salt_len;
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
 
       proto_tree_add_item(rr_tree, hf_dns_nsec3_algo, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
@@ -4003,8 +4205,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       proto_tree_add_item(rr_tree, hf_dns_nsec3_iterations, tvb, cur_offset, 2, ENC_BIG_ENDIAN);
       cur_offset += 2;
 
-      proto_tree_add_item(rr_tree, hf_dns_nsec3_salt_length, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
-      salt_len = tvb_get_uint8(tvb, cur_offset);
+      proto_tree_add_item_ret_uint(rr_tree, hf_dns_nsec3_salt_length, tvb, cur_offset, 1, ENC_BIG_ENDIAN, &salt_len);
       cur_offset +=1;
 
       proto_tree_add_item(rr_tree, hf_dns_nsec3_salt_value, tvb, cur_offset, salt_len, ENC_NA);
@@ -4032,6 +4233,27 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
     }
     break;
 
+    case DNS_T_SMIMEA: /* S/MIME cert association (53) */
+    {
+      int     rr_len = data_len;
+      col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
+
+      proto_tree_add_item(rr_tree, hf_dns_smimea_certificate_usage, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
+      cur_offset ++;
+      rr_len --;
+
+      proto_tree_add_item(rr_tree, hf_dns_smimea_selector, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
+      cur_offset ++;
+      rr_len --;
+
+      proto_tree_add_item(rr_tree, hf_dns_smimea_matching_type, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
+      cur_offset ++;
+      rr_len --;
+
+      proto_tree_add_item(rr_tree, hf_dns_smimea_certificate_association_data, tvb, cur_offset, rr_len, ENC_NA);
+    }
+    break;
+
     case DNS_T_HIP: /* Host Identity Protocol (55) */
     {
       uint8_t       hit_len;
@@ -4042,8 +4264,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
 
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
 
-      hit_len = tvb_get_uint8(tvb, cur_offset);
-      proto_tree_add_item(rr_tree, hf_dns_hip_hit_length, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
+      proto_tree_add_item_ret_uint8(rr_tree, hf_dns_hip_hit_length, tvb, cur_offset, 1, ENC_BIG_ENDIAN, &hit_len);
       cur_offset += 1;
       rr_len     -= 1;
 
@@ -4051,8 +4272,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       cur_offset += 1;
       rr_len     -= 1;
 
-      pk_len = tvb_get_ntohs(tvb, cur_offset);
-      proto_tree_add_item(rr_tree, hf_dns_hip_pk_length, tvb, cur_offset, 2, ENC_BIG_ENDIAN);
+      proto_tree_add_item_ret_uint16(rr_tree, hf_dns_hip_pk_length, tvb, cur_offset, 2, ENC_BIG_ENDIAN, &pk_len);
       cur_offset += 2;
       rr_len     -= 2;
 
@@ -4155,12 +4375,11 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
     {
       int rr_len = data_len;
       int spf_offset;
-      int spf_len;
+      unsigned spf_len;
 
       spf_offset = cur_offset;
-      while (rr_len != 0) {
-        spf_len = tvb_get_uint8(tvb, spf_offset);
-        proto_tree_add_item(rr_tree, hf_dns_spf_length, tvb, spf_offset, 1, ENC_BIG_ENDIAN);
+      while (rr_len > 0) {
+        proto_tree_add_item_ret_uint(rr_tree, hf_dns_spf_length, tvb, spf_offset, 1, ENC_BIG_ENDIAN, &spf_len);
         spf_offset += 1;
         rr_len     -= 1;
         proto_tree_add_item(rr_tree, hf_dns_spf, tvb, spf_offset, spf_len, ENC_ASCII);
@@ -4386,7 +4605,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
 
       target = (const char*)tvb_get_string_enc(pinfo->pool, tvb, cur_offset, target_len, ENC_ASCII|ENC_NA);
 
-      proto_tree_add_string(rr_tree, hf_dns_srv_target, tvb, cur_offset, used_bytes, target);
+      proto_tree_add_string(rr_tree, hf_dns_srv_target, tvb, cur_offset, target_len, target);
 
       col_append_fstr(pinfo->cinfo, COL_INFO, " %u %u %s", priority, weight, target);
       proto_item_append_text(trr,
@@ -4419,11 +4638,11 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
 
       value = format_text(pinfo->pool, value, value_len);
 
-      if (strncmp(tag, "issue", tag_len) == 0) {
+      if (tag_len == strlen("issue") && strncmp(tag, "issue", tag_len) == 0) {
         cur_hf = hf_dns_caa_issue;
-      } else if (strncmp(tag, "issuewild", tag_len) == 0) {
+      } else if (tag_len == strlen("issuewild") && strncmp(tag, "issuewild", tag_len) == 0) {
         cur_hf = hf_dns_caa_issuewild;
-      } else if (strncmp(tag, "iodef", tag_len) == 0) {
+      } else if (tag_len == strlen("iodef") && strncmp(tag, "iodef", tag_len) == 0) {
         cur_hf = hf_dns_caa_iodef;
       } else {
         cur_hf = hf_dns_caa_unknown;
@@ -4485,6 +4704,23 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
     }
     break;
 
+    case DNS_T_RESINFO: /* Resolver Information (261) */
+    {
+      int rr_len = data_len;
+      int resinfo_offset;
+      unsigned resinfo_len;
+
+      resinfo_offset = cur_offset;
+      while (rr_len > 0) {
+        proto_tree_add_item_ret_uint(rr_tree, hf_dns_resinfo_length, tvb, resinfo_offset, 1, ENC_BIG_ENDIAN, &resinfo_len);
+        resinfo_offset += 1;
+        rr_len         -= 1;
+        proto_tree_add_item(rr_tree, hf_dns_resinfo, tvb, resinfo_offset, resinfo_len, ENC_ASCII);
+        resinfo_offset +=  resinfo_len;
+        rr_len         -= resinfo_len;
+      }
+    }
+    break;
 
     case DNS_T_WINS:  /* Microsoft's WINS (65281)*/
     {
@@ -4503,12 +4739,11 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       cur_offset += 4;
       rr_len     -= 4;
 
-      proto_tree_add_item(rr_tree, hf_dns_wins_nb_wins_servers, tvb, cur_offset, 4, ENC_BIG_ENDIAN);
-      nservers = tvb_get_ntohl(tvb, cur_offset);
+      proto_tree_add_item_ret_uint(rr_tree, hf_dns_wins_nb_wins_servers, tvb, cur_offset, 4, ENC_BIG_ENDIAN, &nservers);
       cur_offset += 4;
       rr_len     -= 4;
 
-      while (rr_len != 0 && nservers != 0) {
+      while (rr_len > 0 && nservers != 0) {
         proto_tree_add_item(rr_tree, hf_dns_wins_server, tvb, cur_offset, 4, ENC_BIG_ENDIAN);
 
         cur_offset += 4;
@@ -4631,7 +4866,7 @@ dissect_answer_records(tvbuff_t *tvb, int cur_off, int dns_data_offset,
   qatree = proto_tree_add_subtree(dns_tree, tvb, start_off, -1, ett_dns_ans, &ti, name);
   while (count-- > 0) {
     add_off = dissect_dns_answer(
-      tvb, cur_off, dns_data_offset, qatree, pinfo, is_mdns, answers);
+      tvb, cur_off, dns_data_offset, qatree, pinfo, is_mdns, false, answers);
     cur_off += add_off;
   }
   proto_item_set_len(ti, cur_off - start_off);
@@ -4639,15 +4874,23 @@ dissect_answer_records(tvbuff_t *tvb, int cur_off, int dns_data_offset,
 }
 
 static int
-dissect_dso_data(tvbuff_t *tvb, int offset, packet_info *pinfo _U_, proto_tree *dns_tree)
+dissect_dso_data(tvbuff_t *tvb, int offset, int dns_data_offset, packet_info *pinfo, proto_tree *dns_tree)
 {
-  proto_tree *dso_tree;
-  proto_tree *dso_tlv_tree;
-  proto_item *dso_ti;
-  proto_item *dso_tlv_ti;
-  uint16_t   dso_tlv_length;
-  uint32_t   dso_tlv_type;
-  int        start_offset;
+  proto_tree  *dso_tree;
+  proto_tree  *dso_tlv_tree;
+  proto_item  *dso_ti;
+  proto_item  *dso_tlv_ti;
+  uint16_t    dso_tlv_length;
+  uint32_t    dso_tlv_type;
+  int         start_offset;
+  tvbuff_t    *tlv_tvb;
+  int         tlv_end;
+  wmem_list_t *rr_types;
+  bool        unused;
+
+  if (tvb_reported_length_remaining(tvb, offset) <= 0) {
+    return 0;
+  }
 
   start_offset = offset;
   dso_ti = proto_tree_add_item(dns_tree, hf_dns_dso, tvb, offset, -1, ENC_NA);
@@ -4665,29 +4908,54 @@ dissect_dso_data(tvbuff_t *tvb, int offset, packet_info *pinfo _U_, proto_tree *
     proto_tree_add_item(dso_tlv_tree, hf_dns_dso_tlv_length, tvb, offset, 2, ENC_BIG_ENDIAN);
     offset += 2;
 
+    tlv_end = offset + dso_tlv_length;
+    tlv_tvb = tvb_new_subset_length(tvb, 0, tlv_end);
+
     switch(dso_tlv_type) {
       case DSO_TYPE_KEEPALIVE:
-        proto_tree_add_item(dso_tlv_tree, hf_dns_dso_tlv_keepalive_inactivity, tvb, offset, 4, ENC_BIG_ENDIAN);
+        proto_tree_add_item(dso_tlv_tree, hf_dns_dso_tlv_keepalive_inactivity, tlv_tvb, offset, 4, ENC_BIG_ENDIAN);
         offset += 4;
-        proto_tree_add_item(dso_tlv_tree, hf_dns_dso_tlv_keepalive_interval, tvb, offset, 4, ENC_BIG_ENDIAN);
+        proto_tree_add_item(dso_tlv_tree, hf_dns_dso_tlv_keepalive_interval, tlv_tvb, offset, 4, ENC_BIG_ENDIAN);
         offset += 4;
         break;
       case DSO_TYPE_RETRYDELAY:
-        proto_tree_add_item(dso_tlv_tree, hf_dns_dso_tlv_retrydelay_retrydelay, tvb, offset, 4, ENC_BIG_ENDIAN);
+        proto_tree_add_item(dso_tlv_tree, hf_dns_dso_tlv_retrydelay_retrydelay, tlv_tvb, offset, 4, ENC_BIG_ENDIAN);
         offset += 4;
         break;
       case DSO_TYPE_ENCPAD:
         if (dso_tlv_length > 0) {
-          proto_tree_add_item(dso_tlv_tree, hf_dns_dso_tlv_encpad_padding, tvb, offset, dso_tlv_length, ENC_NA);
+          proto_tree_add_item(dso_tlv_tree, hf_dns_dso_tlv_encpad_padding, tlv_tvb, offset, dso_tlv_length, ENC_NA);
           offset += dso_tlv_length;
         }
+        break;
+      case DSO_TYPE_SUBSCRIBE:
+        offset += dissect_dns_query(tlv_tvb, offset, dns_data_offset, pinfo, dso_tlv_tree, false, &unused);
+        break;
+      case DSO_TYPE_UNSUBSCRIBE:
+        proto_tree_add_item(dso_tlv_tree, hf_dns_dso_tlv_unsubscribe_id, tlv_tvb, offset, 2, ENC_BIG_ENDIAN);
+        offset += 2;
+        break;
+      case DSO_TYPE_PUSH:
+        rr_types = wmem_list_new(pinfo->pool);
+        while (offset < tlv_end) {
+          offset += dissect_dns_answer(tlv_tvb, offset, dns_data_offset, dso_tlv_tree, pinfo, false, false, rr_types);
+        }
+        break;
+      case DSO_TYPE_RECONFIRM:
+        rr_types = wmem_list_new(pinfo->pool);
+        offset += dissect_dns_answer(tlv_tvb, offset, dns_data_offset, dso_tlv_tree, pinfo, false, true, rr_types);
         break;
       default:
         if (dso_tlv_length > 0) {
-          proto_tree_add_item(dso_tlv_tree, hf_dns_dso_tlv_data, tvb, offset, dso_tlv_length, ENC_NA);
+          proto_tree_add_item(dso_tlv_tree, hf_dns_dso_tlv_data, tlv_tvb, offset, dso_tlv_length, ENC_NA);
           offset += dso_tlv_length;
         }
         break;
+    }
+
+    if (offset != tlv_end) {
+      expert_add_info(pinfo, dso_tlv_ti, &ei_dns_dso_tlv_length_mismatch);
+      offset = tlv_end;
     }
   }
 
@@ -4713,14 +4981,19 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
   dns_transaction_t *dns_trans = NULL;
   wmem_tree_key_t    key[3];
   struct DnsTap     *dns_stats;
+  dns_tap_ttls_t    *dns_tap_data;
   wmem_list_t       *rr_types;
   uint16_t           qtype = 0;
   uint16_t           qclass = 0;
   bool               retransmission = false;
   const char        *name;
   int                name_len;
+  unsigned           labels_count;
   nstime_t           delta = NSTIME_INIT_ZERO;
+  bool               qname_is_root = false;
   bool               is_multiple_responds = false;
+  bool               is_dso_unidirectional;
+  const char        *msg_type;
 
   dns_data_offset = offset;
 
@@ -4731,6 +5004,8 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
   flags = tvb_get_ntohs(tvb, offset + DNS_FLAGS);
   opcode = (uint16_t) ((flags & F_OPCODE) >> OPCODE_SHIFT);
   rcode  = (uint16_t)  (flags & F_RCODE);
+  is_dso_unidirectional = (opcode == DNS_OPCODE_DSO && id == 0);
+  msg_type = is_dso_unidirectional ? "unidirectional" : (flags & F_RESPONSE) ? "response" : "query";
 
   col_append_sep_fstr(pinfo->cinfo, COL_INFO, NULL, "%s%s 0x%04x",
                       val_to_str(pinfo->pool, opcode, opcode_vals, "Unknown operation (%u)"),
@@ -4751,13 +5026,13 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 
   if (is_llmnr) {
     ti = proto_tree_add_protocol_format(tree, proto_llmnr, tvb, 0, -1,
-        "Link-local Multicast Name Resolution (%s)", (flags & F_RESPONSE) ? "response" : "query");
+        "Link-local Multicast Name Resolution (%s)", msg_type);
   } else if (is_mdns){
     ti = proto_tree_add_protocol_format(tree, proto_mdns, tvb, 0, -1,
-        "Multicast Domain Name System (%s)", (flags & F_RESPONSE) ? "response" : "query");
+        "Multicast Domain Name System (%s)", msg_type);
   } else {
     ti = proto_tree_add_protocol_format(tree, proto_dns, tvb, 0, -1,
-        "Domain Name System (%s)", (flags & F_RESPONSE) ? "response" : "query");
+        "Domain Name System (%s)", msg_type);
   }
 
   dns_tree = proto_item_add_subtree(ti, ett_dns);
@@ -4797,15 +5072,33 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
   }
 
   /*
-   * DoH: Each DNS query-response pair is mapped into an HTTP exchange.
+   * DoH: Each DNS query-response pair is mapped into an HTTP exchange,
+   * and the DNS ID SHOULD be 0 when the "application/dns-message" media
+   * type is used (i.e., the POST method) for cache reasons. It MAY also
+   * be always 0 when the GET method is used. (See #21384 for example.)
+   * https://www.rfc-editor.org/info/rfc8484/#section-4.1
    * For other transports, just use the DNS transaction ID as usual.
    */
   if (transport == DNS_TRANSPORT_HTTP) {
-    /* For DoH using HTTP/2, use the Stream ID if available. For HTTP/1,
+    /* For DoH using HTTP/[23], use the Stream ID if available. For HTTP/1,
      * hopefully there is no pipelining or the DNS ID is unique enough. */
-    reqresp_id = http2_get_stream_id(pinfo);
-  }
-  if (reqresp_id == 0) {
+    uint64_t *http3_stream_id = http3_get_stream_id(pinfo);
+    if (http3_stream_id) {
+      /* QUIC / HTTP/3 stream IDs are 62-bit in size and assigned sequentially;
+       * assume we're ok casting this to 32-bit. (There's likely other problems
+       * in Wireshark when more than UINT32_MAX streams are used.) Stream 0
+       * is a normal and commonly used stream ID in HTTP/3.  */
+      reqresp_id = (uint32_t)*http3_stream_id;
+    } else {
+      /* In HTTP/2, stream ID 0 is a special control message only stream that
+       * doesn't carry DATA frames, so we assume it means failure, not the
+       * control stream, when http2_get_stream_id returns it. */
+      reqresp_id = http2_get_stream_id(pinfo);
+      if (reqresp_id == 0) {
+        reqresp_id = id;
+      }
+    }
+  } else {
     reqresp_id = id;
   }
 
@@ -4829,7 +5122,7 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
   key[2].length = 0;
   key[2].key = NULL;
 
-  if (!pinfo->flags.in_error_pkt) {
+  if (!pinfo->flags.in_error_pkt && !is_dso_unidirectional) {
     if (!pinfo->fd->visited) {
       if (!(flags&F_RESPONSE)) {
         /* This is a request */
@@ -4917,8 +5210,11 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
                 val_to_str_const(rcode, rcode_vals, "Unknown error"));
   }
   field_tree = proto_item_add_subtree(tf, ett_dns_flags);
-  proto_tree_add_item(field_tree, hf_dns_flags_response,
+  ti = proto_tree_add_item(field_tree, hf_dns_flags_response,
                 tvb, offset + DNS_FLAGS, 2, ENC_BIG_ENDIAN);
+  if (is_dso_unidirectional && (flags & F_RESPONSE)) {
+    expert_add_info(pinfo, ti, &ei_dns_dso_unidirectional_response);
+  }
   proto_tree_add_item(field_tree, hf_dns_flags_opcode,
                 tvb, offset + DNS_FLAGS, 2, ENC_BIG_ENDIAN);
   if (is_llmnr) {
@@ -5000,23 +5296,29 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
   if (opcode == DNS_OPCODE_DSO && quest == 0 && ans == 0 && auth == 0 && add == 0) {
     /* DSO messages differs somewhat from the traditional DNS message format.
        the four count fields (QDCOUNT, ANCOUNT, NSCOUNT, ARCOUNT) are set to zero */
-      cur_off += dissect_dso_data(tvb, cur_off, pinfo, dns_tree);
+      p_dns_qr_r_rx_ttls = NULL;
+      p_dns_qr_r_rx_ttl_index = NULL;
+      cur_off += dissect_dso_data(tvb, cur_off, dns_data_offset, pinfo, dns_tree);
   }
 
   rr_types = wmem_list_new(pinfo->pool);
+  dns_tap_data = wmem_new0(pinfo->pool, dns_tap_ttls_t);
+  p_dns_qr_r_rx_ttls = NULL;
+  p_dns_qr_r_rx_ttl_index = NULL;
 
   if (quest > 0) {
     /* If this is a response, don't add information about the queries
        to the summary, just add information about the answers. */
     cur_off += dissect_query_records(tvb, cur_off, dns_data_offset, quest, pinfo,
                                      dns_tree, isupdate, is_mdns, &is_multiple_responds);
-    dns_trans->multiple_responds = is_multiple_responds;
+    if (!PINFO_FD_VISITED(pinfo) && !(flags & F_RESPONSE)) {
+      dns_trans->multiple_responds = is_multiple_responds;
+    }
   }
 
   if (ans > 0) {
     // set answer array and its index
-    p_dns_qr_r_rx_ttls = dns_qr_r_ra_ttls;
-    p_dns_qr_r_rx_ttl_index = &dns_qr_r_ra_ttl_index;
+    dns_set_ttl_array(pinfo, dns_tap_data, TTL_ARRAY_ANSWER, ans);
     /* If this is a request, don't add information about the answers
        to the summary, just add information about the queries. */
     cur_off += dissect_answer_records(tvb, cur_off, dns_data_offset, ans,
@@ -5029,8 +5331,7 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
      additional records, to the summary. */
   if (auth > 0) {
     // set authority array and its index
-    p_dns_qr_r_rx_ttls = dns_qr_r_ru_ttls;
-    p_dns_qr_r_rx_ttl_index = &dns_qr_r_ru_ttl_index;
+    dns_set_ttl_array(pinfo, dns_tap_data, TTL_ARRAY_AUTHORITY, auth);
     cur_off += dissect_answer_records(tvb, cur_off, dns_data_offset, auth, dns_tree,
                                       (isupdate ? "Updates" :
                                        "Authoritative nameservers"),
@@ -5039,15 +5340,15 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 
   if (add > 0) {
     // set additional array and its index
-    p_dns_qr_r_rx_ttls = dns_qr_r_rd_ttls;
-    p_dns_qr_r_rx_ttl_index = &dns_qr_r_rd_ttl_index;
+    dns_set_ttl_array(pinfo, dns_tap_data, TTL_ARRAY_ADDITIONAL, add);
     cur_off += dissect_answer_records(tvb, cur_off, dns_data_offset, add, dns_tree, "Additional records",
                                       pinfo, is_mdns, rr_types);
   }
   col_set_fence(pinfo->cinfo, COL_INFO);
 
-  /* print state tracking in the tree */
-  if (!(flags&F_RESPONSE)) {
+  if (is_dso_unidirectional) {
+    /* This is a DSO unidirectional */
+  } else if (!(flags&F_RESPONSE)) {
     proto_item *it;
     /* This is a request */
     if ((retransmission) && (dns_trans->req_frame) && (!pinfo->flags.in_error_pkt)) {
@@ -5062,7 +5363,7 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 
       it=proto_tree_add_uint(dns_tree, hf_dns_response_in, tvb, 0, 0, dns_trans->rep_frame);
       proto_item_set_generated(it);
-    } else if PINFO_FD_VISITED(pinfo) {
+    } else if (PINFO_FD_VISITED(pinfo)) {
       expert_add_info(pinfo, transaction_item, &ei_dns_response_missing);
     }
   } else {
@@ -5120,12 +5421,13 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
   } else if (is_llmnr) {
     /* TODO */
   } else {
-    dns_stats = wmem_new0(pinfo->pool, struct DnsTap);
+    dns_stats = &dns_tap_data->tap;
     dns_stats->packet_rcode = rcode;
     dns_stats->packet_opcode = opcode;
     dns_stats->packet_qr = flags >> 15;
+    dns_stats->flags = flags;
     if (quest > 0) {
-      get_dns_name_type_class(pinfo->pool, tvb, offset + DNS_HDRLEN, dns_data_offset, &name, &name_len, &qtype, &qclass);
+      get_dns_name_type_class(pinfo->pool, tvb, offset + DNS_HDRLEN, dns_data_offset, &name, &name_len, &labels_count, &qtype, &qclass, &qname_is_root);
       dns_stats->packet_qtype = qtype;
       dns_stats->packet_qclass = qclass;
     }
@@ -5135,8 +5437,9 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     dns_stats->nauthorities = auth;
     dns_stats->nadditionals = add;
     if (quest > 0) {
-      dns_stats->qname_len = name_len;
-      dns_stats->qname_labels = qname_labels_count(name, name_len);
+      /* The root name has no labels; name is only the "<Root>" placeholder */
+      dns_stats->qname_len = qname_is_root ? 0 : name_len;
+      dns_stats->qname_labels = qname_is_root ? 0 : labels_count;
       dns_stats->qname = format_text(pinfo->pool, name, name_len);
       // split into host and domain
       qname_host_and_domain(dns_stats->qname, name_len, dns_stats->qhost, dns_stats->qdomain);
@@ -5167,10 +5470,6 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     else {
       ws_label_strcpy(dns_stats->source, sizeof(dns_stats->source), 0, (const uint8_t*)"n/a", 0);
     }
-    // resetting to zero for the next response
-    dns_qr_r_ra_ttl_index = 0;
-    dns_qr_r_ru_ttl_index = 0;
-    dns_qr_r_rd_ttl_index = 0;
     tap_queue_packet(dns_tap, pinfo, dns_stats);
   }
 }
@@ -5347,27 +5646,27 @@ static void dns_stats_tree_init(stats_tree* st)
   st_node_packet_qclasses = stats_tree_create_pivot(st, st_str_packet_qclasses, 0);
   st_node_packet_rcodes = stats_tree_create_pivot(st, st_str_packet_rcodes, 0);
   st_node_packet_opcodes = stats_tree_create_pivot(st, st_str_packet_opcodes, 0);
-  st_node_packets_avg_size = stats_tree_create_node(st, st_str_packets_avg_size, 0, STAT_DT_INT, false);
+  /* st_node_packets_avg_size = */ stats_tree_create_node(st, st_str_packets_avg_size, 0, STAT_DT_INT, false);
   st_node_query_stats = stats_tree_create_node(st, st_str_query_stats, 0, STAT_DT_INT, true);
-  st_node_query_qname_len = stats_tree_create_node(st, st_str_query_qname_len, st_node_query_stats, STAT_DT_INT, false);
+  /* st_node_query_qname_len = */ stats_tree_create_node(st, st_str_query_qname_len, st_node_query_stats, STAT_DT_INT, false);
   st_node_query_domains = stats_tree_create_node(st, st_str_query_domains, st_node_query_stats, STAT_DT_INT, true);
-  st_node_query_domains_l1 = stats_tree_create_node(st, st_str_query_domains_l1, st_node_query_domains, STAT_DT_INT, false);
-  st_node_query_domains_l2 = stats_tree_create_node(st, st_str_query_domains_l2, st_node_query_domains, STAT_DT_INT, false);
-  st_node_query_domains_l3 = stats_tree_create_node(st, st_str_query_domains_l3, st_node_query_domains, STAT_DT_INT, false);
-  st_node_query_domains_lmore = stats_tree_create_node(st, st_str_query_domains_lmore, st_node_query_domains, STAT_DT_INT, false);
+  /* st_node_query_domains_l1 = */ stats_tree_create_node(st, st_str_query_domains_l1, st_node_query_domains, STAT_DT_INT, false);
+  /* st_node_query_domains_l2 = */ stats_tree_create_node(st, st_str_query_domains_l2, st_node_query_domains, STAT_DT_INT, false);
+  /* st_node_query_domains_l3 = */ stats_tree_create_node(st, st_str_query_domains_l3, st_node_query_domains, STAT_DT_INT, false);
+  /* st_node_query_domains_lmore = */ stats_tree_create_node(st, st_str_query_domains_lmore, st_node_query_domains, STAT_DT_INT, false);
   st_node_response_stats = stats_tree_create_node(st, st_str_response_stats, 0, STAT_DT_INT, true);
-  st_node_response_nquestions = stats_tree_create_node(st, st_str_response_nquestions,
+  /* st_node_response_nquestions = */ stats_tree_create_node(st, st_str_response_nquestions,
     st_node_response_stats, STAT_DT_INT, false);
-  st_node_response_nanswers = stats_tree_create_node(st, st_str_response_nanswers,
+  /* st_node_response_nanswers = */ stats_tree_create_node(st, st_str_response_nanswers,
     st_node_response_stats, STAT_DT_INT, false);
-  st_node_response_nauthorities = stats_tree_create_node(st, st_str_response_nauthorities,
+  /* st_node_response_nauthorities = */ stats_tree_create_node(st, st_str_response_nauthorities,
     st_node_response_stats, STAT_DT_INT, false);
-  st_node_response_nadditionals = stats_tree_create_node(st, st_str_response_nadditionals,
+  /* st_node_response_nadditionals = */ stats_tree_create_node(st, st_str_response_nadditionals,
     st_node_response_stats, STAT_DT_INT, false);
   st_node_service_stats = stats_tree_create_node(st, st_str_service_stats, 0, STAT_DT_INT, true);
-  st_node_service_unsolicited = stats_tree_create_node(st, st_str_service_unsolicited, st_node_service_stats, STAT_DT_INT, false);
-  st_node_service_retransmission = stats_tree_create_node(st, st_str_service_retransmission, st_node_service_stats, STAT_DT_INT, false);
-  st_node_service_rrt = stats_tree_create_node(st, st_str_service_rrt, st_node_service_stats, STAT_DT_FLOAT, false);
+  /* st_node_service_unsolicited = */ stats_tree_create_node(st, st_str_service_unsolicited, st_node_service_stats, STAT_DT_INT, false);
+  /* st_node_service_retransmission = */ stats_tree_create_node(st, st_str_service_retransmission, st_node_service_stats, STAT_DT_INT, false);
+  /* st_node_service_rrt = */ stats_tree_create_node(st, st_str_service_rrt, st_node_service_stats, STAT_DT_FLOAT, false);
 }
 
 static tap_packet_status dns_stats_tree_packet(stats_tree* st, packet_info* pinfo _U_, epan_dissect_t* edt _U_, const void* p, tap_flags_t flags _U_)
@@ -5394,6 +5693,9 @@ static tap_packet_status dns_stats_tree_packet(stats_tree* st, packet_info* pinf
   if (pi->packet_qr == 0) {
     avg_stat_node_add_value_int(st, st_str_query_qname_len, 0, false, pi->qname_len);
     switch(pi->qname_labels) {
+      case 0:
+        /* the root name or no question */
+        break;
       case 1:
         tick_stat_node(st, st_str_query_domains_l1, 0, false);
         break;
@@ -5423,18 +5725,10 @@ static tap_packet_status dns_stats_tree_packet(stats_tree* st, packet_info* pinf
     if (pi->unsolicited) {
       tick_stat_node(st, st_str_service_unsolicited, 0, false);
     } else {
-        avg_stat_node_add_value_int(st, st_str_response_nquestions, 0, false, pi->nquestions);
-        avg_stat_node_add_value_int(st, st_str_response_nanswers, 0, false, pi->nanswers);
-        avg_stat_node_add_value_int(st, st_str_response_nauthorities, 0, false, pi->nauthorities);
-        avg_stat_node_add_value_int(st, st_str_response_nadditionals, 0, false, pi->nadditionals);
-        if (pi->unsolicited) {
-          tick_stat_node(st, st_str_service_unsolicited, 0, false);
-        } else {
-          if (pi->retransmission)
-            tick_stat_node(st, st_str_service_retransmission, 0, false);
-          else
-            avg_stat_node_add_value_float(st, st_str_service_rrt, 0, false, (float)(pi->rrt.secs*1000. + pi->rrt.nsecs/1000000.0));
-        }
+      if (pi->retransmission)
+        tick_stat_node(st, st_str_service_retransmission, 0, false);
+      else
+        avg_stat_node_add_value_float(st, st_str_service_rrt, 0, false, (float)(pi->rrt.secs*1000. + pi->rrt.nsecs/1000000.0));
     }
   }
   return TAP_PACKET_REDRAW;
@@ -5495,7 +5789,7 @@ static void dns_qr_stats_tree_init(stats_tree* st)
 
       // qs_a = Answered (ms)
       if (dns_qr_qs_a_statistics_enabled) {
-        st_node_qr_qs_a_packets = stats_tree_create_node(st, st_str_qr_qs_a_packets, st_node_qr_qs_packets, STAT_DT_FLOAT, true);
+        /* st_node_qr_qs_a_packets = */ stats_tree_create_node(st, st_str_qr_qs_a_packets, st_node_qr_qs_packets, STAT_DT_FLOAT, true);
       }
 
       // qs_u = Unanswered
@@ -5555,7 +5849,7 @@ static void dns_qr_stats_tree_init(stats_tree* st)
 
       // rs_a = Answered (ms)
       if (dns_qr_rs_a_statistics_enabled) {
-        st_node_qr_rs_a_packets = stats_tree_create_node(st, st_str_qr_rs_a_packets, st_node_qr_rs_packets, STAT_DT_FLOAT, true);
+        /* st_node_qr_rs_a_packets = */ stats_tree_create_node(st, st_str_qr_rs_a_packets, st_node_qr_rs_packets, STAT_DT_FLOAT, true);
       }
 
       // rs_n = Unsolicited
@@ -5604,6 +5898,7 @@ static tap_packet_status dns_qr_stats_tree_packet(stats_tree* st, packet_info* p
   char buf[256];
   static int st_node = 1;
   const struct DnsTap* pi = (const struct DnsTap*)p;
+  const dns_tap_ttls_t* pt = (const dns_tap_ttls_t*)p;
 
   // t  = Total
   if (dns_qr_t_statistics_enabled) {
@@ -5672,8 +5967,8 @@ static tap_packet_status dns_qr_stats_tree_packet(stats_tree* st, packet_info* p
       }
     }
 
-    // ql = Query-Label
-    if (dns_qr_ql_statistics_enabled) {
+    // ql = Query-Label (not for the root name or a message without a question)
+    if (dns_qr_ql_statistics_enabled && pi->qname_labels > 0) {
       ws_debug("ql = Query-Label\n");
       tick_stat_node(st, st_str_qr_ql_packets, st_node_qr_q_packets, true);
       switch (pi->qname_labels) {
@@ -6199,32 +6494,29 @@ static tap_packet_status dns_qr_stats_tree_packet(stats_tree* st, packet_info* p
       // rt_a = Answers
       if (dns_qr_rt_a_statistics_enabled) {
         ws_debug("rt_a = Response-TTL_Answers\n");
-        unsigned ui_limit = pi->nanswers;
-        if (ui_limit > TTL_MAXIMUM_ELEMENTS) { // limit check to avoid overflow
-          ws_debug("rt_a = Response-TTL_Answers (answers(%u) > (%u)TTL_MAXIMUM_ELEMENTS) (iterating up to TTL_MAXIMUM_ELEMENTS)\n", ui_limit, TTL_MAXIMUM_ELEMENTS);
-          ui_limit = TTL_MAXIMUM_ELEMENTS;
-        }
+        // only the ttls stored while dissecting this PDU are valid
+        unsigned ui_limit = pt->ttls[0] ? pt->ttl_count[0] : 0;
         for (unsigned ui = 0; ui < ui_limit; ui++) {
           tick_stat_node(st, st_str_qr_rt_a_packets, st_node_qr_rt_packets, true);
-          if (dns_qr_r_ra_ttls[ui] == 0) {
+          if (pt->ttls[0][ui] == 0) {
             st_node = tick_stat_node(st, "zero", st_node_qr_rt_a_packets, true);
           }
-          else if (dns_qr_r_ra_ttls[ui] <= 60) {
+          else if (pt->ttls[0][ui] <= 60) {
             st_node = tick_stat_node(st, "<= minute", st_node_qr_rt_a_packets, true);
           }
-          else if (dns_qr_r_ra_ttls[ui] <= 3600) {
+          else if (pt->ttls[0][ui] <= 3600) {
             st_node = tick_stat_node(st, "<= hour", st_node_qr_rt_a_packets, true);
           }
-          else if (dns_qr_r_ra_ttls[ui] <= 86400) {
+          else if (pt->ttls[0][ui] <= 86400) {
             st_node = tick_stat_node(st, "<= day", st_node_qr_rt_a_packets, true);
           }
-          else if (dns_qr_r_ra_ttls[ui] <= 604800) {
+          else if (pt->ttls[0][ui] <= 604800) {
             st_node = tick_stat_node(st, "<= week", st_node_qr_rt_a_packets, true);
           }
-          else if (dns_qr_r_ra_ttls[ui] <= 2628000) {
+          else if (pt->ttls[0][ui] <= 2628000) {
             st_node = tick_stat_node(st, "<= month", st_node_qr_rt_a_packets, true);
           }
-          else if (dns_qr_r_ra_ttls[ui] <= 31536000) {
+          else if (pt->ttls[0][ui] <= 31536000) {
             st_node = tick_stat_node(st, "<= year", st_node_qr_rt_a_packets, true);
           }
           else {
@@ -6239,32 +6531,29 @@ static tap_packet_status dns_qr_stats_tree_packet(stats_tree* st, packet_info* p
       // rt_u = aUthority
       if (dns_qr_rt_u_statistics_enabled) {
         ws_debug("rt_u = Response-TTL_aUthority\n");
-        unsigned ui_limit = pi->nauthorities;
-        if (ui_limit > TTL_MAXIMUM_ELEMENTS) { // limit check to avoid overflow
-          ws_debug("rt_a = Response-TTL_Answers (authorities(%u) > (%u)TTL_MAXIMUM_ELEMENTS) (iterating up to TTL_MAXIMUM_ELEMENTS)\n", ui_limit, TTL_MAXIMUM_ELEMENTS);
-          ui_limit = TTL_MAXIMUM_ELEMENTS;
-        }
+        // only the ttls stored while dissecting this PDU are valid
+        unsigned ui_limit = pt->ttls[1] ? pt->ttl_count[1] : 0;
         for (unsigned ui = 0; ui < ui_limit; ui++) {
           tick_stat_node(st, st_str_qr_rt_u_packets, st_node_qr_rt_packets, true);
-          if (dns_qr_r_ru_ttls[ui] == 0) {
+          if (pt->ttls[1][ui] == 0) {
             st_node = tick_stat_node(st, "zero", st_node_qr_rt_u_packets, true);
           }
-          else if (dns_qr_r_ru_ttls[ui] <= 60) {
+          else if (pt->ttls[1][ui] <= 60) {
             st_node = tick_stat_node(st, "<= minute", st_node_qr_rt_u_packets, true);
           }
-          else if (dns_qr_r_ru_ttls[ui] <= 3600) {
+          else if (pt->ttls[1][ui] <= 3600) {
             st_node = tick_stat_node(st, "<= hour", st_node_qr_rt_u_packets, true);
           }
-          else if (dns_qr_r_ru_ttls[ui] <= 86400) {
+          else if (pt->ttls[1][ui] <= 86400) {
             st_node = tick_stat_node(st, "<= day", st_node_qr_rt_u_packets, true);
           }
-          else if (dns_qr_r_ru_ttls[ui] <= 604800) {
+          else if (pt->ttls[1][ui] <= 604800) {
             st_node = tick_stat_node(st, "<= week", st_node_qr_rt_u_packets, true);
           }
-          else if (dns_qr_r_ru_ttls[ui] <= 2628000) {
+          else if (pt->ttls[1][ui] <= 2628000) {
             st_node = tick_stat_node(st, "<= month", st_node_qr_rt_u_packets, true);
           }
-          else if (dns_qr_r_ru_ttls[ui] <= 31536000) {
+          else if (pt->ttls[1][ui] <= 31536000) {
             st_node = tick_stat_node(st, "<= year", st_node_qr_rt_u_packets, true);
           }
           else {
@@ -6279,32 +6568,29 @@ static tap_packet_status dns_qr_stats_tree_packet(stats_tree* st, packet_info* p
       // rt_d = aDditional
       if (dns_qr_rt_d_statistics_enabled) {
         ws_debug("rt_d = Response-TTL_aDditional\n");
-        unsigned ui_limit = pi->nadditionals;
-        if (ui_limit > TTL_MAXIMUM_ELEMENTS) { // limit check to avoid overflow
-          ws_debug("rt_a = Response-TTL_Answers (additionals(%u) > (%u)TTL_MAXIMUM_ELEMENTS) (iterating up to TTL_MAXIMUM_ELEMENTS)\n", ui_limit, TTL_MAXIMUM_ELEMENTS);
-          ui_limit = TTL_MAXIMUM_ELEMENTS;
-        }
+        // only the ttls stored while dissecting this PDU are valid
+        unsigned ui_limit = pt->ttls[2] ? pt->ttl_count[2] : 0;
         for (unsigned ui = 0; ui < ui_limit; ui++) {
           tick_stat_node(st, st_str_qr_rt_d_packets, st_node_qr_rt_packets, true);
-          if (dns_qr_r_rd_ttls[ui] == 0) {
+          if (pt->ttls[2][ui] == 0) {
             st_node = tick_stat_node(st, "zero", st_node_qr_rt_d_packets, true);
           }
-          else if (dns_qr_r_rd_ttls[ui] <= 60) {
+          else if (pt->ttls[2][ui] <= 60) {
             st_node = tick_stat_node(st, "<= minute", st_node_qr_rt_d_packets, true);
           }
-          else if (dns_qr_r_rd_ttls[ui] <= 3600) {
+          else if (pt->ttls[2][ui] <= 3600) {
             st_node = tick_stat_node(st, "<= hour", st_node_qr_rt_d_packets, true);
           }
-          else if (dns_qr_r_rd_ttls[ui] <= 86400) {
+          else if (pt->ttls[2][ui] <= 86400) {
             st_node = tick_stat_node(st, "<= day", st_node_qr_rt_d_packets, true);
           }
-          else if (dns_qr_r_rd_ttls[ui] <= 604800) {
+          else if (pt->ttls[2][ui] <= 604800) {
             st_node = tick_stat_node(st, "<= week", st_node_qr_rt_d_packets, true);
           }
-          else if (dns_qr_r_rd_ttls[ui] <= 2628000) {
+          else if (pt->ttls[2][ui] <= 2628000) {
             st_node = tick_stat_node(st, "<= month", st_node_qr_rt_d_packets, true);
           }
-          else if (dns_qr_r_rd_ttls[ui] <= 31536000) {
+          else if (pt->ttls[2][ui] <= 31536000) {
             st_node = tick_stat_node(st, "<= year", st_node_qr_rt_d_packets, true);
           }
           else {
@@ -6516,9 +6802,14 @@ proto_register_dns(void)
         FT_BOOLEAN, 16, TFS(&tfs_dns_rr_z_do), 0x8000,
         "DNSSEC OK", HFILL }},
 
+    { &hf_dns_rr_z_co,
+      { "CO bit", "dns.resp.z.co",
+        FT_BOOLEAN, 16, TFS(&tfs_dns_rr_z_co), 0x4000,
+        "Compact Answers OK", HFILL }},
+
     { &hf_dns_rr_z_reserved,
       { "Reserved", "dns.resp.z.reserved",
-        FT_UINT16, BASE_HEX, NULL, 0x7FFF,
+        FT_UINT16, BASE_HEX, NULL, 0x3FFF,
         NULL, HFILL }},
 
     { &hf_dns_srv_instance,
@@ -6911,6 +7202,16 @@ proto_register_dns(void)
         FT_STRING, BASE_NONE, NULL, 0x0,
         "DoH URI template", HFILL}},
 
+    { &hf_svc_param_docpath_length,
+      { "DoC path segment length", "svc_params.docpath.length",
+        FT_UINT8, BASE_DEC, NULL, 0x0,
+        NULL, HFILL }},
+
+    { &hf_svc_param_docpath,
+      { "DoC path segment", "svc_params.docpath",
+        FT_STRING, BASE_NONE, NULL, 0x0,
+        "DNS over CoAP path segment (RFC9953)", HFILL }},
+
     { &hf_svc_param_odohconfig,
       { "ODoHConfig", "svc_params.odohconfig",
         FT_BYTES, BASE_NONE, NULL, 0x0,
@@ -6945,6 +7246,16 @@ proto_register_dns(void)
       { "SPF", "dns.spf",
         FT_STRING, BASE_NONE, NULL, 0x0,
         NULL, HFILL }},
+
+    { &hf_dns_resinfo_length,
+      { "RESINFO Length", "dns.resinfo.length",
+        FT_UINT8, BASE_DEC, NULL, 0x0,
+        NULL, HFILL }},
+
+    { &hf_dns_resinfo,
+      { "RESINFO", "dns.resinfo",
+        FT_STRING, BASE_NONE, NULL, 0x0,
+        "Resolver Information (RFC9606)", HFILL }},
 
     { &hf_dns_ilnp_nodeid_preference,
       { "Preference", "dns.ilnp.nid.preference",
@@ -7521,6 +7832,61 @@ proto_register_dns(void)
         FT_BYTES, BASE_NONE, NULL, 0x0,
         NULL, HFILL }},
 
+    { &hf_dns_opt_mqtype,
+      { "QTYPE", "dns.opt.mqtype",
+        FT_UINT16, BASE_DEC|BASE_EXT_STRING, &dns_types_vals_ext, 0x0,
+        "Additional QTYPE (RFC10029)", HFILL }},
+
+    { &hf_dns_opt_key_tag,
+      { "Key Tag", "dns.opt.key_tag",
+        FT_UINT16, BASE_DEC, NULL, 0x0,
+        "DNSSEC Trust Anchor Key Tag (RFC8145)", HFILL }},
+
+    { &hf_dns_opt_ul_lease,
+      { "Lease", "dns.opt.ul.lease",
+        FT_UINT32, BASE_DEC|BASE_UNIT_STRING, UNS(&units_seconds), 0x0,
+        "Lease duration in seconds (RFC9664)", HFILL }},
+
+    { &hf_dns_opt_ul_key_lease,
+      { "Key Lease", "dns.opt.ul.key_lease",
+        FT_UINT32, BASE_DEC|BASE_UNIT_STRING, UNS(&units_seconds), 0x0,
+        "KEY RR lease duration in seconds (RFC9664)", HFILL }},
+
+    { &hf_dns_opt_nsid,
+      { "NSID", "dns.opt.nsid",
+        FT_BYTES, BASE_NONE, NULL, 0x0,
+        "Name Server Identifier (RFC5001)", HFILL }},
+
+    { &hf_dns_opt_edns_expire,
+      { "Expire", "dns.opt.edns_expire",
+        FT_UINT32, BASE_DEC|BASE_UNIT_STRING, UNS(&units_seconds), 0x0,
+        "Zone expire time in seconds (RFC7314)", HFILL }},
+
+    { &hf_dns_opt_llq_version,
+      { "LLQ Version", "dns.opt.llq.version",
+        FT_UINT16, BASE_DEC, NULL, 0x0,
+        "LLQ protocol version (RFC8764)", HFILL }},
+
+    { &hf_dns_opt_llq_opcode,
+      { "LLQ Opcode", "dns.opt.llq.opcode",
+        FT_UINT16, BASE_DEC, NULL, 0x0,
+        "LLQ operation code (RFC8764)", HFILL }},
+
+    { &hf_dns_opt_llq_error,
+      { "LLQ Error", "dns.opt.llq.error",
+        FT_UINT16, BASE_DEC, NULL, 0x0,
+        "LLQ error code (RFC8764)", HFILL }},
+
+    { &hf_dns_opt_llq_id,
+      { "LLQ ID", "dns.opt.llq.id",
+        FT_UINT64, BASE_HEX, NULL, 0x0,
+        "LLQ identifier (RFC8764)", HFILL }},
+
+    { &hf_dns_opt_llq_lease,
+      { "LLQ Lease", "dns.opt.llq.lease",
+        FT_UINT32, BASE_DEC|BASE_UNIT_STRING, UNS(&units_seconds), 0x0,
+        "LLQ lease lifetime in seconds (RFC8764)", HFILL }},
+
     { &hf_dns_count_questions,
       { "Questions", "dns.count.queries",
         FT_UINT16, BASE_DEC, NULL, 0x0,
@@ -7610,6 +7976,26 @@ proto_register_dns(void)
       { "Certificate Association Data", "dns.tlsa.certificate_association_data",
         FT_BYTES, BASE_NONE, NULL, 0,
         "The data refers to the certificate in the association", HFILL }},
+
+    { &hf_dns_smimea_certificate_usage,
+      { "Certificate Usage", "dns.smimea.certificate_usage",
+        FT_UINT8, BASE_DEC, VALS(tlsa_certificate_usage_vals), 0,
+        NULL, HFILL }},
+
+    { &hf_dns_smimea_selector,
+      { "Selector", "dns.smimea.selector",
+        FT_UINT8, BASE_DEC, VALS(tlsa_selector_vals), 0,
+        NULL, HFILL }},
+
+    { &hf_dns_smimea_matching_type,
+      { "Matching Type", "dns.smimea.matching_type",
+        FT_UINT8, BASE_DEC, VALS(tlsa_matching_type_vals), 0,
+        NULL, HFILL }},
+
+    { &hf_dns_smimea_certificate_association_data,
+      { "Certificate Association Data", "dns.smimea.certificate_association_data",
+        FT_BYTES, BASE_NONE, NULL, 0,
+        NULL, HFILL }},
 
     { &hf_dns_tsig_algorithm_name,
       { "Algorithm Name", "dns.tsig.algorithm_name",
@@ -8073,6 +8459,10 @@ proto_register_dns(void)
       { "Padding", "dns.dso.tlv.encpad.padding",
         FT_BYTES, BASE_NONE, NULL, 0x0,
         NULL, HFILL }},
+    { &hf_dns_dso_tlv_unsubscribe_id,
+      { "Subscribe Message ID", "dns.dso.tlv.unsubscribe.id",
+        FT_UINT16, BASE_HEX, NULL, 0x0,
+        NULL, HFILL }},
 
     { &hf_dns_dnscrypt,
       { "DNSCrypt", "dns.dnscrypt",
@@ -8111,6 +8501,7 @@ proto_register_dns(void)
 
   static ei_register_info ei[] = {
     { &ei_dns_a_class_undecoded, { "dns.a.class.undecoded", PI_UNDECODED, PI_NOTE, "Undecoded class", EXPFILL }},
+    { &ei_dns_a6_prefix_len, { "dns.a6.prefix_len.invalid", PI_MALFORMED, PI_ERROR, "Invalid A6 prefix length", EXPFILL }},
     { &ei_dns_opt_bad_length, { "dns.rr.opt.bad_length", PI_MALFORMED, PI_ERROR, "Length too long for any type of IP address.", EXPFILL }},
     { &ei_dns_undecoded_option, { "dns.undecoded.type", PI_UNDECODED, PI_NOTE, "Undecoded option", EXPFILL }},
     { &ei_dns_depr_opc, { "dns.depr.opc", PI_PROTOCOL, PI_WARN, "Deprecated opcode", EXPFILL }},
@@ -8129,6 +8520,8 @@ proto_register_dns(void)
     { &ei_dns_svcb_param_mandatory_duplicate, { "dns.svcb.param.mandatory.duplicate_key", PI_MALFORMED, PI_WARN, "Duplicate key in mandatory list", EXPFILL }},
     { &ei_dns_svcb_param_mandatory_missing, { "dns.svcb.param.mandatory.missing_key", PI_MALFORMED, PI_WARN, "mandatory references missing SvcParam key", EXPFILL }},
     { &ei_dns_svcb_param_noalpn_missing_alpn, { "dns.svcb.param.no_default_alpn_missing_alpn", PI_MALFORMED, PI_WARN, "no-default-alpn present without alpn", EXPFILL }},
+    { &ei_dns_dso_tlv_length_mismatch, { "dns.dso.tlv.length_mismatch", PI_MALFORMED, PI_ERROR, "DSO TLV length does not match its content", EXPFILL }},
+    { &ei_dns_dso_unidirectional_response, { "dns.dso.unidirectional_response", PI_PROTOCOL, PI_WARN, "DSO message with MESSAGE ID 0 must not be a response (QR=1)", EXPFILL }},
   };
 
   static int *ett[] = {

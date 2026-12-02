@@ -17,6 +17,21 @@
 #include <QStyledItemDelegate>
 
 class QPainter;
+class PinnedColumnView;
+class PinnedRowView;
+
+/**
+ * @brief The option.widget passed to paint(), resolved to its concrete
+ * overlay type (if any) once per paint() call and threaded through to the
+ * background-drawing helpers below, rather than each helper independently
+ * re-running its own qobject_cast chain against option.widget.
+ */
+struct OverlayWidget {
+    const PinnedColumnView *column_view = nullptr;
+    const PinnedRowView *row_view = nullptr;
+
+    static OverlayWidget resolve(const QWidget *widget);
+};
 
 /**
  * @brief A delegate for rendering multi-colored packet items in a view.
@@ -30,6 +45,19 @@ public:
      * @param parent The parent widget, defaults to 0.
      */
     MultiColorPacketDelegate(QWidget *parent = 0);
+
+    /**
+     * @brief Paint only the multi-color row background for an item.
+     *
+     * Lets other delegates (e.g. TagColumnDelegate) draw this column's slice
+     * of the row-wide stripe / shift-right pattern before painting their own
+     * content on top.
+     * @param fg_out If non-null, receives the foreground color to use.
+     * @return true if a multi-color background was drawn; false if the item
+     *         doesn't qualify (the caller should paint its normal background).
+     */
+    bool paintMultiColorBackground(QPainter *painter, const QStyleOptionViewItem &option,
+                                   const QModelIndex &index, QColor *fg_out = nullptr) const;
 
 protected:
     /**
@@ -56,7 +84,7 @@ private:
      * @param colors The list of colors to use for the stripes.
      */
     void drawStripedBackground(QPainter *painter, const QStyleOptionViewItem &option,
-                               const QList<QColor> &colors) const;
+                               const QList<QColor> &colors, const OverlayWidget &overlay) const;
 
     /**
      * @brief Draw shift-right background (primary 85%, stripes 15%).
@@ -65,7 +93,7 @@ private:
      * @param colors The list of colors to use for the background and stripes.
      */
     void drawShiftRightBackground(QPainter *painter, const QStyleOptionViewItem &option,
-                                  const QList<QColor> &colors) const;
+                                  const QList<QColor> &colors, const OverlayWidget &overlay) const;
 };
 
 #endif // MULTI_COLOR_PACKET_DELEGATE_H

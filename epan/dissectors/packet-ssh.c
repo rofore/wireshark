@@ -2362,7 +2362,7 @@ ssh_dissect_protocol(tvbuff_t *tvb, packet_info *pinfo,
 
     proto_tree_add_item(tree, hf_ssh_protocol,
                     tvb, offset, protolen, ENC_ASCII);
-    offset += next_offset;
+    offset = next_offset;
     return offset;
 }
 
@@ -2392,7 +2392,7 @@ ssh_set_mac_length(struct ssh_peer_data *peer_data)
     }
 
     size_str = g_strrstr(mac_name, "-");
-    if (size_str && ws_strtou32(size_str + 1, NULL, &size) && size > 0 && size % 8 == 0) {
+    if (size_str && ws_strtou32(size_str + 1, NULL, &size) && size > 0 && size % 8 == 0 && size / 8 <= DIGEST_MAX_SIZE) {
         peer_data->mac_length = size / 8;
     }
     else if (strcmp(mac_name, "hmac-sha1") == 0) {
@@ -2959,7 +2959,7 @@ ssh_read_e_pq(tvbuff_t *tvb, int offset, struct ssh_flow_data *global_data)
     // Sanity check
     if (length == 0 || length > 65535) {
         ws_debug("ssh_read_e_pq: Invalid PQ key length: %u", length);
-        return false;
+        return -1;
     }
 
     // Free any existing data (if dissecting multiple sessions)
@@ -2984,7 +2984,7 @@ ssh_read_f_pq(tvbuff_t *tvb, int offset, struct ssh_flow_data *global_data)
     // Sanity check
     if (length == 0 || length > 65535) {
         ws_debug("ssh_read_f_pq: Invalid PQ key length: %u", length);
-        return false;
+        return -1;
     }
 
     // Free any existing data
@@ -3190,8 +3190,10 @@ ssh_keylog_hash_write_secret(struct ssh_flow_data *global_data, wmem_allocator_t
 static ssh_bignum *
 ssh_kex_shared_secret(int kex_type, ssh_bignum *pub, ssh_bignum *priv, ssh_bignum *modulo)
 {
-    DISSECTOR_ASSERT(pub != NULL);
-    DISSECTOR_ASSERT(priv != NULL);
+    if (pub == NULL || priv == NULL) {
+        ws_debug("missing public or private key");
+        return NULL;
+    }
 
     ssh_bignum *secret = ssh_kex_make_bignum(NULL, pub->length);
     if (!secret) {
@@ -3211,6 +3213,14 @@ ssh_kex_shared_secret(int kex_type, ssh_bignum *pub, ssh_bignum *priv, ssh_bignu
         d = gcry_mpi_new(pub->length*8);
         gcry_mpi_scan(&e, GCRYMPI_FMT_USG, priv->data, priv->length, NULL);
         gcry_mpi_scan(&m, GCRYMPI_FMT_USG, modulo->data, modulo->length, NULL);
+        if (m == NULL || gcry_mpi_cmp_ui(m, 1) <= 0) {
+            ws_debug("invalid group modulo");
+            gcry_mpi_release(d);
+            gcry_mpi_release(b);
+            gcry_mpi_release(e);
+            gcry_mpi_release(m);
+            return NULL;
+        }
         gcry_mpi_powm(d, b, e, m);                 // gcry_mpi_powm(d, b, e, m)    => d = b^e % m
         gcry_mpi_print(GCRYMPI_FMT_USG, secret->data, secret->length, &result_len, d);
         secret->length = (unsigned)result_len;        // Should not be larger than what fits in a 32-bit unsigned integer...
@@ -3372,6 +3382,10 @@ ssh_kex_shared_secret(int kex_type, ssh_bignum *pub, ssh_bignum *priv, ssh_bignu
         gcry_mpi_release(e);
         gcry_mpi_release(m);
     }else if(kex_type==SSH_KEX_CURVE25519){
+        if (priv->length != 32 || pub->length != 32) {
+            ws_debug("curve25519: bad key length pub=%u or priv=%u != 32", pub->length, priv->length);
+            return NULL;
+        }
         if (crypto_scalarmult_curve25519(secret->data, priv->data, pub->data)) {
             ws_debug("curve25519: can't compute shared secret");
             return NULL;
@@ -3446,7 +3460,9 @@ static void ssh_derive_symmetric_keys(ssh_bignum *secret, uint8_t *exchange_hash
             ssh_debug_flush();
         }
         if(peer_data->mac_id == CIPHER_MAC_SHA2_256){
-            need = 32;
+            if (need < 32) {
+                need = 32;
+            }
         }else{
             ssh_debug_printf("ssh: MAC (%d) is unknown or not set\n", peer_data->mac_id);
             ssh_debug_flush();
@@ -3639,7 +3655,7 @@ ssh_decryption_setup_cipher(struct ssh_peer_data *peer_data,
 
         uint8_t k1[32];
         uint8_t k2[32];
-        if(key->data){
+        if(key->data && key->length >= 64){
             memcpy(k1, key->data, 32);
             memcpy(k2, key->data + 32, 32);
         }else{
@@ -4602,13 +4618,11 @@ ssh_dissect_transport_generic(tvbuff_t *packet_tvb, packet_info *pinfo,
                 proto_tree_add_item(msg_type_tree, hf_ssh_disconnect_reason, packet_tvb, offset, 4, ENC_BIG_ENDIAN);
                 offset += 4;
                 unsigned   nlen;
-                nlen = tvb_get_ntohl(packet_tvb, offset) ;
-                proto_tree_add_item(msg_type_tree, hf_ssh_disconnect_description_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(msg_type_tree, hf_ssh_disconnect_description_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN, &nlen);
                 offset += 4;
                 proto_tree_add_item(msg_type_tree, hf_ssh_disconnect_description, packet_tvb, offset, nlen, ENC_ASCII);
                 offset += nlen;
-                nlen = tvb_get_ntohl(packet_tvb, offset) ;
-                proto_tree_add_item(msg_type_tree, hf_ssh_lang_tag_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(msg_type_tree, hf_ssh_lang_tag_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN, &nlen);
                 offset += 4;
                 proto_tree_add_item(msg_type_tree, hf_ssh_lang_tag, packet_tvb, offset, nlen, ENC_ASCII);
                 offset += nlen;
@@ -4618,34 +4632,29 @@ ssh_dissect_transport_generic(tvbuff_t *packet_tvb, packet_info *pinfo,
                 unsigned   slen;
                 proto_tree_add_item(msg_type_tree, hf_ssh_debug_always_display, packet_tvb, offset, 1, ENC_BIG_ENDIAN);
                 offset += 1;
-                slen = tvb_get_ntohl(packet_tvb, offset) ;
-                proto_tree_add_item(msg_type_tree, hf_ssh_debug_message_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(msg_type_tree, hf_ssh_debug_message_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                 offset += 4;
                 proto_tree_add_item(msg_type_tree, hf_ssh_debug_message, packet_tvb, offset, slen, ENC_UTF_8);
                 offset += slen;
-                slen = tvb_get_ntohl(packet_tvb, offset) ;
-                proto_tree_add_item(msg_type_tree, hf_ssh_lang_tag_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(msg_type_tree, hf_ssh_lang_tag_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                 offset += 4;
                 proto_tree_add_item(msg_type_tree, hf_ssh_lang_tag, packet_tvb, offset, slen, ENC_ASCII);
                 offset += slen;
         }else if(msg_code==SSH_MSG_SERVICE_REQUEST){
                 unsigned   nlen;
-                nlen = tvb_get_ntohl(packet_tvb, offset) ;
-                proto_tree_add_item(msg_type_tree, hf_ssh_service_name_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(msg_type_tree, hf_ssh_service_name_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN, &nlen);
                 offset += 4;
                 proto_tree_add_item(msg_type_tree, hf_ssh_service_name, packet_tvb, offset, nlen, ENC_ASCII);
                 offset += nlen;
         }else if(msg_code==SSH_MSG_SERVICE_ACCEPT){
                 unsigned   nlen;
-                nlen = tvb_get_ntohl(packet_tvb, offset) ;
-                proto_tree_add_item(msg_type_tree, hf_ssh_service_name_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(msg_type_tree, hf_ssh_service_name_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN, &nlen);
                 offset += 4;
                 proto_tree_add_item(msg_type_tree, hf_ssh_service_name, packet_tvb, offset, nlen, ENC_ASCII);
                 offset += nlen;
         }else if(msg_code==SSH_MSG_EXT_INFO){
                 unsigned   ext_cnt;
-                ext_cnt = tvb_get_ntohl(packet_tvb, offset);
-                proto_tree_add_item(msg_type_tree, hf_ssh_ext_count, packet_tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(msg_type_tree, hf_ssh_ext_count, packet_tvb, offset, 4, ENC_BIG_ENDIAN, &ext_cnt);
                 offset += 4;
                 for(unsigned ext_index = 0; ext_index < ext_cnt; ext_index++) {
                     offset = ssh_dissect_rfc8308_extension(packet_tvb, pinfo, offset, peer_data, msg_type_tree);
@@ -4680,13 +4689,11 @@ ssh_dissect_rfc8308_extension(tvbuff_t *packet_tvb, packet_info *pinfo,
     } else if (g_str_equal(ext_name, "delay-compression")) {
         // delay-compression (RFC8308 Sec 3.2)
         unsigned slen;
-        slen = tvb_get_ntohl(packet_tvb, offset);
-        proto_tree_add_item(ext_tree, hf_ssh_ext_delay_compression_algorithms_client_to_server_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN);
+        proto_tree_add_item_ret_uint(ext_tree, hf_ssh_ext_delay_compression_algorithms_client_to_server_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
         offset += 4;
         proto_tree_add_item(ext_tree, hf_ssh_ext_delay_compression_algorithms_client_to_server, packet_tvb, offset, slen, ENC_ASCII);
         offset += slen;
-        slen = tvb_get_ntohl(packet_tvb, offset);
-        proto_tree_add_item(ext_tree, hf_ssh_ext_delay_compression_algorithms_server_to_client_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN);
+        proto_tree_add_item_ret_uint(ext_tree, hf_ssh_ext_delay_compression_algorithms_server_to_client_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
         offset += 4;
         proto_tree_add_item(ext_tree, hf_ssh_ext_delay_compression_algorithms_server_to_client, packet_tvb, offset, slen, ENC_ASCII);
         offset += slen;
@@ -4809,8 +4816,7 @@ ssh_dissect_userauth_specific(tvbuff_t *packet_tvb, packet_info *pinfo,
                 proto_item *ti;
                 int dissected_len = 0;
                 unsigned   slen;
-                slen = tvb_get_ntohl(packet_tvb, offset) ;
-                proto_tree_add_item(msg_type_tree, hf_ssh_userauth_pka_name_len, packet_tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(msg_type_tree, hf_ssh_userauth_pka_name_len, packet_tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                 offset += 4;
                 proto_tree_add_item(msg_type_tree, hf_ssh_userauth_pka_name, packet_tvb, offset, slen, ENC_ASCII);
                 offset += slen;
@@ -5337,7 +5343,7 @@ again:
         /* there was another pdu following this one. */
         pinfo->can_desegment=2;
         /* we also have to prevent the dissector from changing the
-         * PROTOCOL and INFO colums since what follows may be an
+         * PROTOCOL and INFO columns since what follows may be an
          * incomplete PDU and we don't want it be changed back from
          *  <Protocol>   to <SSH>
          */
@@ -5579,7 +5585,7 @@ ssh_dissect_connection_specific(tvbuff_t *packet_tvb, packet_info *pinfo,
         offset += 4;
         const char* request_name;
         uint32_t slen;
-        int item_len;
+        unsigned item_len;
         proto_tree_add_item_ret_uint(msg_type_tree, hf_ssh_channel_request_name_len, packet_tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
         offset += 4;
         proto_tree_add_item_ret_string(msg_type_tree, hf_ssh_channel_request_name, packet_tvb, offset, slen, ENC_UTF_8, pinfo->pool, (const uint8_t**)&request_name);
@@ -5800,8 +5806,7 @@ ssh_dissect_connection_generic(tvbuff_t *packet_tvb, packet_info *pinfo,
         if(msg_code==SSH_MSG_GLOBAL_REQUEST){
                 const char* request_name;
                 unsigned   slen;
-                slen = tvb_get_ntohl(packet_tvb, offset) ;
-                proto_tree_add_item(msg_type_tree, hf_ssh_global_request_name_len, packet_tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(msg_type_tree, hf_ssh_global_request_name_len, packet_tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                 offset += 4;
                 request_name = (char*)tvb_get_string_enc(pinfo->pool, packet_tvb, offset, slen, ENC_ASCII|ENC_NA);
                 proto_tree_add_item(msg_type_tree, hf_ssh_global_request_name, packet_tvb, offset, slen, ENC_ASCII);
@@ -5828,14 +5833,12 @@ ssh_dissect_local_extension(tvbuff_t *packet_tvb, packet_info *pinfo,
         proto_tree_add_item(msg_type_tree, hf_ssh2_ext_ping_msg_code, packet_tvb, offset, 1, ENC_BIG_ENDIAN);
         offset += 1;
         if (msg_code == SSH_MSG_PING) {
-            slen = tvb_get_ntohl(packet_tvb, offset) ;
-            proto_tree_add_item(msg_type_tree, hf_ssh_ping_data_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN);
+            proto_tree_add_item_ret_uint(msg_type_tree, hf_ssh_ping_data_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
             offset += 4;
             proto_tree_add_item(msg_type_tree, hf_ssh_ping_data, packet_tvb, offset, slen, ENC_NA);
             offset += slen;
         } else if (msg_code == SSH_MSG_PONG) {
-            slen = tvb_get_ntohl(packet_tvb, offset) ;
-            proto_tree_add_item(msg_type_tree, hf_ssh_pong_data_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN);
+            proto_tree_add_item_ret_uint(msg_type_tree, hf_ssh_pong_data_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
             offset += 4;
             proto_tree_add_item(msg_type_tree, hf_ssh_pong_data, packet_tvb, offset, slen, ENC_NA);
             offset += slen;
@@ -5896,13 +5899,11 @@ ssh_dissect_public_key_signature(tvbuff_t *packet_tvb, packet_info *pinfo,
 {
         (void)pinfo;
         unsigned   slen;
-        slen = tvb_get_ntohl(packet_tvb, offset) ;
-        proto_tree_add_item(msg_type_tree, hf_ssh_pk_sig_blob_name_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN);
+        proto_tree_add_item_ret_uint(msg_type_tree, hf_ssh_pk_sig_blob_name_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
         offset += 4;
         proto_tree_add_item(msg_type_tree, hf_ssh_pk_sig_blob_name, packet_tvb, offset, slen, ENC_ASCII);
         offset += slen;
-        slen = tvb_get_ntohl(packet_tvb, offset) ;
-        proto_tree_add_item(msg_type_tree, hf_ssh_pk_sig_s_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN);
+        proto_tree_add_item_ret_uint(msg_type_tree, hf_ssh_pk_sig_s_length, packet_tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
         offset += 4;
         proto_tree_add_item(msg_type_tree, hf_ssh_pk_sig_s, packet_tvb, offset, slen, ENC_NA);
         offset += slen;

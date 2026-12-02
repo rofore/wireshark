@@ -83,6 +83,7 @@ class WelcomePage;
 class PacketCommentDialog;
 class PacketDiagram;
 class PacketList;
+class PreferencesDialog;
 class ProtoTree;
 #if defined(HAVE_LIBNL) && defined(HAVE_NL80211)
 class WirelessFrame;
@@ -141,12 +142,6 @@ public:
      * @return Pointer to the newly created QMenu; caller takes ownership.
      */
     QMenu *createPopupMenu() override;
-
-    /**
-     * @brief Returns a pointer to the current capture file object.
-     * @return Pointer to the internal CaptureFile instance.
-     */
-    CaptureFile *captureFile() { return &capture_file_; }
 
     /**
      * @brief Rebuilds the Lua funnel statistics menus from registered funnel entries.
@@ -266,10 +261,12 @@ private:
     QWidget                   *previous_focus_;        /**< Widget that held focus before an overlay or dialog was shown. */
     FileSetDialog             *file_set_dialog_;       /**< Modeless file-set management dialog. */
     QActionGroup              *show_hide_actions_;     /**< Action group for show/hide main-widget toggle actions. */
+    QAction                   *appearance_mode_spacer_ = nullptr; /**< Toolbar action of the spacer before the appearance mode button. */
     QActionGroup              *time_display_actions_;  /**< Action group for timestamp display format actions. */
     QActionGroup              *time_precision_actions_;/**< Action group for timestamp precision actions. */
     FunnelStatistics          *funnel_statistics_;     /**< Lua funnel statistics manager. */
     QAction                   *action_telephony_dis_streams_; /**< Telephony → DIS Streams menu action. */
+    QAction                   *action_telephony_imsi_list_; /**< Telephony → IMSI List menu action. */
     QList<QPair<QAction *, bool>> freeze_actions_;     /**< Actions whose enabled state is saved and restored around freeze/thaw. */
     QPointer<QWidget>          freeze_focus_;          /**< Widget to restore focus to after thawing. */
     QMap<QAction *, ts_type>   td_actions;             /**< Map from timestamp-display menu actions to ts_type values. */
@@ -292,6 +289,7 @@ private:
     QPoint dragStartPosition; /**< Mouse position recorded at the start of a drag operation. */
 
     QPointer<TLSKeylogDialog> tlskeylog_dialog_; /**< Modeless TLS keylog dialog; null when not open. */
+    QPointer<PreferencesDialog> preferences_dialog_; /**< Open Preferences dialog; null when none exists. */
 
     /**
      * @brief Freezes the packet list and disables UI elements during long operations.
@@ -370,6 +368,21 @@ private:
 
     /** @brief Loads and assigns icons to the main toolbar actions. */
     void initMainToolbarIcons();
+
+    /** @brief Sizes the main toolbar icons for the current zoom level. */
+    void updateMainToolbarIconSize();
+
+    /**
+     * @brief Switches to the next appearance mode (System, Light, Dark)
+     * and saves it in recent_common.
+     */
+    void cycleAppearanceMode();
+
+    /** @brief Sets the appearance mode action's icon and tooltip for the current mode. */
+    void updateAppearanceModeAction();
+
+    /** @brief Shows or hides the appearance mode button as set by gui.appearance_mode_toolbar_button. */
+    void updateAppearanceModeButton();
 
     /** @brief Connects show/hide actions for main UI panels (packet list, tree, bytes). */
     void initShowHideMainWidgets();
@@ -627,8 +640,12 @@ public slots:
     /** @brief Updates UI state when a capture file is first opened. */
     void captureFileOpened();
 
-    /** @brief Updates UI state after a capture file has been fully read. */
-    void captureFileReadFinished();
+    /**
+     * @brief Updates UI state after a capture file has been fully read.
+     * @param context CaptureEvent::File, CaptureEvent::Reload or
+     * CaptureEvent::Rescan.
+     */
+    void captureFileReadFinished(CaptureEvent::Context context);
 
     /** @brief Updates UI state while a capture file is being closed. */
     void captureFileClosing();
@@ -1074,6 +1091,9 @@ private slots:
     /** @brief Opens the Coloring Rules management dialog. */
     void showColoringRulesDialog();
 
+    /** @brief Opens the Tagging Rules management dialog. */
+    void showTaggingRulesDialog();
+
     /**
      * @brief Colorizes packets matching the current conversation, optionally
      *        creating a permanent colouring rule.
@@ -1186,10 +1206,6 @@ private slots:
     /** @brief Opens the Endpoints statistics dialog. */
     void showEndpointsDialog();
 
-    /** @brief Opens the Distribution statistics dialog. */
-    void showDistributionDialog(const QString &abbreviation);
-    void showDistributionDialog();
-
     /**
      * @brief Opens a TCP stream graph dialog for the given graph type.
      * @param graph_type TCP stream graph type constant (e.g. time-sequence, throughput).
@@ -1243,6 +1259,16 @@ private slots:
      * @param filtered @c true to restrict the plot to currently displayed packets.
      */
     void showPlotDialog(const QString &y_field = QString(), bool filtered = false) override;
+
+    /**
+     * @brief Opens an I/O Graph dialog with one graph per filter.
+     * @param displayFilter Display filter of the first graph; empty for none.
+     * @param filters       Display filters, one extra graph each (at most maxIOGraphFilters).
+     * @param names         Legend names for @p filters; the filter text where missing.
+     */
+    void showIOGraphDialogForFilters(const QString &displayFilter,
+                                     const QVector<QString> &filters,
+                                     const QVector<QString> &names = QVector<QString>()) override;
 
     /** @brief Connects Telephony menu actions to their implementation slots. */
     void connectTelephonyMenuActions();

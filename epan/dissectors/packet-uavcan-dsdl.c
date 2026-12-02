@@ -115,7 +115,7 @@ const range_string uavcan_service_id_vals[] = {
     {      0,      0, NULL                                     }
 };
 
-static const address anonymous_address = ADDRESS_INIT(AT_NONE, 9, "Anonymous");
+#define UAVCAN_ANONYMOUS_FLAG 0x8000
 
 static const value_string uavcan_file_error_vals[] = {
     {      0, "Ok"             },
@@ -205,7 +205,7 @@ dissect_access_service_data(tvbuff_t *tvb, int tvb_offset, proto_tree *tree, boo
     offset = tvb_offset;
 
     if (is_request == true) {
-        int len;
+        unsigned len;
         /* FT_UINT_STRING counted string, with count being the first byte */
         proto_tree_add_item_ret_length(tree, hf_register_name,
                                  tvb, offset, 1, ENC_ASCII|ENC_BIG_ENDIAN, &len);
@@ -350,7 +350,9 @@ dissect_dsdl_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *
         proto_tree_add_item(tree, hf_node_id, tvb, 0, 2, ENC_LITTLE_ENDIAN);
         proto_tree_add_item(tree, hf_pnp_unique_id, tvb, 2, 16, ENC_NA);
         proto_tree_add_uint(tree, hf_pnp_alloc, tvb, 0, 0,
-                            (cmp_address(&anonymous_address, (const address *) &pinfo->src) != 0));
+                            !(pinfo->src.type == address_type_get_by_name("AT_UAVCAN") &&
+                              pinfo->src.len >= 2 &&
+                              (*(const uint16_t *) pinfo->src.data & UAVCAN_ANONYMOUS_FLAG) != 0));
         return tvb_captured_length(tvb);
     } else if (id == 8184) {
         /* Dissect Synchronization.1.0 frame */
@@ -366,11 +368,9 @@ dissect_dsdl_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *
 }
 
 static int
-dissect_dsdl_service_request(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
+dissect_dsdl_service_request(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, void *data)
 {
     uint32_t id = GPOINTER_TO_INT(data);
-
-    (void) pinfo;
 
     proto_item_append_text(tree, " DSDL (%s)",
                            rval_to_str_const(id, uavcan_service_id_vals, "Reserved"));
@@ -396,7 +396,7 @@ dissect_dsdl_service_request(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree
                             tvb, 0, 1, ENC_NA);
         proto_tree_add_item(tree, hf_uavcan_modify_overwrite_destination,
                             tvb, 0, 1, ENC_NA);
-        int len;
+        unsigned len;
         proto_tree_add_item_ret_length(tree, hf_uavcan_modify_source_path,
                             tvb, 4, 1, ENC_ASCII|ENC_BIG_ENDIAN, &len);
         proto_tree_add_item(tree, hf_uavcan_modify_destination_path,
@@ -411,7 +411,7 @@ dissect_dsdl_service_request(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree
     } else if (id == 409) { /* Dissect Write.1.X frame */
         proto_tree_add_item(tree, hf_uavcan_write_offset,
                             tvb, 0, 5, ENC_LITTLE_ENDIAN);
-        int len;
+        unsigned len;
         proto_tree_add_item_ret_length(tree, hf_uavcan_write_path,
                             tvb, 5, 1, ENC_ASCII|ENC_BIG_ENDIAN, &len);
         uint16_t data_len = tvb_get_uint16(tvb, 5 + len, ENC_LITTLE_ENDIAN);

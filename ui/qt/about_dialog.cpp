@@ -36,14 +36,13 @@
 #include "wsutil/version_info.h"
 #include "wsutil/path_config.h"
 
-#include "ui/capture_globals.h"
-
 #include "extcap.h"
 
 #include <ui/qt/main_window.h>
 
 #include <ui/qt/utils/color_utils.h>
 #include <ui/qt/utils/qt_ui_utils.h>
+#include <ui/qt/utils/zoom_scaling.h>
 #include <ui/qt/utils/theme_manager.h>
 #include <ui/qt/utils/variant_pointer.h>
 #include <ui/qt/utils/workspace_state.h>
@@ -61,7 +60,6 @@
 #include <QClipboard>
 #include <QMenu>
 #include <QFileInfo>
-#include <QMessageBox>
 #include <QPlainTextEdit>
 
 AuthorListModel::AuthorListModel(QObject * parent) :
@@ -179,7 +177,7 @@ FolderListModel::FolderListModel(QObject * parent):
     appendRow(QStringList() << tr("\"File\" dialog location") << get_open_dialog_initial_dir() << tr("Capture files"));
 
     /* temp */
-    appendRow(QStringList() << tr("Temp") << (global_capture_opts.temp_dir && global_capture_opts.temp_dir[0] ? global_capture_opts.temp_dir : g_get_tmp_dir())
+    appendRow(QStringList() << tr("Temp") << tempPath()
                             << tr("Untitled capture files"));
 
     /* pers conf */
@@ -239,7 +237,7 @@ FolderListModel::FolderListModel(QObject * parent):
         appendRow(QStringList() << tr("MIB/PIB path") << path.trimmed() << tr("SMI MIB/PIB search path"));
 #endif
 
-#ifdef Q_OS_MAC
+#ifdef Q_OS_MACOS
     /* Mac Extras */
     QString extras_path = QStringLiteral("%1/../Resources/Extras").arg(mainApp->applicationDirPath());
     appendRow(QStringList() << tr("macOS Extras") << QDir::cleanPath(extras_path) << tr("Extra macOS packages"));
@@ -260,6 +258,7 @@ AboutDialog::AboutDialog(QWidget *parent) :
     ui(new Ui::AboutDialog)
 {
     ui->setupUi(this);
+    ZoomScaling::scaleSizeLimits(ui->label_title);
     setAttribute(Qt::WA_DeleteOnClose, true);
     QFile f_acknowledgements;
     QFile f_license;
@@ -449,8 +448,8 @@ void AboutDialog::updateWiresharkText()
     QString vcs_version_info_str = getVCSVersion();
     QString copyright_info_str = get_copyright_info();
     QString license_info_str = get_license_info();
-    QString comp_info_str = gstring_free_to_qbytearray(get_compiled_version_info(gather_wireshark_qt_compiled_info));
-    QString runtime_info_str = gstring_free_to_qbytearray(get_runtime_version_info(gather_wireshark_runtime_info));
+    QString comp_info_str = gstring_free_to_qbytearray(get_compiled_version_info(gather_application_qt_compiled_info));
+    QString runtime_info_str = gstring_free_to_qbytearray(get_runtime_version_info(gather_application_runtime_info));
 
     QString message = ColorUtils::themeLinkStyle();
 
@@ -479,8 +478,8 @@ void AboutDialog::updateWiresharkText()
 #if WS_IS_AT_LEAST_GNUC_VERSION(12,1)
 DIAG_OFF(stringop-overread)
 #endif
-    clipboardInfo += gstring_free_to_qbytearray(get_compiled_version_info(gather_wireshark_qt_compiled_info)) + "\n";
-    clipboardInfo += gstring_free_to_qbytearray(get_runtime_version_info(gather_wireshark_runtime_info)) + "\n";
+    clipboardInfo += gstring_free_to_qbytearray(get_compiled_version_info(gather_application_qt_compiled_info)) + "\n";
+    clipboardInfo += gstring_free_to_qbytearray(get_runtime_version_info(gather_application_runtime_info)) + "\n";
 #if WS_IS_AT_LEAST_GNUC_VERSION(12,1)
 DIAG_ON(stringop-overread)
 #endif
@@ -502,28 +501,7 @@ void AboutDialog::urlDoubleClicked(const QModelIndex &idx)
         return;
 
     QString urlText = table->model()->data(idx).toString();
-    if (urlText.isEmpty())
-        return;
-
-    if (! QDir(urlText).exists())
-    {
-        if (QMessageBox::question(this, tr("The directory does not exist"),
-                          tr("Should the directory %1 be created?").arg(urlText)) == QMessageBox::Yes)
-        {
-            if (! QDir().mkpath(urlText))
-            {
-                QMessageBox::warning(this, tr("The directory could not be created"),
-                                     tr("The directory %1 could not be created.").arg(urlText));
-            }
-        }
-    }
-
-    if (QDir(urlText).exists())
-    {
-        QUrl url = QUrl::fromLocalFile(urlText);
-        if (url.isValid())
-            QDesktopServices::openUrl(url);
-    }
+    desktop_open_folder(urlText, this);
 }
 
 void AboutDialog::handleCopyMenu(QPoint pos)
@@ -541,7 +519,7 @@ void AboutDialog::handleCopyMenu(QPoint pos)
 
     if (ui->tabWidget->currentWidget() == ui->tab_plugins)
     {
-#ifdef Q_OS_MAC
+#ifdef Q_OS_MACOS
         QString show_in_str = tr("Show in Finder");
 #else
         QString show_in_str = tr("Show in Folder");

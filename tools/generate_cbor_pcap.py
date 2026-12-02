@@ -9,16 +9,17 @@ This allows straightforward test and debugging of simple pcap files.
 SPDX-License-Identifier: LGPL-2.1-or-later
 '''
 
-from argparse import ArgumentParser
 import random
-from scapy.layers.l2 import Ether
-from scapy.layers.inet import IP, TCP, UDP
-from scapy.layers.http import HTTP, HTTPRequest, HTTPResponse
+import sys
+from argparse import ArgumentParser
+
+import cbor_diag
 from scapy.contrib.coap import CoAP
+from scapy.layers.http import HTTP, HTTPRequest, HTTPResponse
+from scapy.layers.inet import IP, TCP, UDP
+from scapy.layers.l2 import Ether
 from scapy.packet import Raw
 from scapy.utils import wrpcap
-from subprocess import check_output
-import sys
 
 
 def intencode(val: int) -> bytes:
@@ -33,7 +34,7 @@ def main():
                         help='The PCAP output file, or "-" for stdout')
     parser.add_argument('--intype', default='cbordiag',
                         choices=['cbordiag', 'raw'],
-                        help='The input data type.')
+                        help='The input data type (default cbordiag)')
     subp = parser.add_subparsers(title='transport',
                                  dest='transport', required=True,
                                  help='Message transport')
@@ -60,23 +61,22 @@ def main():
     cbordata = []
     for infile_name in args.infile:
         infile_name = infile_name.strip()
-        if infile_name != '-':
-            infile = open(infile_name, 'rb')
-        else:
-            infile = sys.stdin.buffer
 
         if args.intype == 'raw':
-            cbordata.append(infile.read())
+            if infile_name != '-':
+                with open(infile_name, 'rb') as infile:
+                    cbordata.append(infile.read())
+            else:
+                cbordata.append(sys.stdin.buffer.read())
         elif args.intype == 'cbordiag':
-            cbordata.append(check_output('diag2cbor.rb', stdin=infile))
+            if infile_name != '-':
+                with open(infile_name, 'r') as infile:
+                    cbordata.append(cbor_diag.diag2cbor(infile.read(), seq=True))
+            else:
+                cbordata.append(cbor_diag.diag2cbor(sys.stdin.read(), seq=True))
 
     # Write the request directly into pcap
     outfile_name = args.outfile.strip()
-    if outfile_name != '-':
-        outfile = open(outfile_name, 'wb')
-    else:
-        outfile = sys.stdout.buffer
-
     cport = args.client_port or random.randint(49152, 65535)
 
     if args.transport == 'coap':
@@ -96,11 +96,11 @@ def main():
         for idx, data in enumerate(cbordata):
             if idx % 2 == 0:
                 mid = random.randint(1, 0xFFFF)
-                coapopts = dict(
-                    type="CON",
-                    code=2,
-                    msg_id=mid,
-                    options=(
+                coapopts = {
+                    'type' : "CON",
+                    'code' : 2,
+                    'msg_id' : mid,
+                    'options' : (
                         [
                             ("Uri-Host", "example.com"),
                         ]
@@ -109,23 +109,23 @@ def main():
                             ("Content-Format", cformat.pop(0)),
                         ]
                     ),
-                    paymark=b'\xFF',
-                )
+                    'paymark'  : b'\xFF',
+                }
                 pyld = CoAP(**coapopts)/data
-                udpopts = dict(sport=cport, dport=5683)
+                udpopts = { 'sport' : cport, 'dport' : 5683 }
                 out_pkts.append(Ether()/IP()/UDP(**udpopts)/pyld)
             else:
-                coapopts = dict(
-                    type="ACK",
-                    code=68,
-                    msg_id=mid,
-                    options=[
+                coapopts = {
+                    'type' : "ACK",
+                    'code' : 68,
+                    'msg_id' : mid,
+                    'options' : [
                         ("Content-Format", cformat.pop(0)),
                     ],
-                    paymark=b'\xFF',
-                )
+                    'paymark' : b'\xFF'
+                }
                 pyld = CoAP(**coapopts)/data
-                udpopts = dict(sport=5683, dport=cport)
+                udpopts = { 'sport' : 5683, 'dport' : cport }
                 out_pkts.append(Ether()/IP()/UDP(**udpopts)/pyld)
 
     elif args.transport == 'http':
@@ -156,7 +156,7 @@ def main():
                 else:
                     flags = ""
                     seqadd = 0
-                udpopts = dict(sport=cport, seq=seq[0], flags=flags)
+                udpopts = { 'sport' : cport, 'seq' : seq[0], 'flags' : flags }
                 out_pkts.append(Ether()/IP()/TCP(**udpopts)/pyld)
                 seq[0] += len(bytes(pyld)) + seqadd
             else:
@@ -174,11 +174,15 @@ def main():
                 else:
                     flags = ""
                     seqadd = 0
-                udpopts = dict(dport=cport, seq=seq[1], flags=flags)
+                udpopts = { 'dport' : cport, 'seq' : seq[1], 'flags' : flags }
                 out_pkts.append(Ether()/IP()/TCP(**udpopts)/pyld)
                 seq[1] += len(bytes(pyld)) + seqadd
 
-    wrpcap(outfile, out_pkts)
+    if outfile_name != '-':
+        with open(outfile_name, 'wb') as outfile:
+            wrpcap(outfile, out_pkts)
+    else:
+        wrpcap(sys.stdout.buffer, out_pkts)
 
 
 if __name__ == '__main__':

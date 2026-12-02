@@ -16,6 +16,7 @@
 
 #include <epan/packet.h>
 #include <epan/expert.h>
+#include <epan/exceptions.h>
 #include <epan/exported_pdu.h>
 #include <epan/tap.h>
 #include <wiretap/logcat_text.h>
@@ -71,12 +72,13 @@ static unsigned get_priority(const char *frame, const char *token, tvbuff_t *tvb
         proto_tree *maintree, unsigned start_offset, packet_info *pinfo) {
     unsigned prio;
     char *p = g_strstr_len(frame + start_offset, -1, token);
-    unsigned offset = (unsigned)(p - frame);
+    unsigned offset;
 
     if (!p) {
         proto_tree_add_expert_remaining(maintree, pinfo, &ei_malformed_token, tvb, start_offset);
         return (start_offset + 1);
     }
+    offset = (unsigned)(p - frame);
 
     switch (*p) {
     case 'I':
@@ -153,8 +155,8 @@ static unsigned get_time(const char *frame, const char *token, tvbuff_t *tvb,
         proto_tree *maintree, unsigned start_offset, packet_info *pinfo) {
     unsigned offset;
     char *p;
-    unsigned ms;
-    struct tm date;
+    int ms;
+    struct tm date = { 0 };
     time_t seconds;
     nstime_t ts;
 
@@ -162,13 +164,14 @@ static unsigned get_time(const char *frame, const char *token, tvbuff_t *tvb,
     offset = (unsigned)(p - frame);
 
     if (6 == sscanf(token, "%d-%d %d:%d:%d.%d", &date.tm_mon, &date.tm_mday,
-                    &date.tm_hour, &date.tm_min, &date.tm_sec, &ms)) {
+                    &date.tm_hour, &date.tm_min, &date.tm_sec, &ms) &&
+            ms >= 0 && ms <= 999) {
         date.tm_year = 70;
         date.tm_mon -= 1;
         date.tm_isdst = -1;
         seconds = mktime(&date);
         ts.secs = seconds;
-        ts.nsecs = (int) (ms * 1e6);
+        ts.nsecs = ms * 1000000;
         proto_tree_add_time(maintree, hf_logcat_text_timestamp, tvb, offset,
             (unsigned)strlen(token), &ts);
     } else {
@@ -177,17 +180,30 @@ static unsigned get_time(const char *frame, const char *token, tvbuff_t *tvb,
     return offset + (unsigned)strlen(token);
 }
 
+static void free_tokens(void *tokens) {
+    g_strfreev((char **)tokens);
+}
+
 static unsigned dissect_logcat_text(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo,
         const dissect_info_t *dinfo) {
     char **tokens;
     unsigned i;
-    char *frame = (char*)tvb_get_string_enc(pinfo->pool, tvb, 0, tvb_captured_length(tvb),
-            ENC_UTF_8);
+    /* Use the raw bytes so that offsets into the string are tvb offsets. */
+    unsigned frame_len = tvb_captured_length(tvb);
+    char *frame = (char*)wmem_alloc(pinfo->pool, frame_len + 1);
     proto_item *mainitem = proto_tree_add_item(tree, proto_logcat_text, tvb, 0, -1, ENC_NA);
     proto_tree *maintree = proto_item_add_subtree(mainitem, ett_logcat);
     unsigned offset = 0;
 
+    tvb_memcpy(tvb, frame, 0, frame_len);
+    frame[frame_len] = '\0';
+
     col_set_str(pinfo->cinfo, COL_PROTOCOL, "Logcat Text");
+
+    if (!g_utf8_validate(frame, -1, NULL)) {
+        proto_tree_add_expert_remaining(maintree, pinfo, &ei_malformed_token, tvb, offset);
+        return 0;
+    }
 
     if (!g_regex_match(special_regex, frame, G_REGEX_MATCH_NOTEMPTY, NULL)) {
 
@@ -199,15 +215,19 @@ static unsigned dissect_logcat_text(tvbuff_t *tvb, proto_tree *tree, packet_info
             return 0;
         }
 
+        /* The getters can throw; free the tokens then too. */
+        CLEANUP_PUSH(free_tokens, tokens);
         for (i = 0; i < dinfo->no_of_getters; ++i) {
             offset = ((*dinfo->getters[i])(frame, tokens[i + 1], tvb, maintree, offset, pinfo));
         }
+        CLEANUP_CALL_AND_POP;
     } else {
         tokens = g_regex_split(special_regex, frame, G_REGEX_MATCH_NOTEMPTY);
         if (NULL == tokens) return 0;
+        CLEANUP_PUSH(free_tokens, tokens);
         offset = get_log(frame, tokens[1], tvb, maintree, 0, pinfo);
+        CLEANUP_CALL_AND_POP;
     }
-    g_strfreev(tokens);
     return offset;
 }
 
@@ -268,7 +288,7 @@ static int dissect_logcat_text_thread(tvbuff_t *tvb, packet_info *pinfo, proto_t
     static const tGETTER getters[] = { get_priority, get_pid, get_tid, get_log };
     dissect_info_t dinfo = { &thread_regex, getters, array_length(getters) };
 
-    add_exported_pdu(tvb,pinfo,"logcat_text_brief");
+    add_exported_pdu(tvb,pinfo,"logcat_text_thread");
     set_address(&pinfo->dst, AT_STRINGZ, 1, "");
     set_address(&pinfo->src, AT_STRINGZ, 1, "");
 

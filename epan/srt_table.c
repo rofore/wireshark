@@ -151,8 +151,10 @@ void srt_table_get_filter(register_srt_t* srt, const char *opt_arg, const char *
         if (srt->param_cb != NULL)
         {
             pos = srt->param_cb(srt, opt_arg + len, err);
-            if (*err != NULL)
+            if (*err != NULL) {
+                g_free(cmd_str);
                 return;
+            }
 
             if (pos > 0)
                 pos += len;
@@ -249,6 +251,8 @@ init_srt_table_row(srt_stat_table *rst, int indx, const char *procedure)
         }
     }
     rst->procedures[indx].proc_index = indx;
+    /* A row can be initialised again (e.g. on every packet); free the old name. */
+    g_free(rst->procedures[indx].procedure);
     rst->procedures[indx].procedure=g_strdup(procedure);
 }
 

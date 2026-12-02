@@ -10,6 +10,17 @@
 import subprocess
 import xml.etree.ElementTree as ET
 
+import pytest
+from change_select import TSHARK
+
+pytestmark = pytest.mark.affected_by(
+    'epan/dissectors/packet-mysql*',
+    'test/captures/mysql*',
+    'test/captures/mariadb*',
+    'test/captures/tidb*',
+    TSHARK,
+)
+
 
 class TestMySQL:
 
@@ -607,14 +618,14 @@ class TestMySQL:
 
         print(summary)
 
-        for pkt in summary:
-            for mysqlpkt in summary[pkt]:
+        for pkt, summ in summary.items():
+            for mysqlpkt in summ:
                 assert (
-                    summary[pkt][mysqlpkt]["showname"]
+                    summ[mysqlpkt]["showname"]
                     == expected[pkt][mysqlpkt]["showname"]
                 )
                 assert (
-                    summary[pkt][mysqlpkt]["fields"]
+                    summ[mysqlpkt]["fields"]
                     == expected[pkt][mysqlpkt]["fields"]
                 )
 
@@ -968,14 +979,14 @@ class TestMySQL:
 
         print(summary)
 
-        for pkt in summary:
-            for mysqlpkt in summary[pkt]:
+        for pkt, summ in summary.items():
+            for mysqlpkt in summ:
                 assert (
-                    summary[pkt][mysqlpkt]["showname"]
+                    summ[mysqlpkt]["showname"]
                     == expected[pkt][mysqlpkt]["showname"]
                 )
                 assert (
-                    summary[pkt][mysqlpkt]["fields"]
+                    summ[mysqlpkt]["fields"]
                     == expected[pkt][mysqlpkt]["fields"]
                 )
 
@@ -1329,14 +1340,14 @@ class TestMySQL:
 
         print(summary)
 
-        for pkt in summary:
-            for mysqlpkt in summary[pkt]:
+        for pkt, summ in summary.items():
+            for mysqlpkt in summ:
                 assert (
-                    summary[pkt][mysqlpkt]["showname"]
+                    summ[mysqlpkt]["showname"]
                     == expected[pkt][mysqlpkt]["showname"]
                 )
                 assert (
-                    summary[pkt][mysqlpkt]["fields"]
+                    summ[mysqlpkt]["fields"]
                     == expected[pkt][mysqlpkt]["fields"]
                 )
 
@@ -1690,14 +1701,14 @@ class TestMySQL:
 
         print(summary)
 
-        for pkt in summary:
-            for mysqlpkt in summary[pkt]:
+        for pkt, summ in summary.items():
+            for mysqlpkt in summ:
                 assert (
-                    summary[pkt][mysqlpkt]["showname"]
+                    summ[mysqlpkt]["showname"]
                     == expected[pkt][mysqlpkt]["showname"]
                 )
                 assert (
-                    summary[pkt][mysqlpkt]["fields"]
+                    summ[mysqlpkt]["fields"]
                     == expected[pkt][mysqlpkt]["fields"]
                 )
 
@@ -2051,13 +2062,13 @@ class TestMySQL:
 
         print(summary)
 
-        for pkt in summary:
-            for mysqlpkt in summary[pkt]:
+        for pkt, summ in summary.items():
+            for mysqlpkt in summ:
                 assert (
-                    summary[pkt][mysqlpkt]["showname"]
+                    summ[mysqlpkt]["showname"]
                     == expected[pkt][mysqlpkt]["showname"]
                 )
                 assert (
-                    summary[pkt][mysqlpkt]["fields"]
+                    summ[mysqlpkt]["fields"]
                     == expected[pkt][mysqlpkt]["fields"]
                 )

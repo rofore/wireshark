@@ -27,7 +27,6 @@
 #include "file_wrappers.h"
 #include <wsutil/802_11-utils.h>
 #include <wsutil/array.h>
-#include <wsutil/strtoi.h>
 #include <wsutil/pint.h>
 #include <wsutil/str_util.h>
 #include <libxml/tree.h>
@@ -176,29 +175,45 @@ typedef struct {
 static int peektagged_file_type_subtype = -1;
 
 static uint32_t
-peektagged_get_file_version(xmlDocPtr doc)
+peektagged_get_file_version(xmlDocPtr doc, int *err, char **err_info)
 {
     xmlNodePtr root_element;
 
     root_element = xmlDocGetRootElement(doc);
-    if (root_element == NULL)
+    if (root_element == NULL) {
+        *err = WTAP_ERR_BAD_FILE;
+        *err_info = ws_strdup("peektagged: File version section data is empty");
         return 0;
+    }
 
-    if (xmlStrcmp(root_element->name, (const xmlChar*)"VersionInfo") != 0)
+    if (xmlStrcmp(root_element->name, (const xmlChar*)"VersionInfo") != 0) {
+        *err = WTAP_ERR_BAD_FILE;
+        *err_info = ws_strdup("peektagged: File version section data root element isn't VersionInfo");
         return 0;
+    }
 
     for (xmlNodePtr cur = root_element->children; cur != NULL; cur = cur->next) {
         if (cur->type == XML_ELEMENT_NODE && xmlStrcmp(cur->name, (const xmlChar*)"FileVersion") == 0) {
             uint32_t value;
             xmlChar* str_version = xmlNodeGetContent(cur);
-            if (str_version == NULL)
+            if (str_version == NULL) {
+                *err = WTAP_ERR_BAD_FILE;
+                *err_info = ws_strdup("peektagged: Couldn't get content of FileVersion node");
                 return 0;
+            }
 
-            if (!ws_strtou32((const char*)str_version, NULL, &value)) {
+            if (!wtap_strtou32("peektagged", "FileVersion", (const char*)str_version, &value, err, err_info)) {
                 xmlFree(str_version);
                 return 0;
             }
+
             xmlFree(str_version);
+            if (value == 0) {
+                *err = WTAP_ERR_BAD_FILE;
+                *err_info = ws_strdup("peektagged: FileVersion value is 0");
+                return 0;
+            }
+
             return value;
         }
     }
@@ -208,26 +223,35 @@ peektagged_get_file_version(xmlDocPtr doc)
 }
 
 static bool
-peektagged_get_media_info(xmlDocPtr doc, uint32_t *mediaType, uint32_t* mediaSubType)
+peektagged_get_media_info(xmlDocPtr doc, uint32_t *mediaType, uint32_t* mediaSubType, int *err, char **err_info)
 {
     xmlNodePtr root_element;
     bool found_media_type = false,
          found_media_subtype = false;
 
     root_element = xmlDocGetRootElement(doc);
-    if (root_element == NULL)
+    if (root_element == NULL) {
+        *err = WTAP_ERR_BAD_FILE;
+        *err_info = ws_strdup("peektagged: Media info section data is empty");
         return false;
+    }
 
-    if (xmlStrcmp(root_element->name, (const xmlChar*)"Session") != 0)
+    if (xmlStrcmp(root_element->name, (const xmlChar*)"Session") != 0) {
+        *err = WTAP_ERR_BAD_FILE;
+        *err_info = ws_strdup("peektagged: Media info section data root element isn't Session");
         return false;
+    }
 
     for (xmlNodePtr cur = root_element->children; cur != NULL; cur = cur->next) {
         if (cur->type == XML_ELEMENT_NODE && xmlStrcmp(cur->name, (const xmlChar*)"MediaType") == 0) {
             xmlChar* str_type = xmlNodeGetContent(cur);
             if (str_type != NULL) {
-                if (ws_strtou32((const char*)str_type, NULL, mediaType))
-                    found_media_type = true;
+                if (!wtap_strtou32("peektagged", "MediaTYpe", (const char*)str_type, mediaType, err, err_info)) {
+                    xmlFree(str_type);
+                    return false;
+                }
 
+                found_media_type = true;
                 xmlFree(str_type);
             }
         }
@@ -235,9 +259,12 @@ peektagged_get_media_info(xmlDocPtr doc, uint32_t *mediaType, uint32_t* mediaSub
             xmlChar* str_type = xmlNodeGetContent(cur);
 
             if (str_type != NULL) {
-                if (ws_strtou32((const char*)str_type, NULL, mediaSubType))
-                    found_media_subtype = true;
+                if (!wtap_strtou32("peektagged", "MediaSubType", (const char*)str_type, mediaSubType, err, err_info)) {
+                    xmlFree(str_type);
+                    return false;
+                }
 
+                found_media_subtype = true;
                 xmlFree(str_type);
             }
         }
@@ -720,7 +747,7 @@ peektagged_read_packet(wtap *wth, FILE_T fh, wtap_rec *rec,
             if (rec->rec_header.packet_header.len < 4 || rec->rec_header.packet_header.caplen < 4) {
                 *err = WTAP_ERR_BAD_FILE;
                 *err_info = ws_strdup_printf("peektagged: 802.11 packet has length < 4");
-                return false;
+                return -1;
             }
             rec->rec_header.packet_header.pseudo_header.ieee_802_11.fcs_len = 0;
             rec->rec_header.packet_header.len -= 4;
@@ -739,7 +766,7 @@ peektagged_read_packet(wtap *wth, FILE_T fh, wtap_rec *rec,
         if (rec->rec_header.packet_header.len < 4 || rec->rec_header.packet_header.caplen < 4) {
             *err = WTAP_ERR_BAD_FILE;
             *err_info = ws_strdup_printf("peektagged: Ethernet packet has length < 4");
-            return false;
+            return -1;
         }
         rec->rec_header.packet_header.pseudo_header.eth.fcs_len = 0;
         rec->rec_header.packet_header.len -= 4;
@@ -828,20 +855,26 @@ wtap_open_return_val peektagged_open(wtap* wth, int* err, char** err_info)
     }
     sectionData[length] = 0;
 
-    /* Now section data can be parsed into a proper structure */
+    /*
+     * The magic number is correct, and we read the section data.
+     * Treat this as a Peek tagged file.
+     *
+     * Now section data can be parsed into a proper structure.
+     */
     doc = xmlParseMemory((const char*)sectionData, (int)length);
-    if (doc == NULL)
-        return WTAP_OPEN_NOT_MINE;
-
-    fileVersion = peektagged_get_file_version(doc);
-    xmlFreeDoc(doc);
-    if (fileVersion == 0) {
-        /* Something when wrong trying to retrieve file version, so
-           consider this not a Peek tagged file */
-        return WTAP_OPEN_NOT_MINE;
+    if (doc == NULL) {
+        *err = WTAP_ERR_BAD_FILE;
+        *err_info = ws_strdup("Section data is not valid XML");
+        return WTAP_OPEN_ERROR;
     }
 
-    /* If we got this far, we assume it's a Peek tagged file. */
+    fileVersion = peektagged_get_file_version(doc, err, err_info);
+    xmlFreeDoc(doc);
+    if (fileVersion == 0) {
+        /* Something when wrong trying to retrieve file version */
+        return WTAP_OPEN_ERROR;
+    }
+
     if (fileVersion != 9) {
         /* We only support version 9. */
         *err = WTAP_ERR_UNSUPPORTED;
@@ -868,9 +901,7 @@ wtap_open_return_val peektagged_open(wtap* wth, int* err, char** err_info)
      */
     if (memcmp(ap_hdr.section_id, "cpid", sizeof(ap_hdr.section_id)) == 0) {
         if (!peektagged_skip_section(wth, &ap_hdr, err, err_info)) {
-            if (*err && *err != WTAP_ERR_SHORT_READ)
-                return WTAP_OPEN_ERROR;
-            return WTAP_OPEN_NOT_MINE;
+            return WTAP_OPEN_ERROR;
         }
     }
 
@@ -883,13 +914,22 @@ wtap_open_return_val peektagged_open(wtap* wth, int* err, char** err_info)
     }
 
     length = GUINT32_TO_LE(ap_hdr.section_len);
-    if ((length >= MAX_SECTION_SIZE) || (GUINT32_TO_LE(ap_hdr.section_const) != SECTION_CONST_VALUE))
-        return WTAP_OPEN_NOT_MINE;
+    if (length >= MAX_SECTION_SIZE) {
+        *err = WTAP_ERR_UNSUPPORTED;
+        *err_info = ws_strdup_printf("sess section is %u bytes, longer than maximum section size %u",
+                                     length, MAX_SECTION_SIZE);
+        return WTAP_OPEN_ERROR;
+    }
+    if (GUINT32_TO_LE(ap_hdr.section_const) != SECTION_CONST_VALUE) {
+        *err = WTAP_ERR_UNSUPPORTED;
+        *err_info = ws_strdup_printf("sess section const value is 0x%08x rather than 0x%08x",
+                                     GUINT32_TO_LE(ap_hdr.section_const),
+                                     SECTION_CONST_VALUE);
+        return WTAP_OPEN_ERROR;
+    }
 
     if (!wtap_read_bytes(wth->fh, sectionData, (int)length, err, err_info)) {
-        if (*err != WTAP_ERR_SHORT_READ)
-            return WTAP_OPEN_ERROR;
-        return WTAP_OPEN_NOT_MINE;
+        return WTAP_OPEN_ERROR;
     }
     sectionData[length] = 0;
 
@@ -901,10 +941,8 @@ wtap_open_return_val peektagged_open(wtap* wth, int* err, char** err_info)
         return WTAP_OPEN_ERROR;
     }
 
-    if (!peektagged_get_media_info(doc, &mediaType, &mediaSubType)) {
+    if (!peektagged_get_media_info(doc, &mediaType, &mediaSubType, err, err_info)) {
         xmlFreeDoc(doc);
-        *err = WTAP_ERR_BAD_FILE;
-        *err_info = g_strdup("peektagged: session media tag(s) not found");
         return WTAP_OPEN_ERROR;
     }
 
@@ -929,9 +967,7 @@ wtap_open_return_val peektagged_open(wtap* wth, int* err, char** err_info)
      */
     if (memcmp(ap_hdr.section_id, "cpid", sizeof(ap_hdr.section_id)) == 0) {
         if (!peektagged_skip_section(wth, &ap_hdr, err, err_info)) {
-            if (*err && *err != WTAP_ERR_SHORT_READ)
-                return WTAP_OPEN_ERROR;
-            return WTAP_OPEN_NOT_MINE;
+            return WTAP_OPEN_ERROR;
         }
     }
 
@@ -943,9 +979,6 @@ wtap_open_return_val peektagged_open(wtap* wth, int* err, char** err_info)
         return WTAP_OPEN_ERROR;
     }
 
-    /*
-     * This is an Peek tagged file.
-     */
     wth->file_type_subtype = peektagged_file_type_subtype;
     wth->file_encap = peektagged_encap[mediaSubType];
     wth->subtype_read = peektagged_read;

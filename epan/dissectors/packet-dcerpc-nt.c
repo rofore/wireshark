@@ -17,6 +17,7 @@
 
 
 #include <epan/packet.h>
+#include <epan/exceptions.h>
 #include <epan/expert.h>
 #include <epan/tfs.h>
 
@@ -81,6 +82,9 @@ dissect_ndr_datablob(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
 	uint3264_t len;
 	proto_tree *subtree;
 
+	if (di->conformant_run)
+		return offset;
+
 	subtree = proto_tree_add_subtree(tree, tvb, offset, 0, ett_nt_data_blob, &item,
 			proto_registrar_get_name(hf_index));
 
@@ -90,8 +94,10 @@ dissect_ndr_datablob(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
 		offset = dissect_ndr_uint3264(tvb, offset, pinfo, subtree, di, drep,
 				    hf_nt_data_blob_len, &len);
 	}
-	proto_tree_add_item(subtree, hf_nt_data_blob_data, tvb, offset, (int)len, ENC_NA);
-	offset += (int)len;
+	/* The length comes from the packet: do not let it wrap the offset */
+	tvb_ensure_bytes_exist64(tvb, offset, len);
+	proto_tree_add_item(subtree, hf_nt_data_blob_data, tvb, offset, (unsigned)len, ENC_NA);
+	offset += (unsigned)len;
 	return offset;
 }
 
@@ -205,7 +211,7 @@ dissect_ndr_counted_string(tvbuff_t *tvb, unsigned offset,
 }
 
 /* Dissect a counted string as a callback to dissect_ndr_pointer().
-   This doesn't add a adds a proto item and subtreee for the string as
+   This doesn't add a adds a proto item and subtree for the string as
    the pointer dissection already creates one. */
 
 unsigned
@@ -270,6 +276,31 @@ dissect_ndr_counted_byte_array_cb(tvbuff_t *tvb, unsigned offset,
 	return offset;
 }
 
+/*
+ * Find the data of a conformant varying string or array that a callback
+ * is given, after its header: max count, offset and actual count, each 4
+ * octets aligned to 4 in NDR and 8 octets aligned to 8 in NDR64.
+ */
+static bool
+ndr_cv_data(dcerpc_info *di, unsigned *start_offset, unsigned end_offset,
+	    unsigned *length)
+{
+	unsigned header;
+
+	if (di->call_data->flags & DCERPC_IS_NDR64) {
+		header = 24;
+		*start_offset = WS_ROUNDUP_8(*start_offset);
+	} else {
+		header = 12;
+		*start_offset = WS_ROUNDUP_4(*start_offset);
+	}
+	if (end_offset <= *start_offset || end_offset - *start_offset <= header)
+		return false;
+	*start_offset += header;
+	*length = end_offset - *start_offset;
+	return true;
+}
+
 static void cb_byte_array_postprocess(packet_info *pinfo, proto_tree *tree _U_,
 			proto_item *item, dcerpc_info *di _U_, tvbuff_t *tvb,
 			unsigned start_offset, unsigned end_offset,
@@ -279,16 +310,14 @@ static void cb_byte_array_postprocess(packet_info *pinfo, proto_tree *tree _U_,
 	int levels = CB_STR_ITEM_LEVELS(options);
 	char *s;
 
-	/* Align start_offset on 4-byte boundary. */
-
-	start_offset = WS_ROUNDUP_4(start_offset);
+	unsigned length;
 
 	/* Get byte array value */
 
-	if ((end_offset - start_offset) <= 12)
+	if (!ndr_cv_data(di, &start_offset, end_offset, &length))
 		return;
 
-	s = tvb_bytes_to_str(pinfo->pool, tvb, start_offset + 12, (end_offset - start_offset - 12) );
+	s = tvb_bytes_to_str(pinfo->pool, tvb, start_offset, length);
 
 	/* Append string to COL_INFO */
 
@@ -415,7 +444,7 @@ dissect_ndr_lsa_String(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, proto
 	old_offset = offset;
 	hf_info=proto_registrar_get_nth(hfindex);
 
-	tree = proto_tree_add_subtree_format(parent_tree, tvb, offset, 0, ett_lsa_String, &item, "%s: ", hf_info->name);
+	tree = proto_tree_add_subtree_format(parent_tree, tvb, offset, 0, ett_lsa_String, &item, "%s", hf_info->name);
 
 	offset = PIDL_dissect_uint16(tvb, offset, pinfo, tree, di, drep, hf_lsa_String_name_len, 0);
 
@@ -519,6 +548,11 @@ dissect_ndr_nt_NTTIME_1sec (tvbuff_t *tvb, unsigned offset,
  * only if that frame is within the interval [first frame,last frame].
  * The list is sorted by "first frame".
  *
+ * A close of a handle whose latest instance is already closed does not
+ * fall in that interval. It updates that instance instead of appending
+ * a new one: N extra closes of one value would otherwise cost O(N)
+ * entries and O(N^2) list walks.
+ *
  * This doesn't handle the case of a handle being opened in frame N and
  * re-opened in frame M, where N < M, with no intervening close, but I'm
  * not sure anything can handle that if it's within the same DCE RPC
@@ -531,6 +565,8 @@ typedef struct {
 
 typedef struct {
 	pol_value *list;		 /* List of policy handle entries */
+	pol_value *last;		 /* Last entry of the list */
+	wmem_tree_t *by_first;		 /* first_frame -> pol_value */
 } pol_hash_value;
 
 static wmem_map_t *pol_hash;
@@ -541,11 +577,13 @@ static unsigned pol_hash_fn(const void *k)
 {
 	const pol_hash_key *key = (const pol_hash_key *)k;
 
-	/* Bytes 4-7 of the policy handle are a timestamp so should make a
-	   reasonable hash value */
-
-	return key->policy_hnd[4] + (key->policy_hnd[5] << 8) +
-		(key->policy_hnd[6] << 16) + ((unsigned)key->policy_hnd[7] << 24);
+	/*
+	 * Hash every byte. Bytes 4-7 are a timestamp in many policy
+	 * handles, so hashing only those puts every handle that shares
+	 * them in one bucket. Lookups then walk a chain, and a stream
+	 * of such handles is quadratic.
+	 */
+	return wmem_strong_hash(key->policy_hnd, sizeof(key->policy_hnd));
 }
 
 /* Return true if a policy handle is all zeros */
@@ -599,12 +637,10 @@ static pol_value *find_pol_handle(e_ctx_hnd *policy_hnd, uint32_t frame,
 		 * there is no right answer for that, so the instance
 		 * opened in frame N is as right as anything else.
 		 */
-		for (pol = (*valuep)->list; pol != NULL; pol = pol->next) {
-			if (pol->first_frame <= frame &&
-			    (pol->last_frame == 0 ||
-			     pol->last_frame >= frame))
-				break;	/* found one */
-		}
+		pol = (pol_value *)wmem_tree_lookup32_le((*valuep)->by_first, frame);
+		if (pol != NULL &&
+		    pol->last_frame != 0 && pol->last_frame < frame)
+			pol = NULL;
 		return pol;
 	} else {
 		/*
@@ -614,11 +650,10 @@ static pol_value *find_pol_handle(e_ctx_hnd *policy_hnd, uint32_t frame,
 	}
 }
 
-static void add_pol_handle(e_ctx_hnd *policy_hnd, uint32_t frame,
+static void add_pol_handle(e_ctx_hnd *policy_hnd, uint32_t frame _U_,
 			   pol_value *pol, pol_hash_value *value)
 {
 	pol_hash_key *key;
-	pol_value *polprev, *polnext;
 
 	if (value == NULL) {
 		/*
@@ -629,42 +664,26 @@ static void add_pol_handle(e_ctx_hnd *policy_hnd, uint32_t frame,
 		 */
 		value = wmem_new(wmem_file_scope(), pol_hash_value);
 		value->list = pol;
+		value->last = pol;
+		value->by_first = wmem_tree_new(wmem_file_scope());
 		pol->next = NULL;
 		key = wmem_new(wmem_file_scope(), pol_hash_key);
 		memcpy(&key->policy_hnd, policy_hnd, sizeof(key->policy_hnd));
 		wmem_map_insert(pol_hash, key, value);
 	} else {
 		/*
-		 * Put the new value in the hash value's policy handle
-		 * list so that it's sorted by the first frame in
-		 * which it appeared.
-		 *
-		 * Search for the first entry whose first frame number
-		 * is greater than the current frame number, if any.
+		 * The database is only built on the first pass, which sees
+		 * the frames in order, so the new value has the highest
+		 * first frame of the list: append it in constant time.
 		 */
-		for (polnext = value->list, polprev = NULL;
-		    polnext != NULL && polnext->first_frame <= frame;
-		    polprev = polnext, polnext = polnext->next)
-			;
-
-		/*
-		 * "polprev" points to the entry in the list after
-		 * which we should put the new entry; if it's null,
-		 * that means we should put it at the beginning of
-		 * the list.
-		 */
-		if (polprev == NULL)
-			value->list = pol;
+		pol->next = NULL;
+		if (value->last != NULL)
+			value->last->next = pol;
 		else
-			polprev->next = pol;
-
-		/*
-		 * "polnext" points to the entry in the list before
-		 * which we should put the new entry; if it's null,
-		 * that means we should put it at the end of the list.
-		 */
-		pol->next = polnext;
+			value->list = pol;
+		value->last = pol;
 	}
+	wmem_tree_insert32(value->by_first, pol->first_frame, pol);
 }
 
 /* Store the open and close frame numbers of a policy handle */
@@ -714,13 +733,45 @@ void dcerpc_smb_store_pol_pkts(e_ctx_hnd *policy_hnd, packet_info *pinfo,
 			if (pol->first_frame == pinfo->num &&
 			    pol->last_frame == 0)
 				return;
-			pol->last_frame = pinfo->num;
+			pol->last_frame = pinfo->num - 1;
 			pol = NULL;
 		} else {
 			if (param & PIDL_POLHND_CLOSE) {
-				pol->close_frame = pinfo->num;
+				/*
+				 * Keep the first close. A second call in this
+				 * frame, or a later close that still falls in
+				 * the instance, must not replace it.
+				 */
+				if (pol->close_frame == 0)
+					pol->close_frame = pinfo->num;
 				pol->last_frame = pinfo->num;
 			}
+			return;
+		}
+	}
+
+	/*
+	 * Nothing covers this frame. A close whose latest instance is
+	 * already closed used to allocate another node and walk the
+	 * list to insert it. Point the close at that instance instead.
+	 *
+	 * An open falls through to the allocation below on purpose: it
+	 * has closed the previous instance implicitly and starts a new one.
+	 */
+	if (value != NULL &&
+	    (param & PIDL_POLHND_CLOSE) && !(param & PIDL_POLHND_OPEN)) {
+		pol_value *last = value->last;
+
+		if (last != NULL && last->last_frame != 0 &&
+		    last->last_frame < pinfo->num) {
+			/*
+			 * Keep the frame that closed the handle. A retry,
+			 * including one that fails, must not hide it.
+			 * Extend the range so this close is the same instance.
+			 */
+			if (last->close_frame == 0)
+				last->close_frame = pinfo->num;
+			last->last_frame = pinfo->num;
 			return;
 		}
 	}
@@ -827,9 +878,8 @@ void dcerpc_store_polhnd_name(e_ctx_hnd *policy_hnd, packet_info *pinfo,
 /*
  * Retrieve a policy handle.
  *
- * XXX - should this get a "param" argument, and match even closed
- * policy handles if the call closes the handle, so we can handle
- * retransmitted close operations?
+ * A later close of an already-closed instance extends that instance's
+ * last frame, so a retransmitted close matches here.
  */
 
 bool dcerpc_fetch_polhnd_data(e_ctx_hnd *policy_hnd,
@@ -1175,6 +1225,9 @@ dissect_dcerpc_uint8s(tvbuff_t *tvb, unsigned offset, packet_info *pinfo _U_,
 {
 	const uint8_t *data;
 
+	/* The count comes from the packet */
+	if (length < 0)
+		THROW(ReportedBoundsError);
 	data = (const uint8_t *)tvb_get_ptr(tvb, offset, length);
 
 	/* This should be an FT_BYTES, so the byte order should not matter */
@@ -1211,6 +1264,10 @@ dissect_dcerpc_uint16s(tvbuff_t *tvb, unsigned offset, packet_info *pinfo _U_,
 	   or something such as that, with each pair of octets
 	   displayed as a single unit, in which case the byte order
 	   would matter, so we'll calculate the byte order here.  */
+	/* The count comes from the packet: twice it must not overflow */
+	if (length < 0)
+		THROW(ReportedBoundsError);
+	tvb_ensure_bytes_exist64(tvb, offset, 2 * (uint64_t)length);
 	proto_tree_add_item (tree, hfindex, tvb, offset, length * 2, DREP_ENC_INTEGER(drep));
 
 	return offset + length * 2;
@@ -1231,6 +1288,21 @@ dissect_ndr_uint16s(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
 
 	return dissect_dcerpc_uint16s(tvb, offset, pinfo,
 				      tree, drep, hfindex, length);
+}
+
+/*
+ * Save a string in the call value for the code that runs later in the
+ * call or for the response. The copy has file scope, so do not make
+ * another one when a later pass saves the string that is already there:
+ * re-dissecting a frame would otherwise grow memory on every pass.
+ */
+static void
+dcerpc_nt_save_private(dcerpc_call_value *dcv, const char *s)
+{
+	if (dcv->private_data && s &&
+	    strcmp((const char *)dcv->private_data, s) == 0)
+		return;
+	dcv->private_data = wmem_strdup(wmem_file_scope(), s);
 }
 
 static void cb_str_postprocess_options(packet_info *pinfo,
@@ -1276,7 +1348,7 @@ static void cb_str_postprocess_options(packet_info *pinfo,
 	/* Save string to dcv->private_data */
 	if (options & CB_STR_SAVE) {
 		dcerpc_call_value *dcv = (dcerpc_call_value *)di->call_data;
-		dcv->private_data = wmem_strdup(wmem_file_scope(), s);
+		dcerpc_nt_save_private(dcv, s);
 	}
 }
 
@@ -1291,13 +1363,11 @@ void cb_wstr_postprocess(packet_info *pinfo, proto_tree *tree _U_,
 	int options = GPOINTER_TO_INT(callback_args);
 	const char *s;
 
-	/* Align start_offset on 4-byte boundary. */
-
-	start_offset = WS_ROUNDUP_4(start_offset);
+	unsigned length;
 
 	/* Get string value */
 
-	if ((end_offset - start_offset) <= 12)
+	if (!ndr_cv_data(di, &start_offset, end_offset, &length))
 		return;		/* XXX: Use unistr2 dissector instead? */
 
 	/*
@@ -1309,7 +1379,7 @@ void cb_wstr_postprocess(packet_info *pinfo, proto_tree *tree _U_,
 	 * efforts of that routine?
 	 */
 	s = (char*)tvb_get_string_enc(pinfo->pool,
-		tvb, start_offset + 12, end_offset - start_offset - 12,
+		tvb, start_offset, length,
 		ENC_UTF_16|ENC_LITTLE_ENDIAN);
 
 	cb_str_postprocess_options(pinfo, item, di, options, s);
@@ -1323,13 +1393,11 @@ void cb_str_postprocess(packet_info *pinfo, proto_tree *tree _U_,
 	int options = GPOINTER_TO_INT(callback_args);
 	const char *s;
 
-	/* Align start_offset on 4-byte boundary. */
-
-	start_offset = WS_ROUNDUP_4(start_offset);
+	unsigned length;
 
 	/* Get string value */
 
-	if ((end_offset - start_offset) <= 12)
+	if (!ndr_cv_data(di, &start_offset, end_offset, &length))
 		return;		/* XXX: Use unistr2 dissector instead? */
 
 	/*
@@ -1341,7 +1409,7 @@ void cb_str_postprocess(packet_info *pinfo, proto_tree *tree _U_,
 	 * efforts of that routine?
 	 */
 	s = (char*)tvb_get_string_enc(pinfo->pool,
-		tvb, start_offset + 12, (end_offset - start_offset - 12), ENC_ASCII);
+		tvb, start_offset, length, ENC_ASCII);
 
 	cb_str_postprocess_options(pinfo, item, di, options, s);
 }
@@ -1413,7 +1481,7 @@ dissect_ndr_nt_SID28(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
 		 * so we need to make its private data have
 		 * session duration as well.
 		 */
-		dcv->private_data = wmem_strdup(wmem_file_scope(), sid_str);
+		dcerpc_nt_save_private(dcv, sid_str);
 	}
 
 	return offset;
@@ -1456,7 +1524,7 @@ dissect_ndr_nt_SID(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
 		 * so we need to make its private data have
 		 * session duration as well.
 		 */
-		dcv->private_data = wmem_strdup(wmem_file_scope(), sid_str);
+		dcerpc_nt_save_private(dcv, sid_str);
 	}
 
 	return offset;
@@ -2118,7 +2186,7 @@ void dcerpc_smb_init(int proto_dcerpc)
 		&ett_nt_MIDL_BLOB,
 	};
 	static ei_register_info ei[] = {
-		{ &ei_dcerpc_nt_badsid, { "dcerpc.nt.badsid", PI_MALFORMED, PI_ERROR, "Association rejected", EXPFILL }},
+		{ &ei_dcerpc_nt_badsid, { "dcerpc.nt.badsid", PI_MALFORMED, PI_ERROR, "SID longer than its 28-octet field", EXPFILL }},
 	};
 
 	/* Register ett's and hf's */

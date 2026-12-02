@@ -33,6 +33,7 @@
 #include <epan/show_exception.h>
 #include <epan/expert.h> /* Include only as needed */
 #include <epan/prefs.h>  /* Include only as needed */
+#include <epan/proto_data.h>
 #include "packet-ieee802154.h"
 #include "packet-btle.h"
 
@@ -203,7 +204,7 @@ typedef enum
 static dissector_handle_t silabs_dch_handle;
 
 /* Handoff dissector handles */
-static dissector_handle_t ieee802154_handle;
+static dissector_handle_t ieee802154fcs_handle;
 static dissector_handle_t ieee802154nofcs_handle;
 static dissector_handle_t btle_handle;
 
@@ -720,7 +721,7 @@ dissect_silabs_ieee802154_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tre
     if (crc_len > 0)
     {
       int fcs_type = crc_len == 2 ? IEEE802154_FCS_16_BIT : IEEE802154_FCS_32_BIT;
-      call_dissector_with_data(ieee802154_handle, next_tvb, pinfo, tree, &fcs_type);
+      call_dissector_with_data(ieee802154fcs_handle, next_tvb, pinfo, tree, &fcs_type);
     }
     else
     {
@@ -797,7 +798,20 @@ dissect_silabs_ble_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     if (access_address != ACCESS_ADDRESS_ADVERTISING)
     {
       memset(&context_storage, 0, sizeof(context_storage));
-      uint8_t device_role = lookup_ble_connection_role(interface_id, access_address);
+      uint8_t device_role;
+      /* Keep the role found on the first pass for this frame, so that
+         later passes do not see roles learned from later frames. */
+      uint8_t *stored_role = (uint8_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_silabs_dch, 0);
+      if (stored_role) {
+        device_role = *stored_role;
+      } else {
+        device_role = lookup_ble_connection_role(interface_id, access_address);
+        if (!PINFO_FD_VISITED(pinfo)) {
+          stored_role = wmem_new(wmem_file_scope(), uint8_t);
+          *stored_role = device_role;
+          p_add_proto_data(wmem_file_scope(), pinfo, proto_silabs_dch, 0, stored_role);
+        }
+      }
       if (device_role != BTLE_DIR_UNKNOWN)
       {
         if (is_tx)
@@ -1523,7 +1537,8 @@ void proto_register_silabs_dch(void)
  */
 void proto_reg_handoff_silabs_dch(void)
 {
-  ieee802154_handle = find_dissector("wpan");
+  /* FCS is the IEEE 802.15.4 CRC, with a length determined by the protocol ID. */
+  ieee802154fcs_handle = find_dissector("wpan_fcs");
   ieee802154nofcs_handle = find_dissector("wpan_nofcs");
   btle_handle = find_dissector("btle");
   // Register top-level handoff, so that the toplevel WTAP will be

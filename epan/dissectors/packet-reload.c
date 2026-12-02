@@ -1018,7 +1018,7 @@ get_reload_message_length(packet_info *pinfo _U_, tvbuff_t *tvb, int offset)
 }
 
 static int
-dissect_opaque_string_or_data(tvbuff_t *tvb, packet_info *pinfo,proto_tree *tree, int anchor_index, uint16_t offset, uint16_t length_size, int32_t max_field_length, bool is_string)
+dissect_opaque_string_or_data(tvbuff_t *tvb, packet_info *pinfo,proto_tree *tree, int anchor_index, unsigned offset, uint16_t length_size, int32_t max_field_length, bool is_string)
 {
   proto_tree *opaque_tree;
   proto_item *ti_anchor;
@@ -1103,16 +1103,16 @@ dissect_opaque_string_or_data(tvbuff_t *tvb, packet_info *pinfo,proto_tree *tree
 }
 
 static int
-dissect_opaque(tvbuff_t *tvb, packet_info *pinfo,proto_tree *tree, int anchor_index, uint16_t offset, uint16_t length_size, int32_t max_field_length) {
+dissect_opaque(tvbuff_t *tvb, packet_info *pinfo,proto_tree *tree, int anchor_index, unsigned offset, uint16_t length_size, int32_t max_field_length) {
   return dissect_opaque_string_or_data(tvb, pinfo, tree, anchor_index, offset, length_size, max_field_length, false);
 }
 
 static int
-dissect_opaque_string(tvbuff_t *tvb, packet_info *pinfo,proto_tree *tree, int anchor_index, uint16_t offset, uint16_t length_size, int32_t max_field_length) {
+dissect_opaque_string(tvbuff_t *tvb, packet_info *pinfo,proto_tree *tree, int anchor_index, unsigned offset, uint16_t length_size, int32_t max_field_length) {
   return dissect_opaque_string_or_data(tvb, pinfo, tree, anchor_index, offset, length_size, max_field_length, true);
 }
 
-static int dissect_length(tvbuff_t *tvb, proto_tree *tree, uint16_t offset,  uint16_t length_size) {
+static int dissect_length(tvbuff_t *tvb, proto_tree *tree, unsigned offset,  uint16_t length_size) {
   switch (length_size) {
   case 1:
     proto_tree_add_item(tree, hf_reload_length_uint8, tvb, offset, 1, ENC_BIG_ENDIAN);
@@ -1136,7 +1136,7 @@ static int dissect_length(tvbuff_t *tvb, proto_tree *tree, uint16_t offset,  uin
   return 0;
 }
 
-static int dissect_resourceid(int anchor, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+static int dissect_resourceid(int anchor, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_local;
   proto_tree *local_tree;
@@ -1171,7 +1171,7 @@ static int dissect_resourceid(int anchor, tvbuff_t *tvb, packet_info *pinfo, pro
   return 1+local_length;
 }
 
-static int dissect_nodeid(int anchor, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+static int dissect_nodeid(int anchor, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_nodeid;
   int         hf = hf_reload_nodeid;
@@ -1219,7 +1219,7 @@ static int dissect_nodeid(int anchor, tvbuff_t *tvb, packet_info *pinfo, proto_t
 }
 
 static int
-dissect_destination(int anchor, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+dissect_destination(int anchor, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   uint8_t     destination_type;
   proto_tree *destination_tree;
@@ -1283,7 +1283,7 @@ dissect_destination(int anchor, tvbuff_t *tvb, packet_info *pinfo, proto_tree *t
 
 
 static int
-dissect_destination_list(tvbuff_t *tvb, packet_info *pinfo, proto_tree *list_tree, uint16_t offset, uint16_t length, int *numDestinations)
+dissect_destination_list(tvbuff_t *tvb, packet_info *pinfo, proto_tree *list_tree, unsigned offset, uint16_t length, int *numDestinations)
 {
   int local_offset = 0;
   int local_increment;
@@ -1299,7 +1299,7 @@ dissect_destination_list(tvbuff_t *tvb, packet_info *pinfo, proto_tree *list_tre
 }
 
 static int
-dissect_probe_information(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+dissect_probe_information(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_probe_information;
   proto_tree *probe_information_tree;
@@ -1359,7 +1359,7 @@ dissect_probe_information(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, u
 
 
 static int
-dissect_ipaddressport(int anchor, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset)
+dissect_ipaddressport(int anchor, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset)
 {
   proto_item *ti_ipaddressport;
   proto_tree *ipaddressport_tree;
@@ -1404,7 +1404,7 @@ dissect_ipaddressport(int anchor, tvbuff_t *tvb, packet_info *pinfo, proto_tree 
   {
     proto_item *ti_ipv6;
     proto_tree *ipv6_tree;
-    ti_ipv6 = proto_tree_add_item(ipaddressport_tree, hf_reload_ipv6addrport, tvb, offset, 6, ENC_NA);
+    ti_ipv6 = proto_tree_add_item(ipaddressport_tree, hf_reload_ipv6addrport, tvb, offset, 18, ENC_NA);
     proto_item_append_text(ti_ipv6, ": %s:%d", tvb_ip6_to_str(pinfo->pool, tvb, offset),tvb_get_ntohs(tvb,offset+16));
     ipv6_tree = proto_item_add_subtree(ti_ipv6, ett_reload_ipv6addrport);
     proto_tree_add_item(ipv6_tree, hf_reload_ipv6addr, tvb, offset, 16, ENC_NA);
@@ -1421,7 +1421,7 @@ dissect_ipaddressport(int anchor, tvbuff_t *tvb, packet_info *pinfo, proto_tree 
 }
 
 static int
-dissect_icecandidates(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+dissect_icecandidates(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_icecandidates;
   proto_tree *icecandidates_tree;
@@ -1500,7 +1500,7 @@ dissect_icecandidates(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint1
     {
       uint32_t priority;
 
-      proto_tree_add_item_ret_uint(icecandidate_tree, hf_reload_icecandidate_priority, tvb, offset+local_offset + icecandidates_offset, 4, ENC_BIG_ENDIAN, &priority);
+      proto_tree_add_item_ret_uint(icecandidate_tree, hf_reload_icecandidate_priority, tvb, offset+local_offset + icecandidates_offset + icecandidate_offset, 4, ENC_BIG_ENDIAN, &priority);
       icecandidate_offset += 4;
       proto_tree_add_item(icecandidate_tree, hf_reload_icecandidate_type, tvb,
                           offset+local_offset+icecandidates_offset+icecandidate_offset, 1, ENC_BIG_ENDIAN);
@@ -1579,7 +1579,7 @@ dissect_icecandidates(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint1
 }
 
 static int
-dissect_attachreqans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+dissect_attachreqans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_attachreqans;
   proto_tree *attachreqans_tree;
@@ -1641,7 +1641,7 @@ dissect_attachreqans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16
 
 
 static int
-dissect_sipregistration(tvbuff_t *tvb, packet_info *pinfo,proto_tree *tree, uint16_t offset, uint16_t length)
+dissect_sipregistration(tvbuff_t *tvb, packet_info *pinfo,proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_local, *ti_sipregistrationdata;
   proto_tree *local_tree, *sipregistrationdata_tree;
@@ -1654,11 +1654,10 @@ dissect_sipregistration(tvbuff_t *tvb, packet_info *pinfo,proto_tree *tree, uint
 
   proto_tree_add_item_ret_uint8(local_tree, hf_reload_sipregistration_type, tvb,offset+local_offset,1, ENC_BIG_ENDIAN, &type);
   local_offset += 1;
-  length_field = tvb_get_ntohs(tvb, offset+local_offset);
-  proto_tree_add_item(local_tree, hf_reload_length_uint16, tvb,offset+local_offset,2, ENC_BIG_ENDIAN);
+  proto_tree_add_item_ret_uint16(local_tree, hf_reload_length_uint16, tvb,offset+local_offset,2, ENC_BIG_ENDIAN, &length_field);
   local_offset += 2;
   if (length_field>0) {
-    ti_sipregistrationdata = proto_tree_add_item(local_tree, hf_reload_sipregistration_data, tvb, offset, length_field, ENC_NA);
+    ti_sipregistrationdata = proto_tree_add_item(local_tree, hf_reload_sipregistration_data, tvb, offset+local_offset, length_field, ENC_NA);
     sipregistrationdata_tree = proto_item_add_subtree(ti_sipregistrationdata, ett_reload_sipregistration_data);
 
     switch(type) {
@@ -1693,7 +1692,7 @@ dissect_sipregistration(tvbuff_t *tvb, packet_info *pinfo,proto_tree *tree, uint
 }
 
 static int
-dissect_turnserver(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+dissect_turnserver(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_local;
   proto_tree *local_tree;
@@ -1709,7 +1708,7 @@ dissect_turnserver(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t
   return local_offset;
 }
 
-static int dissect_redirserviceproviderdata(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+static int dissect_redirserviceproviderdata(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_local;
   proto_tree *local_tree;
@@ -1727,7 +1726,7 @@ static int dissect_redirserviceproviderdata(tvbuff_t *tvb, packet_info *pinfo, p
   return length;
 }
 
-static int dissect_redirserviceprovider(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+static int dissect_redirserviceprovider(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_local;
   proto_tree *local_tree;
@@ -1753,7 +1752,7 @@ static int dissect_redirserviceprovider(tvbuff_t *tvb, packet_info *pinfo, proto
   return (2+length_field);
 }
 
-static int dissect_datavalue(int anchor, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length, bool meta, kind_t *kind) {
+static int dissect_datavalue(int anchor, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length, bool meta, kind_t *kind) {
   proto_item *ti_datavalue;
   proto_tree *datavalue_tree;
 
@@ -1775,12 +1774,12 @@ static int dissect_datavalue(int anchor, tvbuff_t *tvb, packet_info *pinfo, prot
     datavalue_tree = proto_item_add_subtree(ti_datavalue,ett_reload_datavalue);
     proto_tree_add_item(datavalue_tree, hf_reload_datavalue_exists, tvb, offset, 1, ENC_BIG_ENDIAN);
     if (kind != NULL) {
+      uint32_t length_field;
       switch(kind->id) {
 
       case DATAKINDID_TURNSERVICE:
       {
-        uint32_t length_field = tvb_get_ntohl(tvb, offset+1);
-        proto_tree_add_item(datavalue_tree,  hf_reload_length_uint32, tvb, offset+1,4, ENC_BIG_ENDIAN);
+        proto_tree_add_item_ret_uint(datavalue_tree,  hf_reload_length_uint32, tvb, offset+1,4, ENC_BIG_ENDIAN, &length_field);
         if (length_field>0) {
           dissect_turnserver(tvb, pinfo, datavalue_tree, offset+1+4, length_field);
         }
@@ -1789,8 +1788,7 @@ static int dissect_datavalue(int anchor, tvbuff_t *tvb, packet_info *pinfo, prot
 
       case DATAKINDID_SIP_REGISTRATION:
       {
-        uint32_t length_field = tvb_get_ntohl(tvb, offset+1);
-        proto_tree_add_item(datavalue_tree,  hf_reload_length_uint32, tvb, offset+1,4, ENC_BIG_ENDIAN);
+        proto_tree_add_item_ret_uint(datavalue_tree,  hf_reload_length_uint32, tvb, offset+1,4, ENC_BIG_ENDIAN, &length_field);
         if (length_field>0) {
           dissect_sipregistration(tvb, pinfo, datavalue_tree, offset+1+4, length_field);
         }
@@ -1800,8 +1798,7 @@ static int dissect_datavalue(int anchor, tvbuff_t *tvb, packet_info *pinfo, prot
       case DATAKINDID_CERTIFICATE_BY_NODE:
       case DATAKINDID_CERTIFICATE_BY_USER:
       {
-        uint32_t length_field = tvb_get_ntohl(tvb, offset+1);
-        proto_tree_add_item(datavalue_tree,  hf_reload_length_uint32, tvb, offset+1,4, ENC_BIG_ENDIAN);
+        proto_tree_add_item_ret_uint(datavalue_tree,  hf_reload_length_uint32, tvb, offset+1,4, ENC_BIG_ENDIAN, &length_field);
         if (length_field>0) {
           asn1_ctx_t asn1_ctx;
 
@@ -1814,8 +1811,7 @@ static int dissect_datavalue(int anchor, tvbuff_t *tvb, packet_info *pinfo, prot
 
       case DATAKINDID_REDIR:
       {
-        uint32_t length_field = tvb_get_ntohl(tvb, offset+1);
-        proto_tree_add_item(datavalue_tree,  hf_reload_length_uint32, tvb, offset+1,4, ENC_BIG_ENDIAN);
+        proto_tree_add_item_ret_uint(datavalue_tree,  hf_reload_length_uint32, tvb, offset+1,4, ENC_BIG_ENDIAN, &length_field);
         if (length_field>0) {
           dissect_redirserviceprovider(tvb, pinfo, datavalue_tree, offset+1+4, length_field);
         }
@@ -1867,7 +1863,7 @@ static int dissect_datavalue(int anchor, tvbuff_t *tvb, packet_info *pinfo, prot
   return 0;
 }
 
-static unsigned getDataValueLength(tvbuff_t *tvb, uint16_t offset, bool meta) {
+static unsigned getDataValueLength(tvbuff_t *tvb, unsigned offset, bool meta) {
   if (meta != true) {
     unsigned value_length = tvb_get_ntohl(tvb,offset+1);
     return (1+4+value_length);
@@ -1879,7 +1875,7 @@ static unsigned getDataValueLength(tvbuff_t *tvb, uint16_t offset, bool meta) {
   return 0;
 }
 
-static int dissect_arrayentry(int anchor, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length, bool meta, kind_t *kind) {
+static int dissect_arrayentry(int anchor, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length, bool meta, kind_t *kind) {
   proto_item *ti_arrayentry, *ti_index;
   proto_tree *arrayentry_tree;
   int         data_length = getDataValueLength(tvb, offset+4, meta);
@@ -1910,7 +1906,7 @@ static int dissect_arrayentry(int anchor, tvbuff_t *tvb, packet_info *pinfo, pro
   return (4+data_length);
 }
 
-static int dissect_dictionaryentry(int anchor, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length, bool meta, kind_t *kind) {
+static int dissect_dictionaryentry(int anchor, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length, bool meta, kind_t *kind) {
   proto_item *ti_dictionaryentry;
   proto_tree *dictionaryentry_tree;
   int         local_offset = 0;
@@ -1983,7 +1979,7 @@ static int dissect_dictionaryentry(int anchor, tvbuff_t *tvb, packet_info *pinfo
 }
 
 static int
-dissect_signature(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset)
+dissect_signature(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset)
 {
   int         local_offset = 0;
   proto_item *ti_signature;
@@ -2082,7 +2078,7 @@ dissect_signature(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t 
 
 
 static int
-dissect_storeddata(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length, kind_t *kind, bool meta)
+dissect_storeddata(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length, kind_t *kind, bool meta)
 {
   proto_item *ti_storeddata;
   proto_tree *storeddata_tree;
@@ -2152,7 +2148,7 @@ dissect_storeddata(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t
 
 
 static int
-dissect_kindid(int anchor, tvbuff_t *tvb, proto_tree *tree, uint16_t offset, kind_t **kind)
+dissect_kindid(int anchor, tvbuff_t *tvb, proto_tree *tree, unsigned offset, kind_t **kind)
 {
   proto_item *ti_kindid;
   uint32_t    kindid = 0;
@@ -2175,7 +2171,7 @@ dissect_kindid(int anchor, tvbuff_t *tvb, proto_tree *tree, uint16_t offset, kin
 }
 
 static int
-dissect_kinddata(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length, bool meta)
+dissect_kinddata(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length, bool meta)
 {
   proto_item *ti_kinddata;
   proto_item *kinddata_tree;
@@ -2234,12 +2230,12 @@ dissect_kinddata(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t o
   return local_offset;
 }
 
-static int dissect_nodeid_list(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length, int hf)
+static int dissect_nodeid_list(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length, int hf)
 {
   uint16_t    list_length;
   uint16_t    local_offset   = 0;
   int32_t     list_offset    = 0;
-  uint16_t    list_increment = 0;
+  uint16_t    list_increment;
   int         nNodeIds       = 0;
   proto_item *ti_local;
   proto_tree *local_tree;
@@ -2249,6 +2245,7 @@ static int dissect_nodeid_list(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tr
   if (list_length+2>length) {
     ti_local = proto_tree_add_item(tree, hf, tvb, offset, length, ENC_NA);
     expert_add_info_format(pinfo, ti_local, &ei_reload_truncated_field, "Truncated NodeId list");
+    return length;
   }
   ti_local = proto_tree_add_item(tree, hf, tvb, offset,  list_length+2, ENC_NA);
   proto_item_append_text(ti_local, " (NodeId<%d>)", list_length);
@@ -2259,7 +2256,7 @@ static int dissect_nodeid_list(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tr
   while (list_offset >= 0 && list_offset < list_length) {
     dissect_nodeid(-1, tvb, pinfo, local_tree, offset+local_offset+list_offset,list_length-list_offset);
     list_increment = reload_nodeid_length;
-    if (list_increment <= 0) break;
+    if (list_increment == 0) break;
     list_offset += list_increment;
     nNodeIds++;
   }
@@ -2270,7 +2267,7 @@ static int dissect_nodeid_list(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tr
 
 
 static int
-dissect_storekindresponse(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+dissect_storekindresponse(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_local;
   proto_tree *local_tree;
@@ -2299,7 +2296,7 @@ dissect_storekindresponse(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, u
 }
 
 static int
-dissect_storeans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+dissect_storeans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_local, *ti_kind_responses;
   proto_tree *local_tree, *kind_responses_tree;
@@ -2330,7 +2327,7 @@ dissect_storeans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t o
 }
 
 static int
-dissect_storereq(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+dissect_storereq(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_storereq;
   proto_tree *storereq_tree;
@@ -2401,12 +2398,12 @@ dissect_storereq(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t o
   return local_offset;
 }
 
-static int dissect_arrayrange(tvbuff_t *tvb, proto_tree *tree, uint16_t offset) {
+static int dissect_arrayrange(tvbuff_t *tvb, proto_tree *tree, unsigned offset) {
   proto_item *ti;
   int32_t     first;
   int32_t     last;
 
-  ti = proto_tree_add_item(tree, hf_reload_arrayrange, tvb, offset, (16), ENC_NA);
+  ti = proto_tree_add_item(tree, hf_reload_arrayrange, tvb, offset, 8, ENC_NA);
   first =  tvb_get_ntohl(tvb, offset);
   last  =  tvb_get_ntohl(tvb, offset+4);
 
@@ -2421,7 +2418,7 @@ static int dissect_arrayrange(tvbuff_t *tvb, proto_tree *tree, uint16_t offset) 
 
 }
 static int
-dissect_storeddataspecifier(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+dissect_storeddataspecifier(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   uint16_t    length_field, local_offset = 0;
   proto_item *ti_storeddataspecifier;
@@ -2474,11 +2471,17 @@ dissect_storeddataspecifier(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
       int32_t     keys_offset = 0;
       uint16_t    keys_length = tvb_get_ntohs(tvb, offset+local_offset);
       int         nKeys       = 0;
+      /* The keys must fit in what the specifier's length field covers */
+      if (length_field < 2) {
+        keys_length = 0;
+      } else if (keys_length > length_field - 2) {
+        keys_length = length_field - 2;
+      }
       ti_keys = proto_tree_add_item(tree, hf_reload_storeddataspecifier_keys, tvb, offset+local_offset, 2+keys_length, ENC_NA);
       keys_tree =  proto_item_add_subtree(ti_keys, ett_reload_storeddataspecifier_keys);
       while (keys_offset >= 0 && keys_offset < keys_length) {
         uint32_t local_increment;
-        local_increment = dissect_opaque(tvb, pinfo, keys_tree, hf_reload_dictionarykey, offset, 2, keys_length-keys_offset);
+        local_increment = dissect_opaque(tvb, pinfo, keys_tree, hf_reload_dictionarykey, offset+local_offset+2+keys_offset, 2, keys_length-keys_offset);
         if (local_increment == 0) break;
         keys_offset += local_increment;
         nKeys++;
@@ -2497,7 +2500,7 @@ dissect_storeddataspecifier(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 
 
 static int
-dissect_fetchreq(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length, bool meta)
+dissect_fetchreq(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length, bool meta)
 {
   proto_item *ti_fetchreq;
   proto_item *ti_specifiers;
@@ -2552,7 +2555,7 @@ dissect_fetchreq(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t o
 
 
 static int
-dissect_fetchans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+dissect_fetchans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_fetchans;
   proto_tree *fetchans_tree;
@@ -2584,7 +2587,7 @@ dissect_fetchans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t o
 
 
 static int
-dissect_statans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+dissect_statans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_statans;
   proto_tree *statans_tree;
@@ -2623,7 +2626,7 @@ dissect_statans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t of
 
 
 static int
-dissect_chordupdate(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+dissect_chordupdate(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_chordupdate;
   proto_tree *chordupdate_tree;
@@ -2659,7 +2662,7 @@ dissect_chordupdate(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_
 
 
 static int
-dissect_chordroutequeryans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+dissect_chordroutequeryans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_chordroutequeryans;
   proto_tree *chordroutequeryans_tree;
@@ -2672,7 +2675,7 @@ dissect_chordroutequeryans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, 
 }
 
 static int
-dissect_chordleavedata(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+dissect_chordleavedata(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_local;
   proto_tree *local_tree;
@@ -2701,7 +2704,7 @@ dissect_chordleavedata(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint
   return local_offset;
 }
 
-static int dissect_kindid_list(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+static int dissect_kindid_list(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_local;
   proto_tree *local_tree;
@@ -2733,7 +2736,7 @@ static int dissect_kindid_list(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tr
   return (1+kinds_length);
 }
 
-static int dissect_findreq(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length) {
+static int dissect_findreq(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length) {
   proto_item *ti_local;
   proto_tree *local_tree;
   uint16_t    local_offset = 0;
@@ -2747,7 +2750,7 @@ static int dissect_findreq(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, 
   return length;
 }
 
-static int dissect_findans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length) {
+static int dissect_findans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length) {
   proto_item *ti_local;
   proto_tree *local_tree;
   uint16_t    results_length;
@@ -2771,7 +2774,7 @@ static int dissect_findans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, 
       kind_t     *kind;
       findkinddata_length = 4/*kind id */ + 1 + tvb_get_uint8(tvb,offset + 2 + results_offset + 4)/* resourceId */;
       if (results_offset + findkinddata_length > results_length) {
-        ti_findkinddata = proto_tree_add_item(local_tree, hf_reload_findkinddata, tvb, offset + results_offset, results_length - results_offset, ENC_NA);
+        ti_findkinddata = proto_tree_add_item(local_tree, hf_reload_findkinddata, tvb, offset + 2 + results_offset, results_length - results_offset, ENC_NA);
         expert_add_info_format(pinfo, ti_findkinddata, &ei_reload_truncated_field, "Truncated FindKindData");
         break;
       }
@@ -2780,7 +2783,6 @@ static int dissect_findans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, 
       findkinddata_tree = proto_item_add_subtree(ti_findkinddata, ett_reload_findkinddata);
       dissect_kindid(hf_reload_kinddata_kind,tvb, findkinddata_tree, offset+2+results_offset,&kind);
       dissect_resourceid(hf_reload_findkinddata_closest, tvb, pinfo, findkinddata_tree, offset+2+results_offset+4,  results_length - 4 - results_offset);
-      if (findkinddata_length <= 0) break;
       results_offset += findkinddata_length;
       nResults++;
     }
@@ -2790,7 +2792,7 @@ static int dissect_findans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, 
   return length;
 }
 
-static int dissect_selftuningdata(tvbuff_t *tvb, proto_tree *tree, uint16_t offset)
+static int dissect_selftuningdata(tvbuff_t *tvb, proto_tree *tree, unsigned offset)
 {
   proto_item *ti_local;
   proto_tree *local_tree;
@@ -2805,7 +2807,7 @@ static int dissect_selftuningdata(tvbuff_t *tvb, proto_tree *tree, uint16_t offs
   return 12;
 }
 
-static int dissect_extensiveroutingmodeoption(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+static int dissect_extensiveroutingmodeoption(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_local;
   proto_tree *local_tree;
@@ -2842,7 +2844,7 @@ static int dissect_extensiveroutingmodeoption(tvbuff_t *tvb, packet_info *pinfo,
   return local_offset;
 }
 
-static int dissect_forwardingoption(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+static int dissect_forwardingoption(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_option;
   uint16_t    local_offset  = 0;
@@ -2889,7 +2891,7 @@ static int dissect_forwardingoption(tvbuff_t *tvb, packet_info *pinfo, proto_tre
   return local_offset;
 }
 
-static int dissect_dmflag(tvbuff_t *tvb, proto_tree *tree, uint16_t offset) {
+static int dissect_dmflag(tvbuff_t *tvb, proto_tree *tree, unsigned offset) {
   proto_item *ti_local;
   proto_tree *local_tree;
   unsigned    i;
@@ -2906,7 +2908,7 @@ static int dissect_dmflag(tvbuff_t *tvb, proto_tree *tree, uint16_t offset) {
   return 8;
 }
 
-static int dissect_diagnosticextension(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+static int dissect_diagnosticextension(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_local;
   proto_tree *local_tree;
@@ -2924,7 +2926,7 @@ static int dissect_diagnosticextension(tvbuff_t *tvb, packet_info *pinfo, proto_
   return local_offset;
 }
 
-static int dissect_diagnosticrequest(int anchor, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length) {
+static int dissect_diagnosticrequest(int anchor, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length) {
   proto_item *ti_local;
   proto_tree *local_tree;
   uint16_t    local_offset = 0;
@@ -2980,7 +2982,7 @@ static int dissect_diagnosticrequest(int anchor, tvbuff_t *tvb, packet_info *pin
   return local_offset;
 }
 
-static int dissect_pathtrackreq(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+static int dissect_pathtrackreq(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_local;
   proto_tree *local_tree;
@@ -2994,16 +2996,23 @@ static int dissect_pathtrackreq(tvbuff_t *tvb, packet_info *pinfo, proto_tree *t
   return local_offset;
 }
 
-static int dissect_diagnosticinfo(tvbuff_t *tvb, proto_tree *tree, uint16_t offset, uint16_t length)
+static int dissect_diagnosticinfo(tvbuff_t *tvb, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_local;
   proto_tree *local_tree;
   uint16_t    local_offset = 0;
   uint16_t    local_length = 0;
   uint16_t    kindid;
+  uint16_t    info_length;
 
-  local_length = 2 + tvb_get_ntohs(tvb, offset+2);
-  ti_local = proto_tree_add_item(tree, hf_reload_diagnosticinfo, tvb, offset, local_length+4, ENC_NA);
+  /* The info's own length, not the length of the rest of the list */
+  info_length = tvb_get_ntohs(tvb, offset+2);
+  local_length = 4 + info_length;
+  if (length >= 4 && info_length > length - 4) {
+    info_length = length - 4;
+  }
+  length = info_length;
+  ti_local = proto_tree_add_item(tree, hf_reload_diagnosticinfo, tvb, offset, local_length, ENC_NA);
   local_tree = proto_item_add_subtree(ti_local, ett_reload_diagnosticinfo);
 
   proto_tree_add_item(local_tree, hf_reload_diagnosticinfo_kind, tvb, offset+local_offset, 2, ENC_BIG_ENDIAN);
@@ -3159,7 +3168,7 @@ static int dissect_diagnosticinfo(tvbuff_t *tvb, proto_tree *tree, uint16_t offs
 }
 
 
-static int dissect_diagnosticresponse(int anchor, tvbuff_t *tvb, packet_info *pinfo,proto_tree *tree, uint16_t offset, uint16_t length) {
+static int dissect_diagnosticresponse(int anchor, tvbuff_t *tvb, packet_info *pinfo,proto_tree *tree, unsigned offset, uint16_t length) {
   proto_item *ti_local;
   proto_tree *local_tree;
   uint16_t    local_offset = 0;
@@ -3178,6 +3187,7 @@ static int dissect_diagnosticresponse(int anchor, tvbuff_t *tvb, packet_info *pi
                       tvb, offset+local_offset, 8, ENC_TIME_MSECS|ENC_BIG_ENDIAN);
   local_offset += 8;
   proto_tree_add_item(local_tree, hf_reload_diagnosticresponse_hopcounter, tvb, offset+local_offset, 1, ENC_BIG_ENDIAN);
+  local_offset += 1;
 
 
   {
@@ -3188,12 +3198,12 @@ static int dissect_diagnosticresponse(int anchor, tvbuff_t *tvb, packet_info *pi
     int         nDiagnostics       = 0;
 
     diagnostics_length = tvb_get_ntohl(tvb, offset+local_offset);
-    if (diagnostics_length+local_offset+4>length) {
+    if ((uint64_t)diagnostics_length+local_offset+4>length) {
       expert_add_info_format(pinfo, ti_local, &ei_reload_truncated_field, "Truncated Diagnostic Response");
-      diagnostics_length = length -4 -local_offset;
+      diagnostics_length = (length > local_offset + 4) ? length - 4 - local_offset : 0;
     }
     ti_diagnostics = proto_tree_add_item(local_tree, hf_reload_diagnosticresponse_diagnostic_info_list, tvb, offset+local_offset, diagnostics_length, ENC_NA);
-    diagnostics_tree = proto_item_add_subtree(ti_local, ett_reload_diagnosticresponse_diagnostic_info_list);
+    diagnostics_tree = proto_item_add_subtree(ti_diagnostics, ett_reload_diagnosticresponse_diagnostic_info_list);
     proto_item_append_text(ti_diagnostics, " (DiagnosticInfo<%d>)",diagnostics_length);
     proto_tree_add_item(diagnostics_tree, hf_reload_length_uint32, tvb, offset+local_offset, 4, ENC_BIG_ENDIAN);
     local_offset += 4;
@@ -3210,7 +3220,7 @@ static int dissect_diagnosticresponse(int anchor, tvbuff_t *tvb, packet_info *pi
   return local_offset;
 }
 
-static int dissect_pathtrackans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+static int dissect_pathtrackans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_local;
   proto_tree *local_tree;
@@ -3224,7 +3234,7 @@ static int dissect_pathtrackans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *t
   return local_offset;
 }
 
-static int dissect_joinreq(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+static int dissect_joinreq(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_local;
   proto_tree *local_tree;
@@ -3239,7 +3249,7 @@ static int dissect_joinreq(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, 
   return local_offset;
 }
 
-static int dissect_joinans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+static int dissect_joinans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_local;
   proto_tree *local_tree;
@@ -3253,7 +3263,7 @@ static int dissect_joinans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, 
   return local_offset;
 }
 
-static int dissect_leavereq(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+static int dissect_leavereq(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_local;
   proto_tree *local_tree;
@@ -3286,7 +3296,7 @@ static int dissect_leavereq(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
   return local_offset;
 }
 
-static int dissect_probereq(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+static int dissect_probereq(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_local,   *ti_requested_info;
   proto_tree *local_tree, *requested_info_tree;
@@ -3320,7 +3330,7 @@ static int dissect_probereq(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
   return info_list_length;
 }
 
-static int dissect_probeans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+static int dissect_probeans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   proto_item *ti_local,   *ti_infos;
   proto_tree *local_tree, *infos_tree;
@@ -3354,7 +3364,7 @@ static int dissect_probeans(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
   return length;
 }
 
-static int dissect_reload_messagecontents(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint16_t offset, uint16_t length)
+static int dissect_reload_messagecontents(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, uint16_t length)
 {
   uint32_t    message_body_length;
   uint32_t    extensions_length;
@@ -3363,9 +3373,14 @@ static int dissect_reload_messagecontents(tvbuff_t *tvb, packet_info *pinfo, pro
   uint16_t    message_code;
 
   message_body_length = tvb_get_ntohl(tvb, offset + 2);
+  if ((uint64_t)2 + 4 + message_body_length + 4 > length) {
+    ti_message_contents = proto_tree_add_item(tree, hf_reload_message_contents, tvb, offset, length, ENC_NA);
+    expert_add_info_format(pinfo, ti_message_contents, &ei_reload_truncated_field, "Truncated MessageContents");
+    return length;
+  }
   extensions_length   = tvb_get_ntohl(tvb, offset + 2 + 4 + message_body_length);
 
-  if (2 + 4 + message_body_length + 4 + extensions_length > length) {
+  if ((uint64_t)2 + 4 + message_body_length + 4 + extensions_length > length) {
     ti_message_contents = proto_tree_add_item(tree, hf_reload_message_contents, tvb, offset, length, ENC_NA);
     expert_add_info_format(pinfo, ti_message_contents, &ei_reload_truncated_field, "Truncated MessageContents");
     return length;
@@ -3595,7 +3610,7 @@ static int dissect_reload_messagecontents(tvbuff_t *tvb, packet_info *pinfo, pro
                                pinfo, kinddescription_tree);
               }
               local_increment += 2;
-              if (local_increment <= 0) break;
+              if (local_increment <= 0) break;  /* impossible.. */
               kinds_offset    += local_increment;
               nKinds++;
             }
@@ -3758,19 +3773,19 @@ static int dissect_reload_messagecontents(tvbuff_t *tvb, packet_info *pinfo, pro
     error_tree = proto_item_add_subtree(ti_error, ett_reload_error_response);
     proto_tree_add_item(error_tree, hf_reload_error_response_code, tvb, offset, 2, ENC_BIG_ENDIAN);
     proto_item_append_text(ti_error, ": %s", val_to_str_const(error_code, errorcodes, "Unknown"));
+    uint16_t local_length;
+
     switch(error_code) {
     case ERRORCODE_GENERATIONCOUNTERTOOLOW:
     {
-      uint16_t local_length = tvb_get_ntohs(tvb, offset+2);
-      proto_tree_add_item(error_tree, hf_reload_length_uint16, tvb, offset+2, 2, ENC_BIG_ENDIAN);
+      proto_tree_add_item_ret_uint16(error_tree, hf_reload_length_uint16, tvb, offset+2, 2, ENC_BIG_ENDIAN, &local_length);
       dissect_storeans(tvb, pinfo, error_tree, offset+4, local_length);
     }
     break;
 
     case ERRORCODE_UNKNOWNKIND:
     {
-      uint16_t local_length = tvb_get_ntohs(tvb, offset+2);
-      proto_tree_add_item(error_tree, hf_reload_length_uint16, tvb, offset+2, 2, ENC_BIG_ENDIAN);
+      proto_tree_add_item_ret_uint16(error_tree, hf_reload_length_uint16, tvb, offset+2, 2, ENC_BIG_ENDIAN, &local_length);
       dissect_kindid_list(tvb, pinfo, error_tree, offset+4, local_length);
     }
     break;
@@ -3810,7 +3825,8 @@ static int dissect_reload_messagecontents(tvbuff_t *tvb, packet_info *pinfo, pro
       uint16_t type;
       proto_item *ti_extension;
       uint32_t extension_content_length = tvb_get_ntohl(tvb, offset + extension_offset + 3);
-      if ((extension_offset + 3 + 4 + extension_content_length) > extensions_length) {
+      if (extensions_length - (uint32_t)extension_offset < 7 ||
+          extension_content_length > extensions_length - (uint32_t)extension_offset - 7) {
         expert_add_info_format(pinfo, ti_extensions, &ei_reload_truncated_field, "Truncated message extensions");
         break;
       }
@@ -3868,7 +3884,7 @@ dissect_reload_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void
   uint32_t              relo_token;
   unsigned              effective_length;
   unsigned              msg_length, dgram_msg_length;
-  uint16_t              offset;
+  unsigned              offset;
   conversation_t       *conversation;
   reload_conv_info_t   *reload_info;
   reload_transaction_t *reload_trans;
@@ -4006,8 +4022,7 @@ dissect_reload_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void
   {
     proto_item *ti_tmp;
     uint32_t tmp;
-    tmp = tvb_get_ntohl(tvb,28);
-    ti_tmp = proto_tree_add_item(reload_forwarding_tree, hf_reload_max_response_length, tvb, 28, 4, ENC_BIG_ENDIAN);
+    ti_tmp = proto_tree_add_item_ret_uint(reload_forwarding_tree, hf_reload_max_response_length, tvb, 28, 4, ENC_BIG_ENDIAN, &tmp);
     if (0 == tmp) {
       proto_item_append_text(ti_tmp, "\n  [Response length not restricted]");
     }
@@ -4019,7 +4034,7 @@ dissect_reload_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void
 
   offset += MIN_HDR_LENGTH;
 
-  if (((unsigned)offset + via_list_length) > msg_length) {
+  if ((offset + via_list_length) > msg_length) {
     expert_add_info(pinfo, ti, &ei_reload_truncated_packet);
     return MIN_HDR_LENGTH;
   }
@@ -4036,7 +4051,7 @@ dissect_reload_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void
   }
   offset += via_list_length;
 
-  if (((unsigned)offset + destination_list_length) > msg_length) {
+  if ((offset + destination_list_length) > msg_length) {
     expert_add_info(pinfo, ti, &ei_reload_truncated_packet);
     return offset;
   }
@@ -4055,7 +4070,7 @@ dissect_reload_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void
   }
   offset += destination_list_length;
 
-  if (((unsigned)offset + options_length) > msg_length) {
+  if ((offset + options_length) > msg_length) {
     expert_add_info(pinfo, ti, &ei_reload_truncated_packet);
     return offset;
   }
@@ -4198,7 +4213,7 @@ dissect_reload_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void
   }
 
   if (message_code == RELOAD_ERROR) {
-    error_code = tvb_get_ntohs(tvb, forwarding_length + 2+4);
+    error_code = tvb_get_ntohs(tvb, offset + 2+4);
     msg_class_str = "Error Response";
     col_add_fstr(pinfo->cinfo, COL_INFO, "%s %s", msg_class_str, val_to_str_const(error_code, errorcodes, "Unknown"));
     proto_item_append_text(ti, ": %s %s", msg_class_str, val_to_str_const(error_code, errorcodes, "Unknown"));
@@ -4951,7 +4966,7 @@ proto_register_reload(void)
         BASE_DEC, NULL, 0x0,  NULL, HFILL
       }
     },
-    { & hf_reload_metadata_hash_value,
+    { &hf_reload_metadata_hash_value,
       { "hash_value",  "reload.metadata.hash_value", FT_NONE,
         BASE_NONE,  NULL, 0x0,  NULL, HFILL
       }

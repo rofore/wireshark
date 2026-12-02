@@ -8,9 +8,7 @@
 
 import re
 import sys
-import urllib.request
-import urllib.error
-import urllib.parse
+from update_common import fetch_url
 
 MODE_IDLE           = 0
 MODE_VENDOR_PRODUCT = 1
@@ -19,13 +17,22 @@ MIN_PRODUCTS = 20000 # 20361 as of 2020-11-15
 
 mode = MODE_IDLE
 
-req_headers = { 'User-Agent': 'Wireshark make-usb' }
-req = urllib.request.Request('https://sourceforge.net/p/linux-usb/repo/HEAD/tree/trunk/htdocs/usb.ids?format=raw', headers=req_headers)
-response = urllib.request.urlopen(req)
-lines = response.read().decode('UTF-8', 'replace').splitlines()
+USER_AGENT = 'Wireshark make-usb'
 
-vendors  = dict()
-products = dict()
+
+def fetch_lines(url):
+    response = fetch_url(url, USER_AGENT)
+    if response is None:
+        sys.exit(f'Unable to fetch {url}')
+    with response:
+        content = response.read().decode('UTF-8', 'replace')
+    return content.splitlines()
+
+
+lines = fetch_lines('https://sourceforge.net/p/linux-usb/repo/HEAD/tree/trunk/htdocs/usb.ids?format=raw')
+
+vendors  = {}
+products = {}
 vendors_str="static const value_string usb_vendors_vals[] = {\n"
 products_str="static const value_string usb_products_vals[] = {\n"
 
@@ -37,7 +44,7 @@ for i in range(256):
     elif i in range(0x20, 0x80) or i in b'\t':
         escapes[i] = chr(i)
     else:
-        escapes[i] = '\\%03o' % i
+        escapes[i] = f'\\{i:03o}'
 
 for utf8line in lines:
     # Convert single backslashes to double (escaped) backslashes, escape quotes, etc.
@@ -58,12 +65,10 @@ for utf8line in lines:
             vendors[last_vendor] = line[4:].strip()
         elif re.match("^\t[0-9a-f]{4}", line):
             line = line.strip()
-            product = "%s%s"%(last_vendor, line[:4])
+            product = f"{last_vendor}{line[:4]}"
             products[product] = line[4:].strip()
 
-req = urllib.request.Request('https://raw.githubusercontent.com/gphoto/libgphoto2/master/camlibs/ptp2/library.c', headers=req_headers)
-response = urllib.request.urlopen(req)
-lines = response.read().decode('UTF-8', 'replace').splitlines()
+lines = fetch_lines('https://raw.githubusercontent.com/gphoto/libgphoto2/master/camlibs/ptp2/library.c')
 
 mode = MODE_IDLE
 
@@ -83,11 +88,9 @@ for line in lines:
         manuf = m.group(1).strip()
         model = re.sub(r"\(.*\)", "", m.group(2)).strip()
         product = m.group(3) + m.group(4)
-        products[product] = ' '.join((manuf, model))
+        products[product] = f'{manuf} {model}'
 
-req = urllib.request.Request('https://raw.githubusercontent.com/gphoto/libgphoto2/master/camlibs/ptp2/music-players.h', headers=req_headers)
-response = urllib.request.urlopen(req)
-lines = response.read().decode('UTF-8', 'replace').splitlines()
+lines = fetch_lines('https://raw.githubusercontent.com/gphoto/libgphoto2/master/camlibs/ptp2/music-players.h')
 
 for line in lines:
     m = re.match(r"\s*{\s*\"(.*)\",\s*0x([0-9a-fA-F]{4}),\s*\"(.*)\",\s*0x([0-9a-fA-F]{4}),", line)
@@ -95,7 +98,7 @@ for line in lines:
         manuf = m.group(1).strip()
         model = m.group(3).strip()
         product = m.group(2) + m.group(4)
-        products[product] = ' '.join((manuf, model))
+        products[product] = f'{manuf} {model}'
 
 
 if (len(vendors) < MIN_VENDORS):
@@ -108,7 +111,7 @@ if (len(products) < MIN_PRODUCTS):
 
 vendors = {k.lower(): v for k, v in vendors.items()}
 for v in sorted(vendors):
-    vendors_str += "    { 0x%s, \"%s\" },\n"%(v,vendors[v])
+    vendors_str += f"    {{ 0x{v}, \"{vendors[v]}\" }},\n"
 
 vendors_str += """    { 0, NULL }\n};
 value_string_ext ext_usb_vendors_vals = VALUE_STRING_EXT_INIT(usb_vendors_vals);
@@ -116,7 +119,7 @@ value_string_ext ext_usb_vendors_vals = VALUE_STRING_EXT_INIT(usb_vendors_vals);
 
 products = {k.lower(): v for k, v in products.items()}
 for p in sorted(products):
-    products_str += "    { 0x%s, \"%s\" },\n"%(p,products[p])
+    products_str += f"    {{ 0x{p}, \"{products[p]}\" }},\n"
 
 products_str += """    { 0, NULL }\n};
 value_string_ext ext_usb_products_vals = VALUE_STRING_EXT_INIT(usb_products_vals);
@@ -174,19 +177,17 @@ h_header="""/* data-usb.h
  #include <wsutil/value_string.h>
 """
 
-f = open('epan/dissectors/data-usb.c', 'w')
-f.write(c_header)
-f.write("\n")
-f.write(vendors_str)
-f.write("\n\n")
-f.write(products_str)
-f.close()
+with open('epan/dissectors/data-usb.c', 'w') as f:
+    f.write(c_header)
+    f.write("\n")
+    f.write(vendors_str)
+    f.write("\n\n")
+    f.write(products_str)
 
-f = open('epan/dissectors/data-usb.h', 'w')
-f.write(h_header)
-f.write("\n")
-f.write("extern value_string_ext ext_usb_vendors_vals;\n")
-f.write("extern value_string_ext ext_usb_products_vals;\n")
-f.close()
+with open('epan/dissectors/data-usb.h', 'w') as f:
+    f.write(h_header)
+    f.write("\n")
+    f.write("extern value_string_ext ext_usb_vendors_vals;\n")
+    f.write("extern value_string_ext ext_usb_products_vals;\n")
 
 print("Success!")

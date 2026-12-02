@@ -14,17 +14,37 @@
 
 #include <epan/packet.h>
 #include <epan/prefs.h>
+#include <epan/proto_data.h>
 #include <wsutil/file_util.h>
+#include <wsutil/strtoi.h>
 
 #define MAX_OBJECT_ID_DB_SIZE 10000
 
 void proto_register_isobus_vt(void);
 void proto_reg_handoff_isobus_vt(void);
 
+/* VT version of the last Working Set Maintenance seen on the first pass. */
 static uint8_t current_vt_version;
 
-/* Initialize the protocol and registered fields */
 static int proto_vt;
+
+/* The version in effect for this frame, fixed on the first pass so later
+ * passes decode the frame the same way. */
+static uint8_t
+isobus_vt_frame_version(packet_info *pinfo)
+{
+    uint8_t *version = (uint8_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_vt, 0);
+    if (version == NULL) {
+        version = wmem_new(wmem_file_scope(), uint8_t);
+        *version = current_vt_version;
+        if (!PINFO_FD_VISITED(pinfo)) {
+            p_add_proto_data(wmem_file_scope(), pinfo, proto_vt, 0, version);
+        }
+    }
+    return *version;
+}
+
+/* Initialize the protocol and registered fields */
 static int hf_isobus_vt;
 static int hf_isobus_vt_command;
 static int hf_isobus_vt_objectid;
@@ -710,67 +730,57 @@ static const value_string vt_versions_extended[] = {
 };
 
 static const range_string vt_object_types[] = {
-    /* Top level objects */
     { 0,   0,   "Working Set object" },
     { 1,   1,   "Data Mask object" },
     { 2,   2,   "Alarm Mask object" },
     { 3,   3,   "Container object" },
-    { 34,  34,  "Window Mask object" },
-    /* Key objects */
     { 4,   4,   "Soft Key Mask object" },
     { 5,   5,   "Key object" },
     { 6,   6,   "Button object" },
-    { 35,  35,  "Key Group object" },
-    /* Input field objects */
     { 7,   7,   "Input Boolean object" },
     { 8,   8,   "Input String object" },
     { 9,   9,   "Input Number object" },
     { 10,  10,  "Input List object" },
-    /* Output field objects */
     { 11,  11,  "Output String object" },
     { 12,  12,  "Output Number object" },
-    { 37,  37,  "Output List object" },
-    /* Output shape objects */
     { 13,  13,  "Output Line object" },
     { 14,  14,  "Output Rectangle object" },
     { 15,  15,  "Output Ellipse object" },
     { 16,  16,  "Output Polygon object" },
-    /* Output graphic objects */
     { 17,  17,  "Output Meter object" },
     { 18,  18,  "Output Linear Bar Graph object" },
     { 19,  19,  "Output Arched Bar Graph object" },
-    { 36,  36,  "Graphics Context object" },
-    { 44,  44,  "Animation object" },
-    /* Picture graphic object */
     { 20,  20,  "Picture Graphic object" },
-    /* Variable objects */
     { 21,  21,  "Number Variable object" },
     { 22,  22,  "String Variable object" },
-    /* Attribute Objects */
     { 23,  23,  "Font Attributes object" },
     { 24,  24,  "Line Attributes object" },
     { 25,  25,  "Fill Attributes object" },
     { 26,  26,  "Input Attributes object" },
-    { 38,  38,  "Extended Input Attributes object" },
-    { 39,  39,  "Colour Map object" },
-    { 40,  40,  "Object Label Reference List object" },
-    /* Pointer objects */
     { 27,  27,  "Object Pointer object" },
-    { 41,  41,  "External Object Definition object" },
-    { 42,  42,  "External Reference NAME object" },
-    { 43,  43,  "External Object Pointer object" },
-    /* Macro object */
     { 28,  28,  "Macro object" },
-    /* Auxiliary control */
     { 29,  29,  "Auxiliary Function Type 1 object" },
     { 30,  30,  "Auxiliary Input Type 1 object" },
     { 31,  31,  "Auxiliary Function Type 2 object" },
     { 32,  32,  "Auxiliary Input Type 2 object" },
     { 33,  33,  "Auxiliary Control Designator Type 2 Object Pointer" },
-    /* Proprietary Objects */
+    { 34,  34,  "Window Mask object" },
+    { 35,  35,  "Key Group object" },
+    { 36,  36,  "Graphics Context object" },
+    { 37,  37,  "Output List object" },
+    { 38,  38,  "Extended Input Attributes object" },
+    { 39,  39,  "Colour Map object" },
+    { 40,  40,  "Object Label Reference List object" },
+    { 41,  41,  "External Object Definition object" },
+    { 42,  42,  "External Reference NAME object" },
+    { 43,  43,  "External Object Pointer object" },
+    { 44,  44,  "Animation object" },
+    { 45,  45,  "Colour Palette object" },
+    { 46,  46,  "Graphic Data object" },
+    { 47,  47,  "Working Set Special Controls object" },
+    { 48,  48,  "Scaled Graphic object" },
+    { 49,  239, "Reserved" },
     { 240, 254, "Manufacturer Defined Objects" },
-    /* Reserved Objects */
-    { 45,  239, "Reserved" },
     { 255, 255, "Reserved" },
     { 0, 0, NULL }
 };
@@ -959,6 +969,7 @@ dissect_vt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, enum vt_directio
     case VT_POINTING_EVENT:
     {
         uint32_t x_position, y_position, touch_state = 0;
+        uint8_t vt_version = isobus_vt_frame_version(pinfo);
 
         proto_tree_add_item_ret_uint(tree,
             hf_isobus_vt_pointing_xposition, tvb, offset, 2, ENC_LITTLE_ENDIAN, &x_position);
@@ -968,7 +979,7 @@ dissect_vt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, enum vt_directio
             hf_isobus_vt_pointing_yposition, tvb, offset, 2, ENC_LITTLE_ENDIAN, &y_position);
         offset += 2;
 
-        if(current_vt_version >= 4)
+        if(vt_version >= 4)
         {
             proto_tree_add_item_ret_uint(tree,
                 hf_isobus_vt_pointing_touchstate, tvb, offset, 1, ENC_LITTLE_ENDIAN, &touch_state);
@@ -977,7 +988,7 @@ dissect_vt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, enum vt_directio
         col_append_fstr(pinfo->cinfo, COL_INFO, "Touch at [%d;%d]",
             x_position, y_position);
 
-        if(current_vt_version >= 4)
+        if(vt_version >= 4)
         {
             col_append_fstr(pinfo->cinfo, COL_INFO, " %s", val_to_str_const(touch_state, pointing_touch_state_info_postfix, "unknown action"));
         }
@@ -986,6 +997,7 @@ dissect_vt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, enum vt_directio
     case VT_VT_SELECT_INPUT_OBJECT:
     {
         uint32_t object_id;
+        uint8_t vt_version = isobus_vt_frame_version(pinfo);
 
         proto_tree_add_item_ret_uint(tree,
             hf_isobus_vt_vtselectinputobject_objectid, tvb, offset, 2, ENC_LITTLE_ENDIAN, &object_id);
@@ -998,7 +1010,7 @@ dissect_vt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, enum vt_directio
             hf_isobus_vt_vtselectinputobject_selection, tvb, offset, 1, ENC_LITTLE_ENDIAN);
         offset += 1;
 
-        if(current_vt_version >= 4)
+        if(vt_version >= 4)
         {
             proto_tree_add_item(tree,
                 hf_isobus_vt_vtselectinputobject_openforinput, tvb, offset, 1, ENC_LITTLE_ENDIAN);
@@ -4355,7 +4367,9 @@ dissect_vt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, enum vt_directio
         col_append_fstr(pinfo->cinfo, COL_INFO, "Working Set Maintenance, VT version is %d",
             version);
 
-        current_vt_version = version;
+        if (!PINFO_FD_VISITED(pinfo)) {
+            current_vt_version = (uint8_t)version;
+        }
     }
         break;
     case VT_SCREEN_CAPTURE:
@@ -4443,7 +4457,7 @@ static int vt_getline(FILE *fp, char *line, int maxlen)
     }
     else
     {
-        line[strcspn(line, "\n")] = '\0';
+        line[strcspn(line, "\r\n")] = '\0';
         return (int)strlen(line);
     }
 }
@@ -4452,7 +4466,7 @@ static int vt_getline(FILE *fp, char *line, int maxlen)
 static void read_object_id_file(void)
 {
     char    buf[500];
-    uint16_t item_count = 0;
+    unsigned item_count = 0;
     FILE     *file;
 
     if ((file = ws_fopen(object_id_translation, "r")) == NULL)
@@ -4463,11 +4477,19 @@ static void read_object_id_file(void)
         return;
     }
 
-    while ((vt_getline(file, buf, 500)) > 0)
+    while ((vt_getline(file, buf, 500)) > 0 && item_count < MAX_OBJECT_ID_DB_SIZE - 1)
     {
         char **split_string = g_strsplit(buf, ",", 2);
+        uint16_t object_id;
 
-        object_id_strings[item_count].value = (uint32_t)g_ascii_strtoll(split_string[0], NULL, 10);
+        if (split_string[0] == NULL || split_string[1] == NULL ||
+            !ws_strtou16(g_strstrip(split_string[0]), NULL, &object_id))
+        {
+            g_strfreev(split_string);
+            continue;
+        }
+
+        object_id_strings[item_count].value = object_id;
         object_id_strings[item_count].strptr = wmem_strdup(wmem_epan_scope(), split_string[1]);
 
         g_strfreev(split_string);
@@ -4482,6 +4504,7 @@ static void read_object_id_file(void)
 
 static void isobus_vt_init(void)
 {
+    current_vt_version = 0;
     read_object_id_file();
 }
 
@@ -5716,7 +5739,7 @@ proto_register_isobus_vt(void)
             NULL, HFILL }
         },
         { &hf_isobus_vt_gettextfontdata_smallfontsizes_font16x16,
-          { "Font 12 x 16",       "isobus.vt.get_text_font_data.small_font_sizes.font_12x16",
+          { "Font 16 x 16",       "isobus.vt.get_text_font_data.small_font_sizes.font_16x16",
             FT_UINT8, BASE_HEX, NULL, 0x08,
             NULL, HFILL }
         },

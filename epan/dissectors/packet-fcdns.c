@@ -11,6 +11,7 @@
 #include "config.h"
 
 #include <epan/packet.h>
+#include <epan/proto_data.h>
 #include <epan/expert.h>
 #include <epan/tfs.h>
 #include "packet-fc.h"
@@ -675,7 +676,7 @@ dissect_fcdns_gfdid (tvbuff_t *tvb, proto_tree *req_tree, bool isreq)
                 desclen = tvb_get_uint8 (tvb, offset);
                 proto_tree_add_item (req_tree, hf_fcdns_rply_fc4desc, tvb,
                                      offset, desclen, ENC_NA);
-                tot_len -= 255; /* descriptors are aligned to 255 bytes */
+                tot_len -= 256; /* each descriptor takes 256 bytes */
                 offset += 256;
             }
         }
@@ -1082,10 +1083,12 @@ dissect_fcdns_rfdid (tvbuff_t *tvb, proto_tree *req_tree, bool isreq)
         len = tvb_reported_length_remaining (tvb, offset);
 
         while (len > 0) {
-            proto_tree_add_item (req_tree, hf_fcdns_req_fdesclen, tvb, offset,
-                                 1, ENC_BIG_ENDIAN);
+            uint32_t dlen;
+
+            proto_tree_add_item_ret_uint (req_tree, hf_fcdns_req_fdesclen, tvb,
+                                          offset, 1, ENC_BIG_ENDIAN, &dlen);
             proto_tree_add_item (req_tree, hf_fcdns_req_fdesc, tvb, offset+1,
-                                 len, ENC_ASCII);
+                                 dlen, ENC_ASCII);
             offset += 256;
             len -= 256;
         }
@@ -1152,15 +1155,14 @@ static void
 dissect_fcdns_zone_mbr (tvbuff_t *tvb, packet_info* pinfo, proto_tree *zmbr_tree, unsigned offset)
 {
     uint8_t mbrtype;
-    int idlen;
+    uint32_t idlen;
     proto_item* ti;
 
     mbrtype = tvb_get_uint8 (tvb, offset);
     ti = proto_tree_add_uint (zmbr_tree, hf_fcdns_zone_mbrtype, tvb,
                          offset, 1, mbrtype);
     proto_tree_add_item(zmbr_tree, hf_fcdns_zone_flags, tvb, offset+2, 1, ENC_NA);
-    idlen = tvb_get_uint8 (tvb, offset+3);
-    proto_tree_add_item(zmbr_tree, hf_fcdns_id_length, tvb, offset+3, 1, ENC_NA);
+    proto_tree_add_item_ret_uint(zmbr_tree, hf_fcdns_id_length, tvb, offset+3, 1, ENC_NA, &idlen);
     switch (mbrtype) {
     case FC_SWILS_ZONEMBR_WWN:
         proto_tree_add_item (zmbr_tree, hf_fcdns_zone_mbrid_wwn, tvb,
@@ -1424,6 +1426,7 @@ dissect_fcdns (tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
     conversation_t *conversation;
     fcdns_conv_data_t *cdata;
     fcdns_conv_key_t ckey, *req_key;
+    uint32_t *req_opcode;
     fc_hdr *fchdr;
 
     /* Reject the packet if data is NULL */
@@ -1478,7 +1481,8 @@ dissect_fcdns (tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
              * case of another request using the same exchange as a previous
              * req.
              */
-            cdata->opcode = opcode;
+            if (!PINFO_FD_VISITED(pinfo))
+                cdata->opcode = opcode;
         }
         else {
             req_key = wmem_new(wmem_file_scope(), fcdns_conv_key_t);
@@ -1513,12 +1517,26 @@ dissect_fcdns (tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
 
             cdata = (fcdns_conv_data_t *)wmem_map_lookup (fcdns_req_hash, &ckey);
 
-            if (cdata != NULL) {
+            /* The exchange may have been reused by a later request, so
+             * keep the opcode each reply was matched with on the first
+             * pass and use it on later passes.
+             */
+            req_opcode = (uint32_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_fcdns, 0);
+            if (!PINFO_FD_VISITED(pinfo) && cdata != NULL && req_opcode == NULL) {
+                req_opcode = wmem_new(wmem_file_scope(), uint32_t);
+                *req_opcode = cdata->opcode;
+                p_add_proto_data(wmem_file_scope(), pinfo, proto_fcdns, 0, req_opcode);
+            }
+
+            if (req_opcode != NULL) {
                 if (opcode == FCCT_MSG_ACC) {
-                    opcode = cdata->opcode;
+                    opcode = *req_opcode;
                 }
                 else
-                    failed_opcode = cdata->opcode;
+                    failed_opcode = *req_opcode;
+            }
+            else {
+                cdata = NULL;
             }
 
             if (opcode != FCCT_MSG_RJT) {

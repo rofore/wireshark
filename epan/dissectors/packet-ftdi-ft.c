@@ -16,6 +16,7 @@
 #include <epan/prefs.h>
 #include <epan/expert.h>
 #include <epan/reassemble.h>
+#include <epan/exceptions.h>
 #include "packet-usb.h"
 #include "packet-ftdi-ft.h"
 
@@ -1137,7 +1138,18 @@ dissect_serial_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, prot
             payload_tvb = tvb;
         }
 
-        dissect_payload(payload_tvb, pinfo, tree, urb, interface, bitmode);
+        TRY
+        {
+            dissect_payload(payload_tvb, pinfo, tree, urb, interface, bitmode);
+        }
+        CATCH_ALL
+        {
+            pinfo->can_desegment = save_can_desegment;
+            pinfo->desegment_offset = save_desegment_offset;
+            pinfo->desegment_len = save_desegment_len;
+            RETHROW;
+        }
+        ENDTRY;
 
         if (!PINFO_FD_VISITED(pinfo))
         {
@@ -1165,6 +1177,14 @@ dissect_serial_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, prot
                  */
                 DISSECTOR_ASSERT_HINT(pinfo->desegment_len == DESEGMENT_ONE_MORE_SEGMENT,
                                       "FTDI FT supports only DESEGMENT_ONE_MORE_SEGMENT");
+                if ((!desegment_data && pinfo->desegment_offset <= 0) ||
+                    (desegment_data && (pinfo->desegment_offset <= 0 || (uint32_t)pinfo->desegment_offset <= reassembled_bytes)))
+                {
+                    /* Nothing in this frame was completed: the second pass does not
+                     * hand it to the subdissector, so show the same protocol.
+                     */
+                    col_set_str(pinfo->cinfo, COL_PROTOCOL, "FTDI FT");
+                }
                 if (!desegment_data)
                 {
                     /* Start desegmenting */
@@ -1174,7 +1194,7 @@ dissect_serial_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, prot
                     fragment_add(&ftdi_reassembly_table, tvb, pinfo->desegment_offset, pinfo,
                                        desegment_data->first_frame, desegment_data, 0, fragment_length, true);
                 }
-                else if (pinfo->desegment_offset == 0)
+                else if (pinfo->desegment_offset <= 0 || (uint32_t)pinfo->desegment_offset <= reassembled_bytes)
                 {
                     /* Continue reassembling */
                     fragment_set_partial_reassembly(&ftdi_reassembly_table, pinfo, desegment_data->first_frame, desegment_data);
@@ -1186,7 +1206,6 @@ dissect_serial_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, prot
                     desegment_data_t *previous_desegment_data;
 
                     /* This packet contains both an end from a previous reassembly and start of a new one */
-                    DISSECTOR_ASSERT((uint32_t)pinfo->desegment_offset > reassembled_bytes);
                     previous_bytes = pinfo->desegment_offset - reassembled_bytes;
                     fragment_truncate(&ftdi_reassembly_table, pinfo, desegment_data->first_frame, desegment_data, pinfo->desegment_offset);
                     desegment_data->last_frame = pinfo->num;
@@ -1344,13 +1363,16 @@ dissect_ftdi_ft(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
             offset += 2;
 
             /* Record the request type so we can find it when dissecting response */
-            request_data = wmem_new(wmem_file_scope(), request_data_t);
-            request_data->bus_id = urb->bus_id;
-            request_data->device_address = urb->device_address;
-            request_data->request = brequest;
-            request_data->hvalue = hvalue;
-            request_data->lindex = lindex;
-            wmem_tree_insert32_array(request_info, key, request_data);
+            if (!PINFO_FD_VISITED(pinfo))
+            {
+                request_data = wmem_new(wmem_file_scope(), request_data_t);
+                request_data->bus_id = urb->bus_id;
+                request_data->device_address = urb->device_address;
+                request_data->request = brequest;
+                request_data->hvalue = hvalue;
+                request_data->lindex = lindex;
+                wmem_tree_insert32_array(request_info, key, request_data);
+            }
         }
         else
         {
@@ -1377,7 +1399,10 @@ dissect_ftdi_ft(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
                     break;
                 case REQUEST_SET_BITMODE:
                     /* TODO: Record interface mode only if the control request has succeeded */
-                    record_interface_mode(pinfo, urb, lindex_to_interface(request_data->lindex), request_data->hvalue);
+                    if (!PINFO_FD_VISITED(pinfo))
+                    {
+                        record_interface_mode(pinfo, urb, lindex_to_interface(request_data->lindex), request_data->hvalue);
+                    }
                     break;
                 default:
                     break;
@@ -1433,12 +1458,19 @@ dissect_ftdi_ft(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
         {
             int total_rx_len = 0;
             int rx_len;
-            tvbuff_t *rx_tvb = tvb_new_composite();
+            tvbuff_t *rx_tvb = NULL;
 
             col_add_fstr(pinfo->cinfo, COL_INFO, "INTERFACE %s RX", interface_str);
 
             do
             {
+                if (rx_tvb && tvb_captured_length_remaining(tvb, offset) < 2)
+                {
+                    /* Truncated status bytes: do not throw with the
+                     * composite tvb allocated, it would be leaked. */
+                    proto_tree_add_expert_remaining(main_tree, pinfo, &ei_undecoded, tvb, offset);
+                    break;
+                }
                 /* First two bytes are status */
                 offset += dissect_modem_status_bytes(tvb, pinfo, offset, main_tree, &rx_len);
                 total_rx_len += rx_len;
@@ -1446,6 +1478,10 @@ dissect_ftdi_ft(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
                 if (rx_len > 0)
                 {
                     tvbuff_t *rx_tvb_fragment = tvb_new_subset_length(tvb, offset, rx_len);
+                    if (!rx_tvb)
+                    {
+                        rx_tvb = tvb_new_composite();
+                    }
                     tvb_composite_append(rx_tvb, rx_tvb_fragment);
                     proto_tree_add_item(main_tree, rx_hf, tvb, offset, rx_len, ENC_NA);
                     offset += rx_len;
@@ -1453,14 +1489,14 @@ dissect_ftdi_ft(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
             }
             while (tvb_reported_length_remaining(tvb, offset) > 0);
 
-            if (total_rx_len > 0)
+            if (total_rx_len > 0 && rx_tvb)
             {
                 tvb_composite_finalize(rx_tvb);
                 col_append_fstr(pinfo->cinfo, COL_INFO, " %d bytes", total_rx_len);
                 add_new_data_source(pinfo, rx_tvb, "RX Payload");
                 dissect_serial_payload(rx_tvb, pinfo, tree, main_tree, urb, interface);
             }
-            else
+            else if (rx_tvb)
             {
                 tvb_free_chain(rx_tvb);
             }

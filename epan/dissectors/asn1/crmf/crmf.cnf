@@ -8,13 +8,15 @@ CryptographicMessageSyntax2004 cms
 
 #.INCLUDE ../pkix1explicit/pkix1explicit_exp.cnf
 #.INCLUDE ../pkix1implicit/pkix1implicit-exp.cnf
+#.IMPORT ../x509ce/x509ce-exp.cnf
 
 #.EXPORTS
 AttributeTypeAndValue
 CertId
 CertReqMessages
 CertTemplate
-EncryptedValue
+Controls
+EncryptedKey
 PKIPublicationInfo
 
 #.REGISTER

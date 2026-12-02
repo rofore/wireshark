@@ -59,8 +59,10 @@ DIAG_ON(frame-larger-than=)
 #include "epan/epan_dissect.h"
 #include "epan/filter_expressions.h"
 #include "epan/prefs.h"
+#include "epan/print.h"
 #include "epan/uat.h"
 #include "epan/uat-int.h"
+#include "epan/field_urls.h"
 #include "epan/secrets.h"
 #include <wsutil/value_string.h>
 
@@ -99,6 +101,7 @@ DIAG_ON(frame-larger-than=)
 #endif
 #include <ui/qt/utils/color_utils.h>
 #include "coloring_rules_dialog.h"
+#include "tagging_rules_dialog.h"
 #include "conversation_dialog.h"
 #include "conversation_colorize_action.h"
 #include "conversation_hash_tables_dialog.h"
@@ -108,7 +111,6 @@ DIAG_ON(frame-larger-than=)
 #include <ui/qt/widgets/display_filter_edit.h>
 #include "display_filter_expression_dialog.h"
 #include "dissector_tables_dialog.h"
-#include "distribution_dialog.h"
 #include "endpoint_dialog.h"
 #include "expert_info_dialog.h"
 #include "export_object_action.h"
@@ -163,16 +165,19 @@ DIAG_ON(frame-larger-than=)
 #include "tlskeylog_launcher_dialog.h"
 #include "stats_tree_dialog.h"
 #include "strip_headers_dialog.h"
-#include <ui/qt/utils/stock_icon.h>
+#include <ui/qt/utils/themes/themed_shape_icon.h>
+#include <ui/qt/utils/themes/themed_icon.h>
 #include "keyboard_shortcuts_dialog.h"
 #include "supported_protocols_dialog.h"
 #include "theme_debug_dialog.h"
+#include "theme_designer_dialog.h"
 #include "tap_parameter_dialog.h"
 #include "tcp_dedup_dialog.h"
 #include "tcp_stream_dialog.h"
 #include "time_shift_dialog.h"
 #include "uat_dialog.h"
 #include "voip_calls_dialog.h"
+#include "imsi_list_dialog.h"
 #include "wlan_statistics_dialog.h"
 #include <ui/qt/widgets/wireless_timeline.h>
 #include <ui/qt/utils/workspace_state.h>
@@ -368,12 +373,12 @@ void WiresharkMainWindow::layoutToolbars()
 
 static const char* layout_icons[] = {
     NULL,
-    "x-reset-layout_5",
-    "x-reset-layout_2",
-    "x-reset-layout_1",
-    "x-reset-layout_4",
-    "x-reset-layout_3",
-    "x-reset-layout_6"
+    "layout-reset-5",
+    "layout-reset-2",
+    "layout-reset-1",
+    "layout-reset-4",
+    "layout-reset-3",
+    "layout-reset-6"
 };
 
 void WiresharkMainWindow::updatePreferenceActions()
@@ -389,7 +394,7 @@ void WiresharkMainWindow::updatePreferenceActions()
     main_ui_->actionViewNameResolutionTransport->setChecked(gbl_resolv_flags.transport_name);
 
     if (prefs.gui_layout_type > 0)
-        main_ui_->actionViewResetLayout->setIcon(StockIcon(layout_icons[prefs.gui_layout_type]));
+        main_ui_->actionViewResetLayout->setIcon(ThemedIcon(layout_icons[prefs.gui_layout_type]));
 }
 
 void WiresharkMainWindow::updateRecentActions()
@@ -648,7 +653,7 @@ void WiresharkMainWindow::captureEventHandler(CaptureEvent ev)
             captureFileReadStarted(tr("Loading"));
             break;
         case CaptureEvent::Finished:
-            captureFileReadFinished();
+            captureFileReadFinished(CaptureEvent::File);
             break;
         default:
             break;
@@ -657,11 +662,14 @@ void WiresharkMainWindow::captureEventHandler(CaptureEvent ev)
 
     case CaptureEvent::Reload:
         switch (ev.eventType()) {
+        case CaptureEvent::Prepared:
+            packet_list_->captureFileReloadPending();
+            break;
         case CaptureEvent::Started:
             captureFileReadStarted(tr("Reloading"));
             break;
         case CaptureEvent::Finished:
-            captureFileReadFinished();
+            captureFileReadFinished(CaptureEvent::Reload);
             break;
         default:
             break;
@@ -675,7 +683,7 @@ void WiresharkMainWindow::captureEventHandler(CaptureEvent ev)
             captureFileReadStarted(tr("Rescanning"));
             break;
         case CaptureEvent::Finished:
-            captureFileReadFinished();
+            captureFileReadFinished(CaptureEvent::Rescan);
             break;
         default:
             break;
@@ -784,9 +792,6 @@ void WiresharkMainWindow::captureFileReadStarted(const QString &action) {
     /* Set up main window for a capture file. */
 //    main_set_for_capture_file(true);
 
-    /* Clear session-disabled (paused) color filters for new capture */
-    color_filter_clear_session_disabled();
-
     mainApp->popStatus(WiresharkApplication::FileStatus);
     QString msg = tr("%1: %2").arg(action).arg(capture_file_.fileName());
     QString msgtip = QString();
@@ -796,7 +801,7 @@ void WiresharkMainWindow::captureFileReadStarted(const QString &action) {
     main_ui_->wirelessTimelineWidget->captureFileReadStarted(capture_file_.capFile());
 }
 
-void WiresharkMainWindow::captureFileReadFinished() {
+void WiresharkMainWindow::captureFileReadFinished(CaptureEvent::Context context) {
     if (!capture_file_.capFile()->is_tempfile && capture_file_.capFile()->filename) {
         /* Add this filename to the list of recent files in the "Recent Files" submenu */
         WorkspaceState::instance()->addRecentCaptureFile(qUtf8Printable(capture_file_.capFile()->filename));
@@ -817,7 +822,7 @@ void WiresharkMainWindow::captureFileReadFinished() {
     main_ui_->statusBar->setFileName(capture_file_);
     main_ui_->actionAnalyzeReloadLuaPlugins->setEnabled(true);
 
-    packet_list_->captureFileReadFinished();
+    packet_list_->captureFileReadFinished(context);
 
     emit setDissectedCaptureFile(capture_file_.capFile());
 }
@@ -1083,9 +1088,9 @@ void WiresharkMainWindow::setEditCommentsMenu()
     QAction *action = main_ui_->menuPacketComment->addAction(tr("Add New Comment…"));
     connect(action, &QAction::triggered, this, &WiresharkMainWindow::addPacketComment);
     action->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_C));
-    if (selectedRows().count() == 1) {
-        const int thisRow = selectedRows().first();
-        frame_data * current_frame = frameDataForRow(thisRow);
+    QList<frame_data *> frames = selectedFrames();
+    if (frames.count() == 1) {
+        frame_data * current_frame = frames.first();
         wtap_block_t pkt_block = cf_get_packet_block(capture_file_.capFile(), current_frame);
         unsigned nComments = wtap_block_count_option(pkt_block, OPT_COMMENT);
         if (nComments > 0) {
@@ -1112,9 +1117,9 @@ void WiresharkMainWindow::setEditCommentsMenu()
         }
         wtap_block_unref(pkt_block);
     }
-    if (selectedRows().count() > 1) {
+    if (frames.count() > 1) {
         main_ui_->menuPacketComment->addSeparator();
-        action = main_ui_->menuPacketComment->addAction(tr("Delete comments from %Ln packet(s)", "", static_cast<int>(selectedRows().count())));
+        action = main_ui_->menuPacketComment->addAction(tr("Delete comments from %Ln packet(s)", "", static_cast<int>(frames.count())));
         connect(action, &QAction::triggered, this, &WiresharkMainWindow::deleteCommentsFromPackets);
     }
 }
@@ -1162,13 +1167,14 @@ void WiresharkMainWindow::setMenusForSelectedPacket()
             << main_ui_->actionViewColorizeConversation7 << main_ui_->actionViewColorizeConversation8
             << main_ui_->actionViewColorizeConversation9 << main_ui_->actionViewColorizeConversation10;
 
+    QList<frame_data *> frames;
     if (capture_file_.capFile()) {
-        QList<int> rows = selectedRows();
+        frames = selectedFrames();
         frame_data * current_frame = 0;
-        if (rows.count() > 0)
-            current_frame = frameDataForRow(rows.at(0));
+        if (frames.count() > 0)
+            current_frame = frames.at(0);
 
-        frame_selected = rows.count() == 1;
+        frame_selected = frames.count() == 1;
         if (packet_list_->multiSelectActive())
         {
             frame_selected = false;
@@ -1178,13 +1184,13 @@ void WiresharkMainWindow::setMenusForSelectedPacket()
         previous_selection_history = packet_list_->havePreviousHistory();
         have_frames = capture_file_.capFile()->count > 0;
         have_marked = capture_file_.capFile()->marked_count > 0;
-        another_is_marked = have_marked && rows.count() <= 1 &&
+        another_is_marked = have_marked && frames.count() <= 1 &&
                 !(capture_file_.capFile()->marked_count == 1 && frame_selected &&
                 current_frame && current_frame->marked);
         have_filtered = capture_file_.capFile()->displayed_count > 0 && capture_file_.capFile()->displayed_count != capture_file_.capFile()->count;
         have_ignored = capture_file_.capFile()->ignored_count > 0;
         have_time_ref = capture_file_.capFile()->ref_time_count > 0;
-        another_is_time_ref = have_time_ref && rows.count() <= 1 &&
+        another_is_time_ref = have_time_ref && frames.count() <= 1 &&
                 !(capture_file_.capFile()->ref_time_count == 1 && frame_selected &&
                 current_frame && current_frame->ref_time);
 
@@ -1220,16 +1226,22 @@ void WiresharkMainWindow::setMenusForSelectedPacket()
         }
     }
 
-    main_ui_->actionCopyListAsText->setEnabled(selectedRows().count() > 0);
-    main_ui_->actionCopyListAsCSV->setEnabled(selectedRows().count() > 0);
-    main_ui_->actionCopyListAsYAML->setEnabled(selectedRows().count() > 0);
-    main_ui_->actionCopyListAsHTML->setEnabled(selectedRows().count() > 0);
-
     if (main_ui_->searchFrame) {
-        main_ui_->searchFrame->setPacketSelected(frame_selected);
+        // Only the frame number of a single selected packet is used.
+        QList<int> rows;
+        if (frames.count() == 1) {
+            rows << frames.at(0)->num;
+        }
+        main_ui_->searchFrame->setSelectedFrames(rows, frame_selected);
     }
 
+    main_ui_->actionCopyListAsText->setEnabled(frames.count() > 0);
+    main_ui_->actionCopyListAsCSV->setEnabled(frames.count() > 0);
+    main_ui_->actionCopyListAsYAML->setEnabled(frames.count() > 0);
+    main_ui_->actionCopyListAsHTML->setEnabled(frames.count() > 0);
+
     main_ui_->actionEditMarkSelected->setEnabled(frame_selected || multi_selection);
+    packet_list_->updatePinActions(main_ui_->actionViewPinSelectedRows, main_ui_->actionViewUnpinAllRows);
     main_ui_->actionEditMarkAllDisplayed->setEnabled(have_frames);
     /* Unlike un-ignore, do not allow unmark of all frames when no frames are displayed  */
     main_ui_->actionEditUnmarkAllDisplayed->setEnabled(have_marked);
@@ -1241,7 +1253,7 @@ void WiresharkMainWindow::setMenusForSelectedPacket()
         linkTypes = capture_file_.capFile()->linktypes;
 
     bool enableEditComments = linkTypes && wtap_dump_can_write(capture_file_.capFile()->linktypes, WTAP_COMMENT_PER_PACKET);
-    main_ui_->menuPacketComment->setEnabled(enableEditComments && selectedRows().count() > 0);
+    main_ui_->menuPacketComment->setEnabled(enableEditComments && frames.count() > 0);
     main_ui_->actionDeleteAllPacketComments->setEnabled(enableEditComments);
 
     main_ui_->actionEditIgnoreSelected->setEnabled(frame_selected || multi_selection);
@@ -1252,7 +1264,7 @@ void WiresharkMainWindow::setMenusForSelectedPacket()
     // XXX: Should we allow frames that don't have a time stamp to be
     // set as time references? "Time" references are also used to reset
     // the "Cumulative Bytes", so it's not entirely useless.
-    main_ui_->actionEditSetTimeReference->setEnabled(frame_selected);
+    main_ui_->actionEditSetTimeReference->setEnabled(frame_selected || multi_selection);
     main_ui_->actionEditUnsetAllTimeReferences->setEnabled(have_time_ref);
     main_ui_->actionEditNextTimeReference->setEnabled(another_is_time_ref);
     main_ui_->actionEditPreviousTimeReference->setEnabled(another_is_time_ref);
@@ -1652,12 +1664,12 @@ void WiresharkMainWindow::initViewColorizeMenu()
         if (colorf) {
             QColor bg = ColorUtils::fromColorT(colorf->bg_color);
             QColor fg = ColorUtils::fromColorT(colorf->fg_color);
-            cc_action->setIcon(StockIcon::colorIcon(bg.rgb(), fg.rgb(), QString::number(color_num)));
+            cc_action->setIcon(ThemedShapeIcon(ThemedShapeIcon::Square, bg, fg, QString::number(color_num)));
         }
         color_num++;
     }
 
-#ifdef Q_OS_MAC
+#ifdef Q_OS_MACOS
     // Spotlight uses Cmd+Space
     main_ui_->actionViewColorizeResetColorization->setShortcut(QKeySequence("Meta+Space"));
 #endif
@@ -1763,6 +1775,7 @@ void WiresharkMainWindow::openTapParameterDialog(const QString cfg_str, const QS
 
     connect(tp_dialog, &TapParameterDialog::filterAction, this, &WiresharkMainWindow::filterAction);
     connect(tp_dialog, &TapParameterDialog::updateFilter, df_combo_box_, &QLineEdit::setText);
+    connect(tp_dialog, &TapParameterDialog::goToPacket, this, [=](int packet_num) {packet_list_->goToPacket(packet_num);});
     tp_dialog->show();
 }
 
@@ -2175,9 +2188,9 @@ void WiresharkMainWindow::copySelectedItems(WiresharkMainWindow::CopySelected se
     case CopyListAsYAML:
     case CopyListAsHTML:
 
-        if (packet_list_->selectedRows().count() > 0)
+        if (packet_list_->selectedRows(true).count() > 0)
         {
-            QList<int> rows = packet_list_->selectedRows();
+            QList<int> frame_nums = packet_list_->selectedRows(true);
             QStringList content, htmlContent;
 
             PacketList::SummaryCopyType copyType = PacketList::CopyAsText;
@@ -2195,7 +2208,7 @@ void WiresharkMainWindow::copySelectedItems(WiresharkMainWindow::CopySelected se
                 if (prefs.gui_packet_list_copy_text_with_aligned_columns) {
                     hdr_parts = packet_list_->createHeaderPartsForAligned();
                     align_parts = packet_list_->createAlignmentPartsForAligned();
-                    size_parts = packet_list_->createSizePartsForAligned(true, hdr_parts, rows);
+                    size_parts = packet_list_->createSizePartsForAligned(true, hdr_parts, frame_nums);
                     content << packet_list_->createHeaderSummaryForAligned(hdr_parts, align_parts, size_parts);
                 }
                 else {
@@ -2211,22 +2224,18 @@ void WiresharkMainWindow::copySelectedItems(WiresharkMainWindow::CopySelected se
                 content << packet_list_->createHeaderSummaryText(copyType);
             }
 
-            foreach (int row, rows)
+            foreach (int frame_num, frame_nums)
             {
-                QModelIndex idx = packet_list_->model()->index(row, 0);
-                if (! idx.isValid())
-                    continue;
-
                 if (copyType == PacketList::CopyAsText || copyType == PacketList::CopyAsHTML) {
                     if (prefs.gui_packet_list_copy_text_with_aligned_columns)
-                        content << packet_list_->createSummaryForAligned(idx, align_parts, size_parts);
+                        content << packet_list_->createSummaryForAligned(frame_num, align_parts, size_parts);
                     else
-                        content << packet_list_->createSummaryText(idx, PacketList::CopyAsText);
+                        content << packet_list_->createSummaryText(frame_num, PacketList::CopyAsText);
                     if (copyType == PacketList::CopyAsHTML)
-                        htmlContent << packet_list_->createSummaryForHtml(idx);
+                        htmlContent << packet_list_->createSummaryForHtml(frame_num);
                 }
                 else {
-                    content << packet_list_->createSummaryText(idx, copyType);
+                    content << packet_list_->createSummaryText(frame_num, copyType);
                 }
             }
 
@@ -2323,11 +2332,8 @@ void WiresharkMainWindow::editTimeShiftFinished(int)
 
 void WiresharkMainWindow::addPacketComment()
 {
-    QList<int> rows = selectedRows();
-    if (rows.count() == 0)
-        return;
-
-    frame_data * fdata = frameDataForRow(rows.at(0));
+    QList<frame_data *> frames = selectedFrames();
+    frame_data * fdata = frames.count() > 0 ? frames.at(0) : nullptr;
     if (! fdata)
         return;
 
@@ -2349,8 +2355,7 @@ void WiresharkMainWindow::addPacketCommentFinished(PacketCommentDialog* pc_dialo
 
 void WiresharkMainWindow::editPacketComment()
 {
-    QList<int> rows = selectedRows();
-    if (rows.count() != 1)
+    if (selectedFrames().count() != 1)
         return;
 
     QAction *ra = qobject_cast<QAction*>(sender());
@@ -2486,14 +2491,50 @@ void WiresharkMainWindow::editConfigurationProfiles()
 
 void WiresharkMainWindow::showPreferencesDialog(QString module_name)
 {
-    PreferencesDialog *pref_dialog = new PreferencesDialog(this);
-    connect(pref_dialog, &PreferencesDialog::destroyed, mainApp, &MainApplication::flushAppSignals);
+    // Have a single instance of the dialog at any one time. Every
+    // PreferencesDialog stashes all preferences in the global pref_t
+    // stash and its destructor clears that stash, so a second instance
+    // would wipe the stash of the first one.
+    if (preferences_dialog_ && preferences_dialog_->isVisible()) {
+        if (!module_name.isEmpty()) {
+            preferences_dialog_->setPane(module_name);
+        }
+        if (preferences_dialog_->isMinimized()) {
+            preferences_dialog_->showNormal();
+        }
+        preferences_dialog_->raise();
+        preferences_dialog_->activateWindow();
+        return;
+    }
+
+    // A finished dialog waiting for its deferred delete must clear the
+    // stash now, before the new dialog fills it.
+    delete preferences_dialog_;
+    if (preferences_dialog_) {
+        // A trigger handled while the old dialog was being destroyed
+        // already opened a new one.
+        preferences_dialog_->raise();
+        preferences_dialog_->activateWindow();
+        return;
+    }
+
+    preferences_dialog_ = new PreferencesDialog(this);
+    // QWidget emits destroyed() while QPointer still points at the dialog.
+    // Forget it before flushAppSignals() runs, so code that opens the
+    // Preferences again from there creates a new dialog instead of
+    // deleting the one being destroyed. Connected first, so it runs first.
+    connect(preferences_dialog_, &PreferencesDialog::destroyed, this, [this](QObject *obj) {
+        if (preferences_dialog_.data() == obj) {
+            preferences_dialog_.clear();
+        }
+    });
+    connect(preferences_dialog_, &PreferencesDialog::destroyed, mainApp, &MainApplication::flushAppSignals);
     saveWindowGeometry();  // Save in case the layout panes are rearranged
 
-    pref_dialog->setPane(module_name);
-    pref_dialog->setWindowModality(Qt::ApplicationModal);
-    pref_dialog->setAttribute(Qt::WA_DeleteOnClose);
-    pref_dialog->show();
+    preferences_dialog_->setPane(module_name);
+    preferences_dialog_->setWindowModality(Qt::ApplicationModal);
+    preferences_dialog_->setAttribute(Qt::WA_DeleteOnClose);
+    preferences_dialog_->show();
 }
 
 // View Menu
@@ -2514,6 +2555,9 @@ void WiresharkMainWindow::connectViewMenuActions()
             }
         }
     });
+
+    connect(main_ui_->actionViewAppearanceMode, &QAction::triggered, this,
+            [this]() { cycleAppearanceMode(); });
 
     connect(main_ui_->actionViewTimeDisplaySecondsWithHoursAndMinutes, &QAction::triggered, this,
             [this](bool checked) { setTimeDisplaySecondsWithHoursAndMinutes(checked); });
@@ -2542,6 +2586,15 @@ void WiresharkMainWindow::connectViewMenuActions()
         FontManager::instance()->resetZoom();
     });
 
+    // Zoom In and Zoom Out stop at the zoom limits.  Set them now too: the
+    // stored zoom level is applied before the main window exists.
+    auto update_zoom_actions = [this]() {
+        main_ui_->actionViewZoomIn->setEnabled(FontManager::instance()->canZoomIn());
+        main_ui_->actionViewZoomOut->setEnabled(FontManager::instance()->canZoomOut());
+    };
+    update_zoom_actions();
+    connect(FontManager::instance(), &FontManager::zoomChanged, this, update_zoom_actions);
+
     connect(main_ui_->actionViewExpandSubtrees, &QAction::triggered,
             proto_tree_, &ProtoTree::expandSubtrees);
 
@@ -2561,6 +2614,9 @@ void WiresharkMainWindow::connectViewMenuActions()
 
     connect(main_ui_->actionViewColoringRules, &QAction::triggered, this,
             [this]() { showColoringRulesDialog(); });
+
+    connect(main_ui_->actionViewTaggingRules, &QAction::triggered, this,
+            [this]() { showTaggingRulesDialog(); });
 
     connect(main_ui_->actionViewColorizeResetColorization, &QAction::triggered, this, [this]() {
         char *err_msg = NULL;
@@ -2594,6 +2650,11 @@ void WiresharkMainWindow::connectViewMenuActions()
         }
     });
 
+    connect(main_ui_->actionViewPinSelectedRows, &QAction::triggered,
+            packet_list_, &PacketList::togglePinSelectedRows);
+    connect(main_ui_->actionViewUnpinAllRows, &QAction::triggered,
+            packet_list_, &PacketList::unpinAllRows);
+
     connect(main_ui_->actionViewInternalsConversationHashTables, &QAction::triggered, this, [this]() {
         ConversationHashTablesDialog *conversation_hash_tables_dlg = new ConversationHashTablesDialog(this);
         conversation_hash_tables_dlg->show();
@@ -2617,6 +2678,11 @@ void WiresharkMainWindow::connectViewMenuActions()
     connect(main_ui_->actionViewInternalsThemeDebug, &QAction::triggered, this, [this]() {
         ThemeDebugDialog *theme_debug_dlg = new ThemeDebugDialog(this);
         theme_debug_dlg->show();
+    });
+
+    connect(main_ui_->actionViewInternalsThemeDesigner, &QAction::triggered, this, [this]() {
+        ThemeDesignerDialog *theme_designer_dlg = new ThemeDesignerDialog(this);
+        theme_designer_dlg->show();
     });
 
     connect(main_ui_->actionViewShowPacketInNewWindow, &QAction::triggered, this,
@@ -2801,13 +2867,24 @@ void WiresharkMainWindow::showColoringRulesDialog()
     coloring_rules_dialog->show();
 }
 
+void WiresharkMainWindow::showTaggingRulesDialog()
+{
+    TaggingRulesDialog *tagging_rules_dialog = new TaggingRulesDialog(this);
+    PacketList *pl = packet_list_;
+    tagging_rules_dialog->setColoringAcceptedCallback([pl]() { pl->recolorPackets(); });
+
+    tagging_rules_dialog->setWindowModality(Qt::ApplicationModal);
+    tagging_rules_dialog->setAttribute(Qt::WA_DeleteOnClose);
+    tagging_rules_dialog->show();
+}
+
 // actionViewColorizeConversation1 - 10
 void WiresharkMainWindow::colorizeConversation(bool create_rule)
 {
     QAction *colorize_action = qobject_cast<QAction *>(sender());
     if (!colorize_action) return;
 
-    if (capture_file_.capFile() && selectedRows().count() > 0) {
+    if (capture_file_.capFile() && selectedFrames().count() > 0) {
         packet_info *pi = capture_file_.packetInfo();
         uint8_t cc_num = colorize_action->data().toUInt();
         char *filter = conversation_filter_from_packet(pi);
@@ -2826,7 +2903,7 @@ void WiresharkMainWindow::colorizeConversation(bool create_rule)
         } else {
             char *err_msg = NULL;
             char *prev_filter = color_filters_get_tmp(cc_num);
-            if (!color_filters_set_tmp(cc_num, filter, prev_filter && (strcmp(prev_filter,filter)==0), &err_msg)) {
+            if (!color_filters_set_tmp(cc_num, filter, !(prev_filter && (strcmp(prev_filter,filter)==0)), &err_msg)) {
                 simple_dialog(ESD_TYPE_ERROR, ESD_BTN_OK, "%s", err_msg);
                 g_free(err_msg);
             }
@@ -2865,7 +2942,7 @@ void WiresharkMainWindow::colorizeWithFilter(QByteArray filter, int color_number
         // Assume "Color X"
         char *err_msg = NULL;
         char *prev_filter = color_filters_get_tmp(color_number);
-        if (!color_filters_set_tmp(color_number, filter.constData(), prev_filter && (strcmp(prev_filter,filter.constData())==0), &err_msg)) {
+        if (!color_filters_set_tmp(color_number, filter.constData(), !(prev_filter && (strcmp(prev_filter,filter.constData())==0)), &err_msg)) {
             simple_dialog(ESD_TYPE_ERROR, ESD_BTN_OK, "%s", err_msg);
             g_free(err_msg);
         }
@@ -2894,10 +2971,13 @@ void WiresharkMainWindow::openPacketDialog(bool from_reference)
             return;
 
         fdata = frame_data_sequence_find(capture_file_.capFile()->provider.frames, framenum);
-    } else if (selectedRows().count() == 1) {
-        fdata = frameDataForRow(selectedRows().at(0));
-    } else if (selectedRows().count() > 1)
-        return;
+    } else {
+        QList<frame_data *> frames = selectedFrames();
+        if (frames.count() > 1)
+            return;
+        if (frames.count() == 1)
+            fdata = frames.at(0);
+    }
 
     /* If we have a frame, pop up the dialog */
     if (fdata) {
@@ -2924,12 +3004,13 @@ void WiresharkMainWindow::reloadCaptureFileAsFormatOrCapture()
             return;
     }
 
+    unsigned int open_type;
     if (cf->open_type == WTAP_TYPE_AUTO)
-        cf->open_type = open_info_name_to_type("MIME Files Format");
+        open_type = open_info_name_to_type("MIME Files Format");
     else /* TODO: This should be latest format chosen by user */
-        cf->open_type = WTAP_TYPE_AUTO;
+        open_type = WTAP_TYPE_AUTO;
 
-    cf_reload(cf);
+    cf_reload_as_type(cf, open_type);
 }
 
 void WiresharkMainWindow::reloadCaptureFile()
@@ -3115,8 +3196,6 @@ void WiresharkMainWindow::showCaptureOptionsDialog()
                 this->welcome_page_, &WelcomePage::interfaceSelected);
         connect(capture_options_dialog_, &CaptureOptionsDialog::interfacesChanged,
                 this->welcome_page_->getInterfaceFrame(), &InterfaceFrame::updateSelectedInterfaces);
-        connect(capture_options_dialog_, &CaptureOptionsDialog::interfaceListChanged,
-                this->welcome_page_->getInterfaceFrame(), &InterfaceFrame::interfaceListChanged);
         connect(capture_options_dialog_, &CaptureOptionsDialog::captureFilterTextEdited,
                 this->welcome_page_, &WelcomePage::setCaptureFilterText);
         // Propagate selection changes from main UI to dialog.
@@ -3345,7 +3424,7 @@ void WiresharkMainWindow::applyExportObject()
 }
 
 void WiresharkMainWindow::openFollowStreamDialog(int proto_id, unsigned stream_num, unsigned sub_stream_num, bool use_stream_index) {
-    FollowStreamDialog *fsd = new FollowStreamDialog(*this, capture_file_, proto_id);
+    FollowStreamDialog *fsd = new FollowStreamDialog(*this, capture_file_, proto_id, getFilter());
     connect(fsd, &FollowStreamDialog::updateFilter, this, &WiresharkMainWindow::filterPackets);
     connect(fsd, &FollowStreamDialog::goToPacket, this, [=](int packet_num) {packet_list_->goToPacket(packet_num);});
     fsd->addCodecs(text_codec_map_);
@@ -3353,9 +3432,9 @@ void WiresharkMainWindow::openFollowStreamDialog(int proto_id, unsigned stream_n
     if (use_stream_index) {
         // If a specific conversation was requested, then ignore any previous
         // display filters and display all related packets.
-        fsd->follow("", true, stream_num, sub_stream_num);
+        fsd->follow(true, stream_num, sub_stream_num);
     } else {
-        fsd->follow(getFilter());
+        fsd->follow();
     }
 }
 
@@ -3702,7 +3781,7 @@ void WiresharkMainWindow::openIOGraph(bool filtered, QVector<uint> typed_conv_id
     QVector<QString> conv_filters;
 
     /* maximum number of graphs to open (too many might break the dialog) */
-    uint max_conv = 10;
+    const uint max_conv = maxIOGraphFilters;
     uint count_conv = 0;
 
     /* the list received should contain at least 2 elements (conv type + conv ids) */
@@ -3748,8 +3827,13 @@ void WiresharkMainWindow::openIOGraph(bool filtered, QVector<uint> typed_conv_id
         }
     }
 
+    showIOGraphDialogForFilters(displayFilter, conv_filters);
+}
+
+void WiresharkMainWindow::showIOGraphDialogForFilters(const QString &displayFilter, const QVector<QString> &filters, const QVector<QString> &names)
+{
     IOGraphDialog *iog_dialog = new IOGraphDialog(*this, capture_file_, "Packets");
-    iog_dialog->initialize(*this, io_graph_packet_fields, displayFilter, IOG_ITEM_UNIT_PACKETS, QString(), true, conv_filters);
+    iog_dialog->initialize(*this, io_graph_packet_fields, displayFilter, IOG_ITEM_UNIT_PACKETS, QString(), true, filters, names);
     connect(this, SIGNAL(reloadFields()), iog_dialog, SLOT(reloadFields()));
     iog_dialog->show();
 }
@@ -3874,6 +3958,16 @@ void WiresharkMainWindow::connectTelephonyMenuActions()
     connect(main_ui_->actionTelephonySipFlows, &QAction::triggered, this, [=]() {
         VoipCallsDialog *dialog = VoipCallsDialog::openVoipCallsDialogSip(*this, capture_file_, packet_list_);
         dialog->show();
+    });
+
+    connect(action_telephony_imsi_list_, &QAction::triggered, this, [=]() {
+        ImsiListDialog *imsi_dialog = new ImsiListDialog(*this, capture_file_);
+        connect(imsi_dialog, &ImsiListDialog::updateFilter, this, &WiresharkMainWindow::filterPackets);
+        connect(imsi_dialog, &ImsiListDialog::goToPacket, this, [this](int packet) {
+            if (packet_list_) packet_list_->goToPacket(packet);
+        });
+        imsi_dialog->setAttribute(Qt::WA_DeleteOnClose);
+        imsi_dialog->show();
     });
 }
 
@@ -4088,7 +4182,7 @@ void WiresharkMainWindow::connectHelpMenuActions()
     connect(main_ui_->actionHelpMPTShark, &QAction::triggered, this, [=]() { mainApp->helpTopicAction(LOCALPAGE_MAN_TSHARK); });
     connect(main_ui_->actionHelpWebsite, &QAction::triggered, this, [=]() { mainApp->helpTopicAction(ONLINEPAGE_WIRESHARK_HOME); });
     connect(main_ui_->actionHelpFAQ, &QAction::triggered, this, [=]() { mainApp->helpTopicAction(ONLINEPAGE_FAQ); });
-    connect(main_ui_->actionHelpAsk, &QAction::triggered, this, [=]() { mainApp->helpTopicAction(ONLINEPAGE_ASK); });
+    connect(main_ui_->actionHelpDiscord, &QAction::triggered, this, [=]() { mainApp->helpTopicAction(ONLINEPAGE_DISCORD); });
     connect(main_ui_->actionHelpDownloads, &QAction::triggered, this, [=]() { mainApp->helpTopicAction(ONLINEPAGE_WIRESHARK_DOWNLOAD); });
     connect(main_ui_->actionHelpWiki, &QAction::triggered, this, [=]() { mainApp->helpTopicAction(ONLINEPAGE_WIRESHARK_WIKI); });
     connect(main_ui_->actionHelpSampleCaptures, &QAction::triggered, this, [=]() { mainApp->helpTopicAction(ONLINEPAGE_SAMPLE_FILES); });
@@ -4167,18 +4261,6 @@ void WiresharkMainWindow::showEndpointsDialog()
             });
     connect(endp_dialog, &EndpointDialog::openTcpStreamGraph, this, &WiresharkMainWindow::openTcpStreamDialog);
     endp_dialog->show();
-}
-
-void WiresharkMainWindow::showDistributionDialog(const QString &abbreviation)
-{
-    DistributionDialog *dis_dialog = new DistributionDialog(*this, capture_file_, abbreviation);
-    dis_dialog->show();
-    connect(dis_dialog, &DistributionDialog::filterAction, this, &WiresharkMainWindow::filterAction);
-}
-
-void WiresharkMainWindow::showDistributionDialog()
-{
-    showDistributionDialog(QString());
 }
 
 void WiresharkMainWindow::externalMenuItemTriggered()
@@ -4264,6 +4346,26 @@ void WiresharkMainWindow::on_actionContextFilterFieldReference_triggered()
     bool ok = false;
     int field_id = wa->data().toInt(&ok);
     if (!ok) return;
+
+    // A user-defined URL (fieldurls file) for the selected field, or failing that
+    // its protocol, takes precedence over the online field reference. field_id is
+    // the protocol, so the selected field comes from the capture file.
+    capture_file *cf = capture_file_.capFile();
+    if (cf && cf->edt && cf->finfo_selected && cf->finfo_selected->hfinfo) {
+        const char *field_abbrev = cf->finfo_selected->hfinfo->abbrev;
+        const char *proto_abbrev_str = proto_registrar_get_abbrev(field_id);
+        char *field_value = NULL;
+        if (field_url_needs_value(field_abbrev, proto_abbrev_str)) {
+            field_value = get_node_field_value(cf->finfo_selected, cf->edt);
+        }
+        char *custom_url = field_url_for(field_abbrev, proto_abbrev_str, field_value);
+        g_free(field_value);
+        if (custom_url) {
+            QDesktopServices::openUrl(QUrl(QString::fromUtf8(custom_url)));
+            g_free(custom_url);
+            return;
+        }
+    }
 
     const QString proto_abbrev = proto_registrar_get_abbrev(field_id);
 

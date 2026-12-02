@@ -70,6 +70,7 @@
 #include <wsutil/ws_assert.h>
 #include <wsutil/filesystem.h>
 #include <wsutil/report_message.h>
+#include "conversation.h"
 #include "packet-tcp.h"
 #include "packet-x509af.h"
 #include "packet-tls.h"
@@ -272,7 +273,7 @@ static const char *ssl_debug_file_name;
 static uint32_t tls_stream_count;
 
 /* Forward declaration we need below */
-void proto_reg_handoff_ssl(void);
+void proto_reg_handoff_tls(void);
 
 /* Desegmentation of TLS streams */
 /* table to hold defragmented TLS streams */
@@ -305,9 +306,10 @@ tls_hs_fragment_equal(const void *k1, const void *k2)
         const tls_hs_fragment_key* key1 = (const tls_hs_fragment_key*) k1;
         const tls_hs_fragment_key* key2 = (const tls_hs_fragment_key*) k2;
 
-        return (key1->id == key2->id &&
-                key1->session == key2->session &&
-                key1->from_server == key2->from_server);
+        /* The ids are unique across the capture. The direction can change
+         * within a frame (ssl_set_server() on a ClientHello), so it must not
+         * take part in the comparison. */
+        return key1->id == key2->id;
 }
 
 static void *
@@ -658,13 +660,13 @@ ssl_follow_tap_listener(void *tapdata, packet_info *pinfo, epan_dissect_t *edt _
 
     /* Compute the packet's sender. */
     if (follow_info->client_port == 0) {
-        follow_info->client_port = pinfo->srcport;
-        copy_address(&follow_info->client_ip, &pinfo->src);
-        follow_info->server_port = pinfo->destport;
-        copy_address(&follow_info->server_ip, &pinfo->dst);
+        follow_info->client_port = PINFO_SRCPORT(pinfo);
+        copy_address(&follow_info->client_ip, PINFO_SRC(pinfo));
+        follow_info->server_port = PINFO_DESTPORT(pinfo);
+        copy_address(&follow_info->server_ip, PINFO_DST(pinfo));
     }
-    if (addresses_equal(&follow_info->client_ip, &pinfo->src) &&
-            follow_info->client_port == pinfo->srcport) {
+    if (addresses_equal(&follow_info->client_ip, PINFO_SRC(pinfo)) &&
+            follow_info->client_port == PINFO_SRCPORT(pinfo)) {
         from = FROM_CLIENT;
     } else {
         from = FROM_SERVER;
@@ -2136,6 +2138,7 @@ process_ssl_payload(tvbuff_t *tvb, int offset, packet_info *pinfo,
     tvbuff_t *next_tvb;
     heur_dtbl_entry_t *hdtbl_entry;
     uint16_t saved_match_port, app_port;
+    const char *saved_match_string;
     bool heur_first;
 
     tlsinfo->app_handle = &session->app_handle;
@@ -2143,9 +2146,9 @@ process_ssl_payload(tvbuff_t *tvb, int offset, packet_info *pinfo,
     next_tvb = tvb_new_subset_remaining(tvb, offset);
 
     if (ssl_packet_from_server(session, ssl_associations, pinfo)) {
-        app_port = pinfo->srcport;
+        app_port = PINFO_SRCPORT(pinfo);
     } else {
-        app_port = pinfo->destport;
+        app_port = PINFO_DESTPORT(pinfo);
     }
     /* If the appdata proto is not yet known (no STARTTLS or ALPN), try
      * heuristics and ports-based dissectors, order depending on preference. */
@@ -2200,7 +2203,9 @@ process_ssl_payload(tvbuff_t *tvb, int offset, packet_info *pinfo,
                      dissector_handle_get_dissector_name(session->app_handle));
 
     saved_match_port = pinfo->match_uint;
+    saved_match_string = pinfo->match_string; // probably unneeded
     pinfo->match_uint = app_port;
+    pinfo->match_string = session->alpn_name;
     call_dissector_with_data(session->app_handle, next_tvb, pinfo, proto_tree_get_root(tree), tlsinfo);
     /* The app dissector might not fully dissect next_tvb and request
      * desegmentation. This is especially true on the first pass, but
@@ -2214,6 +2219,7 @@ process_ssl_payload(tvbuff_t *tvb, int offset, packet_info *pinfo,
                           dissector_handle_get_dissector_name(session->app_handle));
     }
     pinfo->match_uint = saved_match_port;
+    pinfo->match_string = saved_match_string;
 }
 
 static void
@@ -2559,8 +2565,8 @@ dissect_ssl3_record(tvbuff_t *tvb, packet_info *pinfo,
             /* Unknown protocol handle, ssl_starttls_ack was not called before.
              * Try to find a port-based protocol and use it if there is no
              * heuristics dissector (see process_ssl_payload). */
-            app_handle = dissector_get_uint_handle(ssl_associations, pinfo->srcport);
-            if (!app_handle) app_handle = dissector_get_uint_handle(ssl_associations, pinfo->destport);
+            app_handle = dissector_get_uint_handle(ssl_associations, PINFO_SRCPORT(pinfo));
+            if (!app_handle) app_handle = dissector_get_uint_handle(ssl_associations, PINFO_DESTPORT(pinfo));
         }
 
         proto_item_set_text(ssl_record_tree,
@@ -2706,8 +2712,8 @@ is_encrypted_handshake_message(tvbuff_t *tvb, packet_info *pinfo, uint32_t offse
                                SslSession *session, bool is_from_server)
 {
     unsigned record_length = offset_end - offset;
-    unsigned msg_length;
-    uint8_t msg_type;
+    unsigned msg_length = 0;
+    uint8_t msg_type = 0;
     uint16_t version;
 
     if (record_length < 16) {
@@ -2782,7 +2788,8 @@ is_encrypted_handshake_message(tvbuff_t *tvb, packet_info *pinfo, uint32_t offse
                      * ClientHello or ServerHello. This is a new handshake;
                      * it's a buggy renegotiation or possibly retransmissions.
                      */
-                    *ccs_frame = 0;
+                    if (!PINFO_FD_VISITED(pinfo))
+                        *ccs_frame = 0;
                     /* XXX: Resetting the CCS frame state will allow us to
                      * detect the new handshake, but can mean false positives
                      * on earlier frames on later passes (reporting as
@@ -3069,7 +3076,12 @@ dissect_tls_handshake(tvbuff_t *tvb, packet_info *pinfo,
                         tvb, offset, subset_len, 0, msg_type, false, session);
             } else {
                 // The first pass must have created a new fragment.
-                DISSECTOR_ASSERT(frag_info && frag_info->offset == 0);
+                if (!frag_info || frag_info->offset != 0) {
+                    /* The first pass took another path, just show the data. */
+                    tls_show_handshake_details(pinfo, tree, version, tvb_get_uint8(tvb, offset),
+                            false, is_first_msg, false, tvb, offset, subset_len);
+                    break;
+                }
             }
 
             tls_show_handshake_details(pinfo, tree, version, frag_info->type, false, is_first_msg, false,
@@ -3176,6 +3188,11 @@ dissect_tls_handshake_full(tvbuff_t *tvb, packet_info *pinfo,
         offset += 3;
 
         if ((msg_type == SSL_HND_CLIENT_HELLO || msg_type == SSL_HND_SERVER_HELLO)) {
+            if (msg_type == SSL_HND_CLIENT_HELLO) {
+                /* If this is ClientHello2 after a HelloRetryRequest, the
+                 * transcript is kept (RFC 8446 4.4.1); check that it is. */
+                tls_check_client_hello_random(ssl, tvb, offset);
+            }
             /* Prepare for renegotiation by resetting the state. */
             ssl_reset_session(session, ssl, msg_type == SSL_HND_CLIENT_HELLO);
         }
@@ -3183,6 +3200,7 @@ dissect_tls_handshake_full(tvbuff_t *tvb, packet_info *pinfo,
         /*
          * Add handshake message (including type, length, etc.) to hash (for
          * Extended Master Secret or TLS 1.3 secrets when using psk_ke).
+         * A HelloRetryRequest is handled in ssl_dissect_hnd_srv_hello.
          */
         ssl_calculate_handshake_hash(ssl, tvb, hs_offset, 4 + length, msg_type, is_from_server);
 
@@ -3195,7 +3213,7 @@ dissect_tls_handshake_full(tvbuff_t *tvb, packet_info *pinfo,
             case SSL_HND_CLIENT_HELLO:
                 if (ssl) {
                     /* ClientHello is first packet so set direction */
-                    ssl_set_server(session, &pinfo->dst, pinfo->ptype, pinfo->destport);
+                    ssl_set_server(session, PINFO_DST(pinfo), pinfo->ptype, PINFO_DESTPORT(pinfo));
                     ssl_load_keyfile(ssl_options.keylog_filename, &ssl_keylog_file, &ssl_master_key_map);
                 }
                 ssl_dissect_hnd_cli_hello(&dissect_ssl3_hf, tvb, pinfo,
@@ -3789,7 +3807,7 @@ dissect_ssl2_hnd_client_hello(tvbuff_t *tvb, packet_info *pinfo,
     }
 
     if (ssl) {
-      ssl_set_server(&ssl->session, &pinfo->dst, pinfo->ptype, pinfo->destport);
+      ssl_set_server(&ssl->session, PINFO_DST(pinfo), pinfo->ptype, PINFO_DESTPORT(pinfo));
     }
 
     /* show the version */
@@ -4366,20 +4384,40 @@ ssl_looks_like_valid_v2_handshake(tvbuff_t *tvb, const uint32_t offset,
     return ret;
 }
 
+SslDecryptSession *
+tls_get_current_session(packet_info *pinfo)
+{
+    conversation_t *conv = find_conversation_pinfo(pinfo, 0);
+    if (!conv) {
+        return NULL;
+    }
+
+    return tls_get_session(conv, proto_tls, p_get_proto_depth(pinfo, proto_tls));
+}
+
+SslDecryptSession *
+tls_get_parent_session(packet_info *pinfo)
+{
+    conversation_t *conv = find_conversation_pinfo(pinfo, 0);
+    if (!conv) {
+        return NULL;
+    }
+
+    int tls_depth = p_get_proto_depth(pinfo, proto_tls);
+    if (tls_depth == 0) {
+        return NULL;
+    }
+
+    return tls_get_session(conv, proto_tls, tls_depth - 1);
+}
+
 bool
-tls_get_cipher_info(packet_info *pinfo, uint16_t cipher_suite, int *cipher_algo, int *cipher_mode, int *hash_algo)
+tls_get_cipher_info(SslDecryptSession *ssl_session, uint16_t cipher_suite, int *cipher_algo, int *cipher_mode, int *hash_algo)
 {
     if (cipher_suite == 0) {
-        conversation_t *conv = find_conversation_pinfo(pinfo, 0);
-        if (!conv) {
-            return false;
-        }
-
-        SslDecryptSession *ssl_session = tls_get_session(conv, proto_tls, p_get_proto_depth(pinfo, proto_tls));
         if (ssl_session == NULL) {
             return false;
         }
-
         cipher_suite = ssl_session->session.cipher;
     }
     const SslCipherSuite *suite = ssl_find_cipher(cipher_suite);
@@ -4433,12 +4471,8 @@ tls13_get_quic_secret(packet_info *pinfo, bool is_from_server, int type, unsigne
 {
     GHashTable *key_map;
     const char *label;
-    conversation_t *conv = find_conversation_pinfo(pinfo, 0);
-    if (!conv) {
-        return 0;
-    }
 
-    SslDecryptSession *ssl = tls_get_session(conv, proto_tls, p_get_proto_depth(pinfo, proto_tls));
+    SslDecryptSession *ssl = tls_get_current_session(pinfo);
     if (ssl == NULL) {
         return 0;
     }
@@ -4502,14 +4536,8 @@ tls13_get_quic_secret(packet_info *pinfo, bool is_from_server, int type, unsigne
 }
 
 const char *
-tls_get_alpn(packet_info *pinfo)
+tls_get_alpn(SslDecryptSession *session)
 {
-    conversation_t *conv = find_conversation_pinfo(pinfo, 0);
-    if (!conv) {
-        return NULL;
-    }
-
-    SslDecryptSession *session = tls_get_session(conv, proto_tls, p_get_proto_depth(pinfo, proto_tls));
     if (session == NULL) {
         return NULL;
     }
@@ -4518,14 +4546,8 @@ tls_get_alpn(packet_info *pinfo)
 }
 
 const char *
-tls_get_client_alpn(packet_info *pinfo)
+tls_get_client_alpn(SslDecryptSession *session)
 {
-    conversation_t *conv = find_conversation_pinfo(pinfo, 0);
-    if (!conv) {
-        return NULL;
-    }
-
-    SslDecryptSession *session = tls_get_session(conv, proto_tls, p_get_proto_depth(pinfo, proto_tls));
     if (session == NULL) {
         return NULL;
     }
@@ -4589,7 +4611,7 @@ tls13_exporter_common(int algo, const StringInfo *secret, const char *label, uin
  * tls13_exporter_common for more details.
  */
 bool
-tls13_exporter(packet_info *pinfo, bool is_early,
+tls13_exporter(SslDecryptSession *ssl_session, bool is_early,
                const char *label, uint8_t *context,
                unsigned context_length, unsigned key_length, unsigned char **out)
 {
@@ -4597,21 +4619,15 @@ tls13_exporter(packet_info *pinfo, bool is_early,
     GHashTable *key_map;
     const StringInfo *secret;
 
-    if (!tls_get_cipher_info(pinfo, 0, NULL, NULL, &hash_algo)) {
-        return false;
-    }
-
-    /* Lookup EXPORTER_SECRET based on client_random from conversation */
-    conversation_t *conv = find_conversation_strat(pinfo, conversation_pt_to_conversation_type(pinfo->ptype), 0, false);
-    if (!conv) {
-        return false;
-    }
-
-    SslDecryptSession *ssl_session = tls_get_session(conv, proto_tls, p_get_proto_depth(pinfo, proto_tls));
     if (ssl_session == NULL) {
         return false;
     }
 
+    if (!tls_get_cipher_info(ssl_session, 0, NULL, NULL, &hash_algo)) {
+        return false;
+    }
+
+    /* Lookup EXPORTER_SECRET based on client_random from conversation */
     ssl_load_keyfile(ssl_options.keylog_filename, &ssl_keylog_file, &ssl_master_key_map);
     key_map = is_early ? ssl_master_key_map.tls13_early_exporter
                        : ssl_master_key_map.tls13_exporter;
@@ -4696,7 +4712,7 @@ static void
 ssl_src_prompt(packet_info *pinfo, char *result)
 {
     SslPacketInfo* pi;
-    uint32_t srcport = pinfo->srcport;
+    uint32_t srcport = PINFO_SRCPORT(pinfo);
 
     pi = (SslPacketInfo *)p_get_proto_data(wmem_file_scope(), pinfo, proto_tls, pinfo->curr_layer_num);
     if (pi != NULL)
@@ -4712,7 +4728,7 @@ ssl_src_value(packet_info *pinfo)
 
     pi = (SslPacketInfo *)p_get_proto_data(wmem_file_scope(), pinfo, proto_tls, pinfo->curr_layer_num);
     if (pi == NULL)
-        return GUINT_TO_POINTER(pinfo->srcport);
+        return GUINT_TO_POINTER(PINFO_SRCPORT(pinfo));
 
     return GUINT_TO_POINTER(pi->srcport);
 }
@@ -4721,7 +4737,7 @@ static void
 ssl_dst_prompt(packet_info *pinfo, char *result)
 {
     SslPacketInfo* pi;
-    uint32_t destport = pinfo->destport;
+    uint32_t destport = PINFO_DESTPORT(pinfo);
 
     pi = (SslPacketInfo *)p_get_proto_data(wmem_file_scope(), pinfo, proto_tls, pinfo->curr_layer_num);
     if (pi != NULL)
@@ -4737,7 +4753,7 @@ ssl_dst_value(packet_info *pinfo)
 
     pi = (SslPacketInfo *)p_get_proto_data(wmem_file_scope(), pinfo, proto_tls, pinfo->curr_layer_num);
     if (pi == NULL)
-        return GUINT_TO_POINTER(pinfo->destport);
+        return GUINT_TO_POINTER(PINFO_DESTPORT(pinfo));
 
     return GUINT_TO_POINTER(pi->destport);
 }
@@ -4746,8 +4762,8 @@ static void
 ssl_both_prompt(packet_info *pinfo, char *result)
 {
     SslPacketInfo* pi;
-    uint32_t srcport = pinfo->srcport,
-            destport = pinfo->destport;
+    uint32_t srcport = PINFO_SRCPORT(pinfo),
+            destport = PINFO_DESTPORT(pinfo);
 
     pi = (SslPacketInfo *)p_get_proto_data(wmem_file_scope(), pinfo, proto_tls, pinfo->curr_layer_num);
     if (pi != NULL)
@@ -5134,7 +5150,7 @@ proto_register_tls(void)
     expert_register_field_array(expert_ssl, ei, array_length(ei));
 
     {
-        module_t *ssl_module = prefs_register_protocol(proto_tls, proto_reg_handoff_ssl);
+        module_t *ssl_module = prefs_register_protocol(proto_tls, proto_reg_handoff_tls);
 
 #ifdef HAVE_LIBGNUTLS
         static uat_field_t sslkeylist_uats_flds[] = {
@@ -5249,7 +5265,7 @@ static int dissect_tls_sct_ber(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tr
  * these routines and create the code that calls these routines.
  */
 void
-proto_reg_handoff_ssl(void)
+proto_reg_handoff_tls(void)
 {
     if (files_identical(ssl_debug_file_name, ssl_options.keylog_filename)) {
         report_failure("The TLS debug file (\"%s\") cannot point to the same "
@@ -5302,7 +5318,10 @@ proto_reg_handoff_ssl(void)
 void
 ssl_dissector_add(unsigned port, dissector_handle_t handle)
 {
-    ssl_association_add("tls.port", tls_handle, handle, port, true);
+    /* If the TLS dissector is dissabled it may still be called */
+    if (tls_handle) {
+        ssl_association_add("tls.port", tls_handle, handle, port, true);
+    }
 }
 
 void

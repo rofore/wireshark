@@ -970,12 +970,19 @@ static int vwr_get_fpga_version(wtap *wth, int *err, char **err_info)
     uint8_t *s_510024_ptr = NULL;
     uint8_t *s_510012_ptr = NULL; /* stats pointers */
     int64_t  filePos      = -1;
-    uint64_t bytes_read   = 0;
     uint32_t frame_type   = 0;
     int      f_len, v_type;
     uint16_t data_length  = 0;
     uint16_t fpga_version;
     bool valid_but_empty_file = false;
+    /*
+     * Bytes read in total. On a pipe, we (and the open routines tried
+     * after us, which start by seeking back to the beginning) can seek
+     * back only over what the I/O routines buffer, so read no more than
+     * that looking for a frame. Otherwise use a per-format limit.
+     */
+    uint64_t total_read   = 0;
+    uint64_t max_read     = wth->ispipe ? file_bufsize(wth->fh) : VW_BYTES_TO_CHECK;
 
     filePos = file_tell(wth->fh);
     if (filePos == -1) {
@@ -992,7 +999,9 @@ static int vwr_get_fpga_version(wtap *wth, int *err, char **err_info)
     /* Each 16-byte message is decoded; if we run across a non-frame message followed by a */
     /*  variable-length item, we read the variable length item out and discard it.         */
     /* If we find a frame, we return (with the header in the passed buffer).               */
-    while (wtap_read_bytes(wth->fh, header, VW_RECORD_HEADER_LENGTH, err, err_info)) {
+    while (total_read + VW_RECORD_HEADER_LENGTH <= max_read &&
+           wtap_read_bytes(wth->fh, header, VW_RECORD_HEADER_LENGTH, err, err_info)) {
+        total_read += VW_RECORD_HEADER_LENGTH;
         /* Got a header; invoke decode-message function to parse and process it.     */
         /* If the function returns a length, then a frame or variable-length message */
         /*  follows the 16-byte message.                                             */
@@ -1004,7 +1013,13 @@ static int vwr_get_fpga_version(wtap *wth, int *err, char **err_info)
                 /*  isn't a vwr file. */
                 return UNKNOWN_FPGA;
             }
-            else if (v_type != VT_FRAME) {
+            if (total_read + f_len > max_read) {
+                /* We couldn't seek back after reading it. */
+                g_free(rec);
+                return UNKNOWN_FPGA;
+            }
+            total_read += f_len;
+            if (v_type != VT_FRAME) {
                 if (!wtap_read_bytes(wth->fh, NULL, f_len, err, err_info)) {
                     g_free(rec);
                     if (*err == WTAP_ERR_SHORT_READ)
@@ -1108,12 +1123,12 @@ static int vwr_get_fpga_version(wtap *wth, int *err, char **err_info)
                 }
             }
         }
-        bytes_read += VW_RECORD_HEADER_LENGTH;
-        if (bytes_read > VW_BYTES_TO_CHECK) {
-            /* no frame found in VW_BYTES_TO_CHECK - not a vwr file */
-            g_free(rec);
-            return UNKNOWN_FPGA;
-        }
+    }
+
+    if (total_read + VW_RECORD_HEADER_LENGTH > max_read) {
+        /* No frame found in what we are willing to or can read */
+        g_free(rec);
+        return UNKNOWN_FPGA;
     }
 
     /* Is this a valid but empty file?  If so, claim it's the S3_W_FPGA FPGA. */
@@ -1875,10 +1890,13 @@ static bool vwr_read_s3_W_rec(wtap *wth, wtap_rec *record,
      * the PLCP, and the statistics trailer.
      */
     if (IS_TX == 3) {       /*IS_TX =3, i.e., command type is RF Modified*/
-        if ((unsigned)rec_size < OCTO_MODIFIED_RF_LEN) {
+        /* We read the RF fields for all ports from the original record.
+         * It could be slightly shorter than this but it's probably ok to
+         * call the record bad if it doesn't have the full original header. */
+        if ((unsigned)rec_size < OCTO_RF_MOD_ACTUAL_LEN) {
             *err_info = ws_strdup_printf("vwr: Invalid record length %d (must be at least %u)",
                                         rec_size,
-                                        OCTO_MODIFIED_RF_LEN);
+                                        OCTO_RF_MOD_ACTUAL_LEN);
             *err = WTAP_ERR_BAD_FILE;
             return false;
         }

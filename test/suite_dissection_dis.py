@@ -7,6 +7,15 @@
 
 import subprocess
 
+import pytest
+from change_select import TSHARK
+
+pytestmark = pytest.mark.affected_by(
+    'epan/dissectors/packet-dis*',
+    'test/captures/dis_*',
+    TSHARK,
+)
+
 DIS_DECODE_AS_ARGS = ('-d', 'udp.port==6993,dis')
 
 
@@ -41,5 +50,5 @@ class TestDissectDis:
         proc = subprocess.run((cmd_tshark,) + DIS_DECODE_AS_ARGS + (
                 '-r', capture_file('dis_voice_sample.pcap'),
                 '-q',
-            ), capture_output=True, text=True, env=test_env)
+            ), capture_output=True, text=True, env=test_env, check=False)
         assert proc.returncode == 0, f"tshark failed: {proc.stderr}"

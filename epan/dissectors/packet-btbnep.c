@@ -61,6 +61,7 @@ static int ett_addr;
 static expert_field ei_btbnep_src_not_group_address;
 static expert_field ei_btbnep_invalid_lentype;
 static expert_field ei_btbnep_len_past_end;
+static expert_field ei_btbnep_bad_uuid_size;
 
 static dissector_handle_t btbnep_handle;
 
@@ -166,13 +167,21 @@ dissect_control(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned of
             proto_tree_add_item_ret_uint8(tree, hf_btbnep_uuid_size, tvb, offset, 1, ENC_BIG_ENDIAN, &uuid_size);
             offset += 1;
 
+            if (uuid_size != 2 && uuid_size != 4 && uuid_size != 16) {
+                proto_tree_add_expert_format_remaining(tree, pinfo, &ei_btbnep_bad_uuid_size, tvb, offset,
+                        "Invalid UUID size %u (must be 2, 4 or 16)", uuid_size);
+                offset = tvb_captured_length(tvb);
+                break;
+            }
+
             pitem = proto_tree_add_item(tree, hf_btbnep_destination_service_uuid, tvb, offset, uuid_size, ENC_NA);
-            uuid_dst = tvb_get_ntohs(tvb, offset);
+            /* The 16-bit UUID is in octets 2-3 of a 32 or 128-bit UUID */
+            uuid_dst = tvb_get_ntohs(tvb, offset + (uuid_size >= 4 ? 2 : 0));
             proto_item_append_text(pitem, " (%s)", val_to_str_ext_const(uuid_dst, &bluetooth_uuid_vals_ext,  "Unknown uuid"));
             offset += uuid_size;
 
             pitem = proto_tree_add_item(tree, hf_btbnep_source_service_uuid, tvb, offset, uuid_size, ENC_NA);
-            uuid_src = tvb_get_ntohs(tvb, offset);
+            uuid_src = tvb_get_ntohs(tvb, offset + (uuid_size >= 4 ? 2 : 0));
             proto_item_append_text(pitem, " (%s)", val_to_str_ext_const(uuid_src, &bluetooth_uuid_vals_ext,  "Unknown uuid"));
             offset += uuid_size;
 
@@ -241,19 +250,19 @@ dissect_extension(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned 
     proto_tree_add_item(tree, hf_btbnep_extension_type, tvb, offset, 1, ENC_BIG_ENDIAN);
     proto_tree_add_item(tree, hf_btbnep_extension_flag, tvb, offset, 1, ENC_BIG_ENDIAN);
     type = tvb_get_uint8(tvb, offset);
-    extension_flag = type & 0x01;
-    extension_type = type >> 1;
+    extension_flag = type & 0x80;
+    extension_type = type & 0x7F;
     offset += 1;
 
     proto_tree_add_item_ret_uint8(tree, hf_btbnep_extension_length, tvb, offset, 1, ENC_BIG_ENDIAN, &extension_length);
-    offset += 2;
+    offset += 1;
 
     if (extension_type == 0x00) {
         /* Extension Control */
-        offset = dissect_control(tvb, pinfo, tree, offset);
-    } else {
-        offset += extension_length;
+        /* The control message must not run past the extension */
+        dissect_control(tvb_new_subset_length(tvb, offset, extension_length), pinfo, tree, 0);
     }
+    offset += extension_length;
 
     increment_dissection_depth(pinfo);
     if (extension_flag) offset = dissect_extension(tvb, pinfo, tree, offset);
@@ -481,7 +490,7 @@ proto_register_btbnep(void)
         },
         { &hf_btbnep_extension_type,
             { "Extension Type",                    "btbnep.extension_type",
-            FT_UINT8, BASE_HEX, VALS(extension_type_vals), 0x00,
+            FT_UINT8, BASE_HEX, VALS(extension_type_vals), 0x7F,
             NULL, HFILL }
         },
         { &hf_btbnep_extension_length,
@@ -600,6 +609,7 @@ proto_register_btbnep(void)
     static ei_register_info ei[] = {
         { &ei_btbnep_src_not_group_address, { "btbnep.src.not_group_address", PI_PROTOCOL, PI_WARN, "Source MAC must not be a group address: IEEE 802.3-2002, Section 3.2.3(b)", EXPFILL }},
         { &ei_btbnep_invalid_lentype, { "btbnep.invalid_lentype.expert", PI_PROTOCOL, PI_WARN, "Invalid length/type", EXPFILL }},
+        { &ei_btbnep_bad_uuid_size, { "btbnep.uuid_size.invalid", PI_MALFORMED, PI_ERROR, "Invalid UUID size", EXPFILL }},
         { &ei_btbnep_len_past_end, { "btbnep.len.past_end", PI_MALFORMED, PI_ERROR, "Length field value goes past the end of the payload", EXPFILL }},
     };
 

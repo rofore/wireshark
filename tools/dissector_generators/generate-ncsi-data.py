@@ -15,9 +15,7 @@
 
 import string
 import sys
-import urllib.request
-import urllib.error
-import urllib.parse
+from update_common import fetch_url
 
 OUTPUT_SOURCE_FILE = "epan/dissectors/data-ncsi.c"
 OUTPUT_HEADER_FILE = "epan/dissectors/data-ncsi.h"
@@ -122,10 +120,13 @@ def exit_msg(msg=None, status=1):
 
 
 def main():
-    req_headers = { 'User-Agent': 'Wireshark make-pci-ids' }
-    req = urllib.request.Request('https://github.com/pciutils/pciids/raw/master/pci.ids', headers=req_headers)
-    response = urllib.request.urlopen(req)
-    lines = response.read().decode('UTF-8', 'replace').splitlines()
+    url = 'https://github.com/pciutils/pciids/raw/master/pci.ids'
+    response = fetch_url(url, 'Wireshark make-pci-ids')
+    if response is None:
+        exit_msg(f'Error opening {url}')
+    with response:
+        content = response.read().decode('UTF-8', 'replace')
+    lines = content.splitlines()
 
     out_lines = '''\
 /* pci-ids.c
@@ -170,15 +171,15 @@ def main():
             if all(c in string.hexdigits for c in words[0]):
                 hex_int = int(words[0], 16)
                 if vid != -1:
-                    out_lines += "}; /* pci_vid_%04X[] */\n\n" % (vid)
+                    out_lines += f"}}; /* pci_vid_{vid:04X}[] */\n\n"
                     count_list.append(entries)
                 vid = hex_int
                 entries = 1
                 did = -1
                 svid = -1
                 ssid = -1
-                out_lines += "static pci_id_t const pci_vid_%04X[] = {\n" % (vid)
-                out_lines += "{0x%04X, 0xFFFF, 0xFFFF, 0xFFFF, \"%s(0x%04X)\"},\n" % (vid, words[1].strip(), vid)
+                out_lines += f"static pci_id_t const pci_vid_{vid:04X}[] = {{\n"
+                out_lines += f"{{0x{vid:04X}, 0xFFFF, 0xFFFF, 0xFFFF, \"{words[1].strip()}(0x{vid:04X})\"}},\n"
                 id_list.append(vid)
                 continue
 
@@ -194,7 +195,7 @@ def main():
                 did = hex_int
                 svid = -1
                 ssid = -1
-                out_lines += "{0x%04X, 0x%04X, 0xFFFF, 0xFFFF, \"%s(0x%04X)\"},\n" % (vid, did, words[1].strip(), did)
+                out_lines += f"{{0x{vid:04X}, 0x{did:04X}, 0xFFFF, 0xFFFF, \"{words[1].strip()}(0x{did:04X})\"}},\n"
                 entries += 1
                 continue
 
@@ -211,13 +212,13 @@ def main():
                 hex_int = int(words[1], 16)
                 ssid = hex_int
 
-            out_lines += "{0x%04X, 0x%04X, 0x%04X, 0x%04X, \"%s(0x%04X-0x%04X)\"},\n" % (vid, did, svid, ssid, words[2].strip(), svid, ssid)
+            out_lines += f"{{0x{vid:04X}, 0x{did:04X}, 0x{svid:04X}, 0x{ssid:04X}, \"{words[2].strip()}(0x{svid:04X}-0x{ssid:04X})\"}},\n"
             entries += 1
             svid = -1
             ssid = -1
             continue
 
-    out_lines += "}; /* pci_vid_%04X[] */\n" % (vid)
+    out_lines += f"}}; /* pci_vid_{vid:04X}[] */\n"
     count_list.append(entries)
 
     out_lines += "\nstatic pci_vid_index_t const pci_vid_index[] = {\n"

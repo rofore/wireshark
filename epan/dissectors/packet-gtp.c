@@ -46,6 +46,7 @@
 #include <epan/conversation.h>
 #include <epan/prefs.h>
 #include <epan/expert.h>
+#include <epan/exceptions.h>
 #include <epan/sminmpec.h>
 #include <epan/addr_resolv.h>
 #include <epan/asn1.h>
@@ -115,6 +116,7 @@ static unsigned g_gtpv1u_port = GTPv1U_PORT;
 
 static int proto_gtp;
 static int proto_gtpprime;
+static int proto_gtp_ext_hdr;
 
 /*KTi*/
 static int hf_gtp_ie_id;
@@ -375,6 +377,7 @@ static int hf_gtp_dummy_octets;
 
 static int hf_pdcp_cont;
 
+static int hf_gtp_ext_hdr_pdu_ses_cont;
 static int hf_gtp_ext_hdr_pdu_ses_cont_pdu_type;
 static int hf_gtp_ext_hdr_pdu_ses_cont_qmp;
 static int hf_gtp_ext_hdr_pdu_ses_cont_snp_dl;
@@ -550,6 +553,8 @@ static expert_field ei_gtp_unknown_extension_header;
 static expert_field ei_gtp_unknown_pdu_type;
 static expert_field ei_gtp_source_type_unknown;
 static expert_field ei_gtp_cdr_rel_ext_invalid;
+static expert_field ei_gtp_session_list_full;
+static expert_field ei_gtp_tpdu_nesting;
 
 static const range_string assistance_info_type[] = {
     { 0,   0,   "UNKNOWN" },
@@ -2309,7 +2314,7 @@ static const value_string ms_not_reachable_type[] = {
     { 4, "MS purge for non GPRS"},
     { 5, "No paging response via the SGSN"},
     { 6, "GPRS detached"},
-    { 7, "Deregistered in the HLR for non GPRS"},
+    { 7, "Deregistered in the HLR for GPRS"},
     { 8, "MS purged for GPRS"},
     { 9, "Unidentified subscriber via the MSC"},
     {10, "Unidentified subscriber via the SGSN"},
@@ -2556,9 +2561,9 @@ gtpstat_packet(void *pss, packet_info *pinfo, epan_dissect_t *edt _U_, const voi
 
 
 static dissector_handle_t eth_handle;
-static dissector_handle_t ip_handle;
-static dissector_handle_t ipv6_handle;
-static dissector_handle_t ppp_handle;
+//static dissector_handle_t ip_handle;
+//static dissector_handle_t ipv6_handle;
+//static dissector_handle_t ppp_handle;
 static dissector_handle_t sync_handle;
 static dissector_handle_t gtpcdr_handle;
 static dissector_handle_t sndcpxid_handle;
@@ -2567,7 +2572,7 @@ static dissector_handle_t bssgp_handle;
 static dissector_handle_t pdcp_nr_handle;
 static dissector_handle_t pdcp_lte_handle;
 static dissector_handle_t gtp_tpdu_custom_handle;
-static dissector_table_t bssap_pdu_type_table;
+//static dissector_table_t bssap_pdu_type_table;
 
 static int proto_pdcp_lte;
 
@@ -2600,8 +2605,16 @@ gtp_info_hash(const void *key)
 {
     const gtp_info_t *k = (const gtp_info_t *)key;
 
-    /* The TEID is likely unique, so just use it. */
-    return g_int_hash(&k->teid);
+    /* Several addresses can share one TEID, so hash the address too */
+    return add_address_to_hash(g_int_hash(&k->teid), &k->addr);
+}
+
+static unsigned
+gtp_info_deint_hash(const void *key)
+{
+    const gtp_info_deint_t *k = (const gtp_info_deint_t *)key;
+
+    return add_address_to_hash(g_int_hash(&k->teid) ^ g_int_hash(&k->convid), &k->addr);
 }
 
 static gboolean
@@ -2623,96 +2636,79 @@ gtp_info_deint_equal(const void *key1, const void *key2)
 }
 
 /* GTP Session funcs*/
+
+/* Frames whose response was not accepted. Their <teid,ip> mappings stay in
+ * frame_map but no longer count, which is much faster than going through the
+ * whole map to remove them.
+ */
+static wmem_map_t* rejected_frames;
+
+/* frame, or 0 if its mappings in map no longer count */
+static uint32_t
+counted_frame(const wmem_map_t *map, uint32_t frame) {
+    if (frame && map == frame_map && wmem_map_contains(rejected_frames, GUINT_TO_POINTER(frame))) {
+        return 0;
+    }
+    return frame;
+}
+
+/* The frame that key maps to in map, or 0 */
+static uint32_t
+lookup_frame(wmem_map_t *map, const void *key) {
+    return counted_frame(map, GPOINTER_TO_UINT(wmem_map_lookup(map, key)));
+}
+
 uint32_t
 get_frame(address ip, uint32_t teid, uint32_t *frame) {
     gtp_info_t info;
-    uint32_t *value;
+    uint32_t value;
 
     info.teid = teid;
     copy_address_shallow(&info.addr, &ip);
-    value = wmem_map_lookup(frame_map, &info);
-    if (value != NULL) {
-        *frame = GPOINTER_TO_UINT(value);
+    value = lookup_frame(frame_map, &info);
+    if (value) {
+        *frame = value;
         return 1;
     }
     return 0;
 }
 
 uint32_t
-get_gtp_session_frame(address ip, uint32_t teid, uint32_t convid, uint32_t *frame, bool ignore_conv) {
-    uint32_t *value;
-
+get_gtp_session_frame(address ip, uint32_t teid, uint32_t convid, uint32_t *frame) {
     gtp_info_deint_t info;
+    uint32_t value;
+
     info.teid = teid;
     info.convid = convid;
     copy_address_shallow(&info.addr, &ip);
-
-    /*
-     * When not ignoring the IP conversation (deinterlacing is enabled),
-     * look for the exact element matching all properties <teid,convid,addr>
-     */
-    if(!ignore_conv) {
-        value = wmem_map_lookup(frame_map_deint, &info);
-        if (value != NULL) {
-            *frame = GPOINTER_TO_UINT(value);
-            return 1;
-        }
-        return 0;
+    value = lookup_frame(frame_map_deint, &info);
+    if (value) {
+        *frame = value;
+        return 1;
     }
-
-    /*
-     * Otherwise, look for an element matching only properties : <teid,addr>,
-     * as the get_frame() would do with its own Map.
-     * For this, parse the Map until any element looks good.
-     */
-    else {
-        wmem_list_t *frame_map_keys = wmem_map_get_keys(NULL, frame_map_deint);
-        for (wmem_list_frame_t *cur_frame = wmem_list_head(frame_map_keys); cur_frame; cur_frame = wmem_list_frame_next(cur_frame)) {
-            gtp_info_deint_t *comp_info = (gtp_info_deint_t *)wmem_list_frame_data(cur_frame);
-            if(comp_info) {
-
-                /* teid and addr are matching */
-                if( (info.teid == comp_info->teid) && (cmp_address(&info.addr, &comp_info->addr) == 0) ) {
-
-                    gtp_info_deint_t ginfod;
-                    ginfod.teid = teid;
-                    ginfod.convid = comp_info->convid;
-                    copy_address_shallow(&ginfod.addr, &ip);
-
-                    value = wmem_map_lookup(frame_map_deint, &ginfod);
-                    if (value != NULL) {
-                        *frame = GPOINTER_TO_UINT(value);
-                        return 1;
-                    }
-
-                    /* very unlikely, but keep it safe */
-                    wmem_destroy_list(frame_map_keys);
-                    return 0;
-                }
-            }
-        }
-        wmem_destroy_list(frame_map_keys);
-    }
-
     return 0;
-}
-
-static gboolean
-frame_equal(void *key _U_, void *value, void *data){
-    uint32_t frame = GPOINTER_TO_UINT(data);
-
-    return (GPOINTER_TO_UINT(value) == frame);
 }
 
 void
 remove_frame_info(uint32_t f) {
-    /* XXX: This iterates through the entire map and it is slow if done
-     * often. For large files with lots of removals, there are better
-     * alternatives, e.g. marking sessions as expired and then periodically
-     * removing all expired sessions from the map, or using a bijective
-     * map to coordinate removals.
-     */
-    wmem_map_foreach_remove(frame_map, frame_equal, GUINT_TO_POINTER(f));
+    wmem_map_insert(rejected_frames, GUINT_TO_POINTER(f), GUINT_TO_POINTER(1));
+}
+
+void
+remove_frame_info_lists(wmem_list_t *teid_list, wmem_list_t *ip_list, uint32_t frame) {
+    wmem_list_frame_t *elem_ip, *elem_teid;
+    gtp_info_t info;
+
+    for (elem_ip = wmem_list_head(ip_list); elem_ip; elem_ip = wmem_list_frame_next(elem_ip)) {
+        copy_address_shallow(&info.addr, (address*)wmem_list_frame_data(elem_ip));
+        for (elem_teid = wmem_list_head(teid_list); elem_teid; elem_teid = wmem_list_frame_next(elem_teid)) {
+            info.teid = *(uint32_t*)wmem_list_frame_data(elem_teid);
+            /* Unless a later message took the mapping */
+            if (GPOINTER_TO_UINT(wmem_map_lookup(frame_map, &info)) == frame) {
+                wmem_map_remove(frame_map, &info);
+            }
+        }
+    }
 }
 
 void
@@ -2721,12 +2717,20 @@ add_gtp_session(uint32_t frame, uint32_t session) {
     wmem_map_insert(session_table, GUINT_TO_POINTER(frame), GUINT_TO_POINTER(session));
 }
 
+/* Bound on the TEIDs and on the addresses that are tracked for a message,
+ * fill_map() inserts every combination of them. */
+#define GTP_SESSION_MAX_LIST 32
+/* Key of the per frame proto data saying the lists were full (0 is gtp_private_data_t) */
+#define GTP_SESSION_LIST_FULL_KEY 1
+
+/* Returns true when teid is in the list, or when the list is full, so
+ * that the caller does not add it. */
 bool
 teid_exists(uint32_t teid, wmem_list_t *teid_list) {
     wmem_list_frame_t *elem;
     uint32_t *info;
     bool found;
-    found = false;
+    found = wmem_list_count(teid_list) >= GTP_SESSION_MAX_LIST;
     elem = wmem_list_head(teid_list);
     while (!found && elem) {
         info = (uint32_t*)wmem_list_frame_data(elem);
@@ -2736,12 +2740,13 @@ teid_exists(uint32_t teid, wmem_list_t *teid_list) {
     return found;
 }
 
+/* Likewise for the addresses */
 bool
 ip_exists(address ip, wmem_list_t *ip_list) {
     wmem_list_frame_t *elem;
     address *info;
     bool found;
-    found = false;
+    found = wmem_list_count(ip_list) >= GTP_SESSION_MAX_LIST;
     elem = wmem_list_head(ip_list);
     while (!found && elem) {
         info = (address*)wmem_list_frame_data(elem);
@@ -2752,34 +2757,73 @@ ip_exists(address ip, wmem_list_t *ip_list) {
 }
 
 
-/* wmem_map_foreach() callback used in fill_map() */
-static void
-remove_session_from_table(void *key, void *val, void *userdata) {
-    unsigned fr = GPOINTER_TO_UINT(key);
-    unsigned session = GPOINTER_TO_UINT(val);
-    unsigned remove_session = GPOINTER_TO_UINT(userdata);
+/* A <teid,ip> mapping that fill_map() replaced */
+typedef struct {
+    const void *key;    /* gtp_info_t or gtp_info_deint_t of the map */
+    bool deint;         /* key of frame_map_deint, not of frame_map */
+    uint32_t frame;     /* frame that the key mapped to */
+} gtp_replaced_info_t;
 
-    /* If it's the session we are looking for, we remove all the frame information */
-    if (session == remove_session) {
-        remove_frame_info(fr);
+/* A copy in file scope of a key of frame_map or frame_map_deint */
+static const void *
+copy_frame_info_key(const void *key, bool deint) {
+    if (deint) {
+        const gtp_info_deint_t *k = (const gtp_info_deint_t *)key;
+        gtp_info_deint_t *copy = wmem_new0(wmem_file_scope(), gtp_info_deint_t);
+
+        copy->teid = k->teid;
+        copy->convid = k->convid;
+        copy_address_wmem(wmem_file_scope(), &copy->addr, &k->addr);
+        return copy;
+    } else {
+        const gtp_info_t *k = (const gtp_info_t *)key;
+        gtp_info_t *copy = wmem_new0(wmem_file_scope(), gtp_info_t);
+
+        copy->teid = k->teid;
+        copy_address_wmem(wmem_file_scope(), &copy->addr, &k->addr);
+        return copy;
     }
 }
 
+/* Insert key -> frame into map. The key of the map is used if it has one,
+ * so that only a new key is copied. If the key was mapped to another frame,
+ * add that mapping (allocated in scope) to replaced_list, so that
+ * restore_frame_info() can put it back.
+ */
+static void
+insert_frame_info(wmem_map_t *map, const void *key, bool deint, uint32_t frame, wmem_allocator_t *scope, wmem_list_t *replaced_list) {
+    const void *map_key;
+    void *value;
+    uint32_t old_frame = 0;
+
+    if (wmem_map_lookup_extended(map, key, &map_key, &value)) {
+        old_frame = counted_frame(map, GPOINTER_TO_UINT(value));
+    } else {
+        map_key = copy_frame_info_key(key, deint);
+    }
+
+    if (old_frame && old_frame != frame && replaced_list) {
+        gtp_replaced_info_t *replaced = wmem_new(scope, gtp_replaced_info_t);
+        replaced->key = map_key;
+        replaced->deint = deint;
+        replaced->frame = old_frame;
+        wmem_list_append(replaced_list, replaced);
+    }
+    wmem_map_insert(map, map_key, GUINT_TO_POINTER(frame));
+}
+
 void
-fill_map(wmem_list_t *teid_list, wmem_list_t *ip_list, uint32_t frame, uint32_t convid, bool ignore_conv) {
+fill_map(wmem_list_t *teid_list, wmem_list_t *ip_list, uint32_t frame, uint32_t convid, bool ignore_conv, wmem_allocator_t *scope, wmem_list_t *replaced_list) {
     wmem_list_frame_t *elem_ip, *elem_teid;
-    gtp_info_t *gtp_info;
-    gtp_info_deint_t *gtp_infod;
-    uint32_t teid, session;
+    gtp_info_t info;
+    gtp_info_deint_t infod;
+    uint32_t teid;
     address *ip;
 
     /* XXX: This adds all combinations of addresses and TEIDs. It
      * should only add matching pairs for a F-TEID, though this is
      * difficult to determine for GTPv1 (especially if the check_etsi
-     * preference is off) unlike with GTPv2.
-     * It also should not add anything that uses the reserved TEID
-     * (0), such as happens in GTPv2 on S11/S4 interfaces for the
-     * PGW S5/S8 TEID on initial attach, etc.
+     * preference is off) unlike with GTPv2, which uses fill_map_fteids().
      */
     elem_ip = wmem_list_head(ip_list);
     while (elem_ip) {
@@ -2789,44 +2833,82 @@ fill_map(wmem_list_t *teid_list, wmem_list_t *ip_list, uint32_t frame, uint32_t 
         while (elem_teid) {
             teid = *(uint32_t*)wmem_list_frame_data(elem_teid);
             if(!ignore_conv) {  // deinterlacing was asked
-
-                gtp_infod = wmem_new0(wmem_file_scope(), gtp_info_deint_t);
-                gtp_infod->teid = teid;
-                gtp_infod->convid = convid;
-                copy_address_wmem(wmem_file_scope(), &gtp_infod->addr, ip);
-                if (wmem_map_lookup(frame_map_deint, gtp_infod)) {
-                    /* If the teid and ip already maps to a session, that means
-                     * that we need to remove old info about that session */
-                    /* We look for its session ID */
-                    session = GPOINTER_TO_UINT(wmem_map_lookup(session_table, GUINT_TO_POINTER(frame)));
-                    if (session) {
-                        /* If the msg has the same session ID and it's not the upd req we have to remove its info */
-                        wmem_map_foreach(session_table, remove_session_from_table, GUINT_TO_POINTER(session));
-                    }
-                }
-                wmem_map_insert(frame_map_deint, gtp_infod, GUINT_TO_POINTER(frame));
-
+                infod.teid = teid;
+                infod.convid = convid;
+                copy_address_shallow(&infod.addr, ip);
+                insert_frame_info(frame_map_deint, &infod, true, frame, scope, replaced_list);
             }
             else {
-                gtp_info = wmem_new0(wmem_file_scope(), gtp_info_t);
-                gtp_info->teid = teid;
-                copy_address_wmem(wmem_file_scope(), &gtp_info->addr, ip);
-                if (wmem_map_lookup(frame_map, gtp_info)) {
-                    /* If the teid and ip already maps to a session, that means
-                     * that we need to remove old info about that session */
-                    /* We look for its session ID */
-                    session = GPOINTER_TO_UINT(wmem_map_lookup(session_table, GUINT_TO_POINTER(frame)));
-                    if (session) {
-                        /* If the msg has the same session ID and it's not the upd req we have to remove its info */
-                        wmem_map_foreach(session_table, remove_session_from_table, GUINT_TO_POINTER(session));
-                    }
-                }
-                wmem_map_insert(frame_map, gtp_info, GUINT_TO_POINTER(frame));
+                info.teid = teid;
+                copy_address_shallow(&info.addr, ip);
+                insert_frame_info(frame_map, &info, false, frame, scope, replaced_list);
             }
 
             elem_teid = wmem_list_frame_next(elem_teid);
         }
         elem_ip = wmem_list_frame_next(elem_ip);
+    }
+}
+
+void
+fill_map_fteids(wmem_list_t *fteid_list, uint32_t frame, uint32_t convid, bool ignore_conv, wmem_allocator_t *scope, wmem_list_t *replaced_list) {
+    wmem_list_frame_t *elem;
+    gtp_info_t info;
+    gtp_info_deint_t infod;
+
+    for (elem = wmem_list_head(fteid_list); elem; elem = wmem_list_frame_next(elem)) {
+        const gtp_fteid_t *fteid = (const gtp_fteid_t *)wmem_list_frame_data(elem);
+
+        if (!ignore_conv) {  // deinterlacing was asked
+            infod.teid = fteid->teid;
+            infod.convid = convid;
+            copy_address_shallow(&infod.addr, &fteid->addr);
+            insert_frame_info(frame_map_deint, &infod, true, frame, scope, replaced_list);
+        } else {
+            info.teid = fteid->teid;
+            copy_address_shallow(&info.addr, &fteid->addr);
+            insert_frame_info(frame_map, &info, false, frame, scope, replaced_list);
+        }
+    }
+}
+
+void
+remove_frame_info_fteids(wmem_list_t *fteid_list, uint32_t frame) {
+    wmem_list_frame_t *elem;
+    gtp_info_t info;
+
+    for (elem = wmem_list_head(fteid_list); elem; elem = wmem_list_frame_next(elem)) {
+        const gtp_fteid_t *fteid = (const gtp_fteid_t *)wmem_list_frame_data(elem);
+
+        info.teid = fteid->teid;
+        copy_address_shallow(&info.addr, &fteid->addr);
+        /* Unless a later message took the mapping */
+        if (GPOINTER_TO_UINT(wmem_map_lookup(frame_map, &info)) == frame) {
+            wmem_map_remove(frame_map, &info);
+        }
+    }
+}
+
+void
+restore_frame_info(uint32_t frame, wmem_list_t *replaced_list) {
+    wmem_list_frame_t *elem;
+
+    if (!replaced_list || GPOINTER_TO_UINT(wmem_map_lookup(session_table, GUINT_TO_POINTER(frame)))) {
+        return;
+    }
+    for (elem = wmem_list_head(replaced_list); elem; elem = wmem_list_frame_next(elem)) {
+        gtp_replaced_info_t *replaced = (gtp_replaced_info_t *)wmem_list_frame_data(elem);
+        wmem_map_t *map = replaced->deint ? frame_map_deint : frame_map;
+        uint32_t cur_frame;
+
+        if (!GPOINTER_TO_UINT(wmem_map_lookup(session_table, GUINT_TO_POINTER(replaced->frame)))) {
+            continue;
+        }
+        /* Unless another message took the mapping since, e.g. a piggybacked one */
+        cur_frame = lookup_frame(map, replaced->key);
+        if (!cur_frame || cur_frame == frame) {
+            wmem_map_insert(map, replaced->key, GUINT_TO_POINTER(replaced->frame));
+        }
     }
 }
 
@@ -2841,23 +2923,61 @@ is_cause_accepted(uint8_t cause, uint32_t version) {
     return false;
 }
 
-/* Relation between teid -> imsi */
+/* Relation between teid -> imsi, for a TEID whose address is not known */
 static wmem_map_t* teid_imsi;
+
+/* Relation between <teid,ip> -> imsi */
+static wmem_map_t* fteid_imsi;
 
 void
 gtp_add_teid_imsi(uint32_t teid, const char* imsi)
 {
     if(g_gtp_session) {
-        wmem_map_insert(teid_imsi, GUINT_TO_POINTER(teid), wmem_strdup(wmem_epan_scope(), imsi));
+        wmem_map_insert(teid_imsi, GUINT_TO_POINTER(teid), wmem_strdup(wmem_file_scope(), imsi));
     }
 }
 
-static char*
-gtp_get_imsi_from_teid(uint32_t teid)
+void
+gtp_add_fteid_imsi(uint32_t teid, const address *addr, const char *imsi)
 {
+    gtp_info_t info;
+    const void *map_key;
+    const char *old_imsi;
+
+    if (!g_gtp_session || !imsi) {
+        return;
+    }
+    if (!addr || addr->type == AT_NONE) {
+        gtp_add_teid_imsi(teid, imsi);
+        return;
+    }
+    info.teid = teid;
+    copy_address_shallow(&info.addr, addr);
+    if (wmem_map_lookup_extended(fteid_imsi, &info, &map_key, (void **)&old_imsi)) {
+        if (strcmp(old_imsi, imsi) == 0) {
+            return;
+        }
+    } else {
+        map_key = copy_frame_info_key(&info, false);
+    }
+    wmem_map_insert(fteid_imsi, map_key, wmem_strdup(wmem_file_scope(), imsi));
+}
+
+/* The IMSI of the F-TEID <teid,addr>, or else of the TEID with an unknown
+ * address */
+static char*
+gtp_get_imsi_from_fteid(const address *addr, uint32_t teid)
+{
+    gtp_info_t info;
     char *imsi = NULL;
+
     if(g_gtp_session) {
-        imsi = (char *)wmem_map_lookup(teid_imsi, GUINT_TO_POINTER(teid));
+        info.teid = teid;
+        copy_address_shallow(&info.addr, addr);
+        imsi = (char *)wmem_map_lookup(fteid_imsi, &info);
+        if (!imsi) {
+            imsi = (char *)wmem_map_lookup(teid_imsi, GUINT_TO_POINTER(teid));
+        }
     }
     return imsi;
 }
@@ -2947,7 +3067,7 @@ static unsigned decode_gtp_cell_id(tvbuff_t * tvb, unsigned offset, packet_info 
 static unsigned decode_gtp_pdu_no(tvbuff_t * tvb, unsigned offset, packet_info * pinfo, proto_tree * tree, session_args_t * args _U_);
 static unsigned decode_gtp_bssgp_cause(tvbuff_t * tvb, unsigned offset, packet_info * pinfo, proto_tree * tree, session_args_t * args _U_);
 static unsigned decode_gtp_mbms_bearer_cap(tvbuff_t * tvb, unsigned offset, packet_info * pinfo _U_, proto_tree * tree, session_args_t * args _U_);
-static unsigned decode_gtp_rim_ra_disc(tvbuff_t * tvb, unsigned offset, packet_info * pinfo _U_, proto_tree * tree, session_args_t * args _U_);
+static unsigned decode_gtp_rim_ra_disc(tvbuff_t * tvb, unsigned offset, packet_info * pinfo, proto_tree * tree, session_args_t * args _U_);
 static unsigned decode_gtp_lst_set_up_pfc(tvbuff_t * tvb, unsigned offset, packet_info * pinfo, proto_tree * tree, session_args_t * args _U_);
 static unsigned decode_gtp_ps_handover_xid(tvbuff_t * tvb, unsigned offset, packet_info * pinfo, proto_tree * tree, session_args_t * args _U_);
 static unsigned decode_gtp_direct_tnl_flg(tvbuff_t * tvb, unsigned offset, packet_info * pinfo, proto_tree * tree, session_args_t * args _U_);
@@ -2973,7 +3093,7 @@ static unsigned decode_gtp_max_mbr_apn_ambr(tvbuff_t * tvb, unsigned offset, pac
 static unsigned decode_gtp_add_mm_ctx_srvcc(tvbuff_t * tvb, unsigned offset, packet_info * pinfo, proto_tree * tree, session_args_t * args _U_);
 static unsigned decode_gtp_add_flgs_srvcc(tvbuff_t * tvb, unsigned offset, packet_info * pinfo _U_, proto_tree * tree, session_args_t * args _U_);
 static unsigned decode_gtp_stn_sr(tvbuff_t * tvb, unsigned offset, packet_info * pinfo _U_, proto_tree * tree, session_args_t * args _U_);
-static unsigned decode_gtp_c_msisdn(tvbuff_t * tvb, unsigned offset, packet_info * pinfo _U_, proto_tree * tree, session_args_t * args _U_);
+static unsigned decode_gtp_c_msisdn(tvbuff_t * tvb, unsigned offset, packet_info * pinfo, proto_tree * tree, session_args_t * args _U_);
 static unsigned decode_gtp_ext_ranap_cause(tvbuff_t * tvb, unsigned offset, packet_info * pinfo, proto_tree * tree, session_args_t * args _U_);
 static unsigned decode_gtp_ext_enodeb_id(tvbuff_t * tvb, unsigned offset, packet_info * pinfo _U_, proto_tree * tree, session_args_t * args _U_);
 static unsigned decode_gtp_ext_sel_mode_w_nsapi(tvbuff_t * tvb, unsigned offset, packet_info * pinfo _U_, proto_tree * tree, session_args_t * args _U_);
@@ -2984,7 +3104,7 @@ static unsigned decode_gtp_ue_usage_type(tvbuff_t * tvb, unsigned offset, packet
 static unsigned decode_gtp_extended_common_flgs_II(tvbuff_t * tvb, unsigned offset, packet_info * pinfo _U_, proto_tree * tree, session_args_t * args _U_);
 static unsigned decode_gtp_ext_node_id(tvbuff_t * tvb, unsigned offset, packet_info * pinfo _U_, proto_tree * tree, session_args_t * args _U_);
 static unsigned decode_gtp_ciot_opt_sup_ind(tvbuff_t * tvb, unsigned offset, packet_info * pinfo _U_, proto_tree * tree, session_args_t * args _U_);
-static unsigned decode_gtp_scef_pdn_conn(tvbuff_t * tvb, unsigned offset, packet_info * pinfo _U_, proto_tree * tree, session_args_t * args _U_);
+static unsigned decode_gtp_scef_pdn_conn(tvbuff_t * tvb, unsigned offset, packet_info * pinfo, proto_tree * tree, session_args_t * args _U_);
 static unsigned decode_gtp_iov_updates_counter(tvbuff_t * tvb, unsigned offset, packet_info * pinfo _U_, proto_tree * tree, session_args_t * args _U_);
 static unsigned decode_gtp_mapped_ue_usage_type(tvbuff_t * tvb, unsigned offset, packet_info * pinfo _U_, proto_tree * tree, session_args_t * args _U_);
 static unsigned decode_gtp_up_fun_sel_ind_flags(tvbuff_t * tvb, unsigned offset, packet_info * pinfo _U_, proto_tree * tree, session_args_t * args _U_);
@@ -4412,32 +4532,6 @@ gtp_sn_hash(const void *k)
 }
 
 static int
-gtp_sn_equal_matched(const void *k1, const void *k2)
-{
-    const gtp_msg_hash_t *key1 = (const gtp_msg_hash_t *)k1;
-    const gtp_msg_hash_t *key2 = (const gtp_msg_hash_t *)k2;
-    double diff;
-    nstime_t delta;
-
-    if ( key1->req_frame && key2->req_frame && (key1->req_frame != key2->req_frame) ) {
-        return 0;
-    }
-
-    if ( key1->rep_frame && key2->rep_frame && (key1->rep_frame != key2->rep_frame) ) {
-        return 0;
-    }
-
-    if (pref_pair_matching_max_interval_ms) {
-        nstime_delta(&delta, &key1->req_time, &key2->req_time);
-        diff = fabs(nstime_to_msec(&delta));
-
-        return key1->seq_nr == key2->seq_nr && diff < pref_pair_matching_max_interval_ms;
-    }
-
-    return key1->seq_nr == key2->seq_nr;
-}
-
-static int
 gtp_sn_equal_unmatched(const void *k1, const void *k2)
 {
     const gtp_msg_hash_t *key1 = (const gtp_msg_hash_t *)k1;
@@ -4482,7 +4576,10 @@ find_or_create_gtp_conv_info(packet_info *pinfo, conversation_t *conversation)
         */
         gtp_info = wmem_new(wmem_file_scope(), gtp_conv_info_t);
         /*Request/response matching tables*/
-        gtp_info->matched = wmem_map_new(wmem_file_scope(), gtp_sn_hash, gtp_sn_equal_matched);
+        /* Matched pairs are indexed by frame number and sequence number
+         * of both messages (a Data Record Transfer Response can answer
+         * several requests) */
+        gtp_info->matched = wmem_map_new(wmem_file_scope(), g_int64_hash, g_int64_equal);
         gtp_info->unmatched = wmem_map_new(wmem_file_scope(), gtp_sn_hash, gtp_sn_equal_unmatched);
 
         conversation_add_proto_data(conversation, proto_gtp, gtp_info);
@@ -4491,10 +4588,26 @@ find_or_create_gtp_conv_info(packet_info *pinfo, conversation_t *conversation)
     return gtp_info;
 }
 
+static uint64_t
+gtp_matched_key(uint32_t frame, uint32_t seq_nr)
+{
+    return ((uint64_t)frame << 32) | seq_nr;
+}
+
+static void
+gtp_matched_insert(wmem_map_t *matched, uint32_t frame, gtp_msg_hash_t *gcrp)
+{
+    uint64_t *key = wmem_new(wmem_file_scope(), uint64_t);
+
+    *key = gtp_matched_key(frame, gcrp->seq_nr);
+    wmem_map_insert(matched, key, gcrp);
+}
+
 static gtp_msg_hash_t *
 gtp_match_response(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, int seq_nr, unsigned msgtype, gtp_conv_info_t *gtp_info, uint8_t last_cause)
 {
     gtp_msg_hash_t   gcr, *gcrp = NULL;
+    uint64_t matched_key;
     uint32_t session;
 
     gcr.seq_nr=seq_nr;
@@ -4528,17 +4641,23 @@ gtp_match_response(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, int s
         gcr.rep_frame=pinfo->num;
         break;
     default:
-        gcr.is_request=false;
-        gcr.req_frame=0;
-        gcr.rep_frame=0;
-        break;
+        /* Not a message we track */
+        return NULL;
     }
 
-    gcrp = (gtp_msg_hash_t *)wmem_map_lookup(gtp_info->matched, &gcr);
+    matched_key = gtp_matched_key(pinfo->num, seq_nr);
+    gcrp = (gtp_msg_hash_t *)wmem_map_lookup(gtp_info->matched, &matched_key);
 
     if (gcrp) {
 
-        gcrp->is_request=gcr.is_request;
+        /* The frame is the request or the response of the pair, and the
+         * entry is not changed on later passes. */
+        gcr.is_request = (gcrp->req_frame == pinfo->num);
+
+    } else if (PINFO_FD_VISITED(pinfo)) {
+
+        /* Everything that can be matched was matched on the first pass */
+        return NULL;
 
     } else {
 
@@ -4588,7 +4707,8 @@ gtp_match_response(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, int s
                     wmem_map_remove(gtp_info->unmatched, gcrp);
                     gcrp->rep_frame=pinfo->num;
                     gcrp->is_request=false;
-                    wmem_map_insert(gtp_info->matched, gcrp, gcrp);
+                    gtp_matched_insert(gtp_info->matched, gcrp->req_frame, gcrp);
+                    gtp_matched_insert(gtp_info->matched, gcrp->rep_frame, gcrp);
                 }
             }
             break;
@@ -4602,7 +4722,7 @@ gtp_match_response(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, int s
         proto_item *it;
 
 
-        if (gcrp->is_request) {
+        if (gcr.is_request) {
             it = proto_tree_add_uint(tree, hf_gtp_response_in, tvb, 0, 0, gcrp->rep_frame);
             proto_item_set_generated(it);
         } else {
@@ -5417,7 +5537,7 @@ decode_gtp_user_addr(tvbuff_t * tvb, unsigned offset, packet_info * pinfo _U_, p
                 proto_tree_add_ipv6_format_value(ext_tree_user, hf_gtp_user_ipv6, tvb, offset + 9, 0, &ipv6, "dynamic");
                 proto_item_append_text(te, " : %s / dynamic", tvb_ip_to_str(pinfo->pool, tvb, offset + 5));
             } else if (length == 18) {
-                proto_tree_add_ipv4_format_value(ext_tree_user, hf_gtp_user_ipv6, tvb, offset + 5, 0, 0, "dynamic");
+                proto_tree_add_ipv4_format_value(ext_tree_user, hf_gtp_user_ipv4, tvb, offset + 5, 0, 0, "dynamic");
                 proto_tree_add_item(ext_tree_user, hf_gtp_user_ipv6, tvb, offset + 5, 16, ENC_NA);
                 proto_item_append_text(te, " : dynamic / %s", tvb_ip6_to_str(pinfo->pool, tvb, offset + 5));
             } else if (length == 22) {
@@ -5474,8 +5594,7 @@ decode_quintuplet(tvbuff_t * tvb, unsigned offset, proto_tree * tree, uint16_t c
 
         proto_tree_add_item(ext_tree_quint, hf_gtp_rand, tvb, offset + q_offset, 16, ENC_NA);
         q_offset = q_offset + 16;
-        xres_len = tvb_get_uint8(tvb, offset + q_offset);
-        proto_tree_add_item(ext_tree_quint, hf_gtp_xres_length, tvb, offset + q_offset, 1, ENC_BIG_ENDIAN);
+        proto_tree_add_item_ret_uint8(ext_tree_quint, hf_gtp_xres_length, tvb, offset + q_offset, 1, ENC_BIG_ENDIAN, &xres_len);
         q_offset++;
         proto_tree_add_item(ext_tree_quint, hf_gtp_xres, tvb, offset + q_offset, xres_len, ENC_NA);
         q_offset = q_offset + xres_len;
@@ -5483,8 +5602,7 @@ decode_quintuplet(tvbuff_t * tvb, unsigned offset, proto_tree * tree, uint16_t c
         q_offset = q_offset + 16;
         proto_tree_add_item(ext_tree_quint, hf_gtp_quintuplet_integrity_key, tvb, offset + q_offset, 16, ENC_NA);
         q_offset = q_offset + 16;
-        auth_len = tvb_get_uint8(tvb, offset + q_offset);
-        proto_tree_add_item(ext_tree_quint, hf_gtp_authentication_length, tvb, offset + q_offset, 1, ENC_BIG_ENDIAN);
+        proto_tree_add_item_ret_uint8(ext_tree_quint, hf_gtp_authentication_length, tvb, offset + q_offset, 1, ENC_BIG_ENDIAN, &auth_len);
         q_offset++;
         proto_tree_add_item(ext_tree_quint, hf_gtp_auth, tvb, offset + q_offset, auth_len, ENC_NA);
 
@@ -5621,8 +5739,7 @@ decode_gtp_mm_cntxt(tvbuff_t * tvb, unsigned offset, packet_info * pinfo, proto_
  * document for the used IEI in the MMcontext.
  */
 
-    con_len = tvb_get_ntohs(tvb, offset);
-    proto_tree_add_item(ext_tree_mm, hf_gtp_container_length, tvb, offset, 2, ENC_BIG_ENDIAN);
+    proto_tree_add_item_ret_uint16(ext_tree_mm, hf_gtp_container_length, tvb, offset, 2, ENC_BIG_ENDIAN, &con_len);
     offset = offset + 2;
 
     if (con_len > 0) {
@@ -6378,8 +6495,7 @@ decode_gtp_pdp_cntxt(tvbuff_t * tvb, unsigned offset, packet_info * pinfo, proto
 
     offset = offset + 3 + pdp_addr_len;
 
-    ggsn_addr_len = tvb_get_uint8(tvb, offset);
-    proto_tree_add_item(ext_tree_pdp, hf_gtp_ggsn_address_length, tvb, offset, 1, ENC_BIG_ENDIAN);
+    proto_tree_add_item_ret_uint8(ext_tree_pdp, hf_gtp_ggsn_address_length, tvb, offset, 1, ENC_BIG_ENDIAN, &ggsn_addr_len);
 
     switch (ggsn_addr_len) {
     case 4:
@@ -6396,8 +6512,7 @@ decode_gtp_pdp_cntxt(tvbuff_t * tvb, unsigned offset, packet_info * pinfo, proto
 
     if (gtp_version == 1) {
 
-        ggsn_addr_len = tvb_get_uint8(tvb, offset);
-        proto_tree_add_item(ext_tree_pdp, hf_gtp_ggsn_address_length, tvb, offset, 1, ENC_BIG_ENDIAN);
+        proto_tree_add_item_ret_uint8(ext_tree_pdp, hf_gtp_ggsn_address_length, tvb, offset, 1, ENC_BIG_ENDIAN, &ggsn_addr_len);
 
         switch (ggsn_addr_len) {
         case 4:
@@ -6545,7 +6660,7 @@ decode_gtp_gsn_addr_common(tvbuff_t * tvb, unsigned offset, packet_info * pinfo,
         if (hf_ipv4 != hf_gtp_gsn_ipv4)
             proto_item_set_hidden(proto_tree_add_item(ext_tree_gsn_addr, hf_gtp_gsn_ipv4, tvb, offset + 4, 4, ENC_BIG_ENDIAN));
         proto_item_append_text(te, "%s", tvb_ip_to_str(pinfo->pool, tvb, offset + 4));
-        set_address_tvb(gsn_address, AT_IPv6, 16, tvb, offset + 4);
+        set_address_tvb(gsn_address, AT_IPv4, 4, tvb, offset + 4);
         break;
     case 16:
         proto_tree_add_item(ext_tree_gsn_addr, hf_gtp_gsn_address_length, tvb, offset + 1, 2, ENC_BIG_ENDIAN);
@@ -6553,7 +6668,7 @@ decode_gtp_gsn_addr_common(tvbuff_t * tvb, unsigned offset, packet_info * pinfo,
         if (hf_ipv6 != hf_gtp_gsn_ipv6)
             proto_item_set_hidden(proto_tree_add_item(ext_tree_gsn_addr, hf_gtp_gsn_ipv6, tvb, offset + 3, 16, ENC_NA));
         proto_item_append_text(te, "%s", tvb_ip6_to_str(pinfo->pool, tvb, offset + 3));
-        set_address_tvb(gsn_address, AT_IPv4, 4, tvb, offset + 3);
+        set_address_tvb(gsn_address, AT_IPv6, 16, tvb, offset + 3);
         break;
     case 17:
         proto_tree_add_item(ext_tree_gsn_addr, hf_gtp_gsn_address_information_element_length, tvb, offset + 1, 2, ENC_BIG_ENDIAN);
@@ -6675,8 +6790,7 @@ decode_gtp_auth_qui(tvbuff_t * tvb, unsigned offset, packet_info * pinfo _U_, pr
 
     proto_tree_add_item(ext_tree, hf_gtp_rand, tvb, offset, 16, ENC_NA);
     offset = offset + 16;
-    xres_len = tvb_get_uint8(tvb, offset);
-    proto_tree_add_item(ext_tree, hf_gtp_xres_length, tvb, offset, 1, ENC_BIG_ENDIAN);
+    proto_tree_add_item_ret_uint8(ext_tree, hf_gtp_xres_length, tvb, offset, 1, ENC_BIG_ENDIAN, &xres_len);
     offset++;
     proto_tree_add_item(ext_tree, hf_gtp_xres, tvb, offset, xres_len, ENC_NA);
     offset = offset + xres_len;
@@ -6684,8 +6798,7 @@ decode_gtp_auth_qui(tvbuff_t * tvb, unsigned offset, packet_info * pinfo _U_, pr
     offset = offset + 16;
     proto_tree_add_item(ext_tree, hf_gtp_quintuplet_integrity_key, tvb, offset, 16, ENC_NA);
     offset = offset + 16;
-    auth_len = tvb_get_uint8(tvb, offset);
-    proto_tree_add_item(ext_tree, hf_gtp_authentication_length, tvb, offset, 1, ENC_BIG_ENDIAN);
+    proto_tree_add_item_ret_uint8(ext_tree, hf_gtp_authentication_length, tvb, offset, 1, ENC_BIG_ENDIAN, &auth_len);
     offset++;
     proto_tree_add_item(ext_tree, hf_gtp_auth, tvb, offset, auth_len, ENC_NA);
 
@@ -7705,7 +7818,7 @@ decode_gtp_mbms_sa(tvbuff_t * tvb, unsigned offset, packet_info * pinfo, proto_t
     offset++;
     proto_tree_add_item(ext_tree, hf_gtp_ext_length, tvb, offset, 2, ENC_BIG_ENDIAN);
     offset = offset + 2;
-    next_tvb = tvb_new_subset_length(tvb, offset, length-3);
+    next_tvb = tvb_new_subset_length(tvb, offset, length);
     dissect_gtp_3gpp_mbms_service_area(next_tvb, pinfo, ext_tree, NULL);
 
     return 3 + length;
@@ -9555,7 +9668,7 @@ static unsigned
 decode_gtp_ext_node_id(tvbuff_t * tvb, unsigned offset, packet_info * pinfo _U_, proto_tree * tree, session_args_t * args _U_)
 {
     uint16_t    length;
-    int         item_len;
+    unsigned    item_len;
     proto_tree *ext_tree;
 
     length = tvb_get_ntohs(tvb, offset + 1);
@@ -9734,7 +9847,8 @@ static unsigned
 decode_gtp_rel_pack(tvbuff_t * tvb, unsigned offset, packet_info * pinfo _U_, proto_tree * tree, session_args_t * args _U_)
 {
 
-    uint16_t    length, n, number;
+    uint16_t    length, number;
+    unsigned    n;
     proto_tree *ext_tree_rel_pack;
 
     length = tvb_get_ntohs(tvb, offset + 1);
@@ -9762,7 +9876,8 @@ static unsigned
 decode_gtp_can_pack(tvbuff_t * tvb, unsigned offset, packet_info * pinfo _U_, proto_tree * tree, session_args_t * args _U_)
 {
 
-    uint16_t    length, n, number;
+    uint16_t    length, number;
+    unsigned    n;
     proto_tree *ext_tree_can_pack;
 
     length = tvb_get_ntohs(tvb, offset + 1);
@@ -9884,7 +9999,7 @@ decode_gtp_data_req(tvbuff_t * tvb, unsigned offset, packet_info * pinfo, proto_
             proto_tree_add_uint(cdr_dr_tree, hf_gtp_cdr_length, tvb, offset, 2, cdr_length);
             offset+=2;
             proto_tree_add_item(cdr_dr_tree, hf_gtp_cdr_context, tvb, offset, cdr_length, ENC_NA);
-            next_tvb = tvb_new_subset_remaining(tvb, offset);
+            next_tvb = tvb_new_subset_length(tvb, offset, cdr_length);
 
             /* XXX this is for release 6, may not work for higher releases */
             if(format==1) {
@@ -9900,7 +10015,7 @@ decode_gtp_data_req(tvbuff_t * tvb, unsigned offset, packet_info * pinfo, proto_
 
             offset = offset + cdr_length;
         }
-        return offset;
+        return 3 + length;
 
     } else {
         /* Proprietary CDR format */
@@ -9923,7 +10038,8 @@ static unsigned
 decode_gtp_data_resp(tvbuff_t * tvb, unsigned offset, packet_info * pinfo, proto_tree * tree, session_args_t * args)
 {
 
-    uint16_t         length, n;
+    uint16_t         length;
+    unsigned         n;
     proto_tree      *ext_tree_data_resp;
     gtp_msg_hash_t  *gcrp = NULL;
     unsigned         request_responded_seq_no = 0;
@@ -9953,7 +10069,7 @@ decode_gtp_data_resp(tvbuff_t * tvb, unsigned offset, packet_info * pinfo, proto
         }
         gcrp = gtp_match_response(tvb, pinfo, tree, request_responded_seq_no, GTP_MSG_DATA_TRANSF_RESP, gtp_info, cause_aux);
         /*pass packet to tap for response time reporting*/
-        if (gcrp) {
+        if (gcrp && gcrp->rep_frame == pinfo->num) {
             tap_queue_packet(gtp_tap, pinfo, gcrp);
         }
     }
@@ -10056,23 +10172,6 @@ track_gtp_session(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, gtp_hd
         /* If the message does not have any session ID */
         session = GPOINTER_TO_UINT(wmem_map_lookup(session_table, GUINT_TO_POINTER(pinfo->num)));
         if (!session) {
-            /* If the message is not a CPDPCRES, CPDPCREQ, UPDPREQ, UPDPRES
-             * then we remove its information from teid and ip lists
-             * XXX: Wouldn't it be better not to insert this information
-             * in the first place for other message types, instead of
-             * inserting it and then immediately removing it?
-             * At the very least, it would be faster to iterate through the
-             * teid_list and ip_list and remove via keys rather than doing
-             * removal through a reverse lookup.
-             */
-            if ((gtp_hdr->message != GTP_MSG_CREATE_PDP_RESP && gtp_hdr->message != GTP_MSG_CREATE_PDP_REQ && gtp_hdr->message != GTP_MSG_UPDATE_PDP_RESP
-                && gtp_hdr->message != GTP_MSG_UPDATE_PDP_REQ)) {
-                /* If the lists are not empty*/
-                if (wmem_list_count(args->teid_list) && wmem_list_count(args->ip_list)) {
-                    remove_frame_info(pinfo->num);
-                }
-            }
-
             if (gtp_hdr->message == GTP_MSG_CREATE_PDP_REQ) {
                 /* If CPDPCREQ and not already in the list then we create a new session*/
                 add_gtp_session(pinfo->num, gtp_session_count);
@@ -10086,66 +10185,32 @@ track_gtp_session(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, gtp_hd
             } else if (gtp_hdr->message != GTP_MSG_CREATE_PDP_RESP) {
                 /* If this is an error indication then we have to check the session id that belongs to the message with the same data teid and ip */
                 if (gtp_hdr->message == GTP_MSG_ERR_IND) {
-                    if (is_deinterlacing_supported(pinfo)) {
-                        if (get_gtp_session_frame(args->last_ip, args->last_teid, 0, &frame_teid_cp, 1) == 1) {
-                            session = GPOINTER_TO_UINT(wmem_map_lookup(session_table, GUINT_TO_POINTER(frame_teid_cp)));
-                            if (session) {
-                                /* We add the corresponding session to the session list*/
-                                add_gtp_session(pinfo->num, session);
+                    if (get_frame(args->last_ip, args->last_teid, &frame_teid_cp) == 1) {
+                        session = GPOINTER_TO_UINT(wmem_map_lookup(session_table, GUINT_TO_POINTER(frame_teid_cp)));
+                        if (session) {
+                            /* We add the corresponding session to the session list*/
+                            add_gtp_session(pinfo->num, session);
 
-                                if (args->imsi) {
-                                    imsi = wmem_strdup(wmem_file_scope(), args->imsi);
-                                    wmem_map_insert(session_imsi, GUINT_TO_POINTER(session), imsi);
-                                }
+                            if (args->imsi) {
+                                imsi = wmem_strdup(wmem_file_scope(), args->imsi);
+                                wmem_map_insert(session_imsi, GUINT_TO_POINTER(session), imsi);
                             }
                         }
-                    }
-                    else {
-                        if (get_frame(args->last_ip, args->last_teid, &frame_teid_cp) == 1) {
-                            session = GPOINTER_TO_UINT(wmem_map_lookup(session_table, GUINT_TO_POINTER(frame_teid_cp)));
-                            if (session) {
-                                /* We add the corresponding session to the session list*/
-                                add_gtp_session(pinfo->num, session);
-
-                                if (args->imsi) {
-                                    imsi = wmem_strdup(wmem_file_scope(), args->imsi);
-                                    wmem_map_insert(session_imsi, GUINT_TO_POINTER(session), imsi);
-                                }
-                            }
-                        }
-
                     }
                 }
                 else {
                     /* We have to check if its teid == teid_cp and ip.dst == gsn_ipv4 from the lists, if that is the case then we have to assign
                     the corresponding session ID */
-                    if(is_deinterlacing_supported(pinfo)) {
-                        if ((get_gtp_session_frame(pinfo->dst, (uint32_t)gtp_hdr->teid, 0, &frame_teid_cp, 1) == 1)) {
-                            /* Then we have to set its session ID */
-                            session = GPOINTER_TO_UINT(wmem_map_lookup(session_table, GUINT_TO_POINTER(frame_teid_cp)));
-                            if (session) {
-                                /* We add the corresponding session to the list so that when a response came we can associate its session ID*/
-                                add_gtp_session(pinfo->num, session);
+                    if ((get_frame(pinfo->dst, (uint32_t)gtp_hdr->teid, &frame_teid_cp) == 1)) {
+                        /* Then we have to set its session ID */
+                        session = GPOINTER_TO_UINT(wmem_map_lookup(session_table, GUINT_TO_POINTER(frame_teid_cp)));
+                        if (session) {
+                            /* We add the corresponding session to the list so that when a response came we can associate its session ID*/
+                            add_gtp_session(pinfo->num, session);
 
-                                if (args->imsi) {
-                                    imsi = wmem_strdup(wmem_file_scope(), args->imsi);
-                                    wmem_map_insert(session_imsi, GUINT_TO_POINTER(session), imsi);
-                                }
-                            }
-                        }
-                    }
-                    else {
-                        if ((get_frame(pinfo->dst, (uint32_t)gtp_hdr->teid, &frame_teid_cp) == 1)) {
-                            /* Then we have to set its session ID */
-                            session = GPOINTER_TO_UINT(wmem_map_lookup(session_table, GUINT_TO_POINTER(frame_teid_cp)));
-                            if (session) {
-                                /* We add the corresponding session to the list so that when a response came we can associate its session ID*/
-                                add_gtp_session(pinfo->num, session);
-
-                                if (args->imsi) {
-                                    imsi = wmem_strdup(wmem_file_scope(), args->imsi);
-                                    wmem_map_insert(session_imsi, GUINT_TO_POINTER(session), imsi);
-                                }
+                            if (args->imsi) {
+                                imsi = wmem_strdup(wmem_file_scope(), args->imsi);
+                                wmem_map_insert(session_imsi, GUINT_TO_POINTER(session), imsi);
                             }
                         }
                     }
@@ -10154,22 +10219,32 @@ track_gtp_session(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, gtp_hd
         }
     }
 
-    if (tree) {
-        session = GPOINTER_TO_UINT(wmem_map_lookup(session_table, GUINT_TO_POINTER(pinfo->num)));
-        if (session) {
-            it = proto_tree_add_uint(tree, hf_gtp_session, tvb, 0, 0, session);
-            proto_item_set_generated(it);
-
-            imsi = wmem_map_lookup(session_imsi, GUINT_TO_POINTER(session));
-            if (imsi) {
-                add_assoc_imsi_item(tvb, tree, imsi);
-            }
-        } else {
-            imsi = gtp_get_imsi_from_teid((uint32_t)gtp_hdr->teid);
-            if (imsi) {
-                add_assoc_imsi_item(tvb, tree, imsi);
-            }
+    if (!PINFO_FD_VISITED(pinfo)) {
+        /* If the message has no session (also not from its TEID) and is not
+         * a CPDPCRES, CPDPCREQ, UPDPREQ or UPDPRES, then we remove its
+         * information from teid and ip lists */
+        if (gtp_version == 1 && !GPOINTER_TO_UINT(wmem_map_lookup(session_table, GUINT_TO_POINTER(pinfo->num)))
+            && gtp_hdr->message != GTP_MSG_CREATE_PDP_RESP && gtp_hdr->message != GTP_MSG_CREATE_PDP_REQ
+            && gtp_hdr->message != GTP_MSG_UPDATE_PDP_RESP && gtp_hdr->message != GTP_MSG_UPDATE_PDP_REQ
+            && wmem_list_count(args->teid_list) && wmem_list_count(args->ip_list)) {
+            remove_frame_info_lists(args->teid_list, args->ip_list, pinfo->num);
         }
+        /* Do not let a message without a session take over the TEIDs of a session */
+        restore_frame_info(pinfo->num, args->replaced_list);
+    }
+
+    /* Add the IMSI without a tree as well, so that the "imsi" tap gets it */
+    session = GPOINTER_TO_UINT(wmem_map_lookup(session_table, GUINT_TO_POINTER(pinfo->num)));
+    if (session) {
+        it = proto_tree_add_uint(tree, hf_gtp_session, tvb, 0, 0, session);
+        proto_item_set_generated(it);
+
+        imsi = wmem_map_lookup(session_imsi, GUINT_TO_POINTER(session));
+    } else {
+        imsi = gtp_get_imsi_from_fteid(&pinfo->dst, (uint32_t)gtp_hdr->teid);
+    }
+    if (imsi) {
+        add_assoc_imsi_item(tvb, pinfo, tree, imsi);
     }
 }
 
@@ -10475,7 +10550,7 @@ dissect_gtp_tpsu_as_pdcp_nr_info(tvbuff_t * tvb, packet_info * pinfo, proto_tree
 
     if ((found_record = look_up_pdcp_nr_keys_record(pinfo, (uint32_t)gtp_hdr->teid))) {
         tvbuff_t *pdcp_tvb;
-        struct pdcp_nr_info temp_data;
+        struct pdcp_nr_info temp_data = {0};
 
         pdcp_tvb = tvb_new_subset_remaining(tvb, offset);
 
@@ -10525,24 +10600,374 @@ dissect_gtp_tpsu_as_pdcp_nr_info(tvbuff_t * tvb, packet_info * pinfo, proto_tree
     }
 }
 
+static int
+dissect_gtp_ext_hdr_udp_port(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
+{
+    /* UDP Port
+     * 3GPP 29.281 v9.0.0, 5.2.2.1 UDP Port
+     * "This extension header may be transmitted in
+     * Error Indication messages to provide the UDP
+     * Source Port of the G-PDU that triggered the
+     * Error Indication. It is 4 octets long, and
+     * therefore the Length field has value 1"
+     */
+    unsigned offset = 2; // skip type and length
+    unsigned remaining = tvb_reported_length_remaining(tvb, offset);
+    if (remaining == 2) {
+        /* UDP Port of source */
+        proto_tree_add_item(tree, hf_gtp_ext_hdr_udp_port, tvb, offset, 2, ENC_BIG_ENDIAN);
+    } else {
+        /* Bad length */
+        expert_add_info_format(pinfo, tree, &ei_gtp_ext_length_warn, "The length field for the UDP Port Extension header should be 1.");
+    }
+    return remaining;
+}
+
+static int
+dissect_gtp_ext_hdr_ran_cont(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, void *data _U_)
+{
+    /* RAN Container
+     * 3GPP 29.281 v15.2.0, 5.2.2.4 RAN Container
+     * This extension header may be transmitted in
+     * a G-PDU over the X2 user plane interface
+     * between the eNBs. The RAN Container has a
+     * variable length and its content is specified
+     * in 3GPP TS 36.425 [25]. A G-PDU message with
+     * this extension header may be sent without a T-PDU.
+     */
+    unsigned offset = 2;
+    unsigned remaining = tvb_reported_length_remaining(tvb, offset);
+    proto_tree_add_item(tree, hf_gtp_ext_hdr_ran_cont, tvb, offset, remaining, ENC_NA);
+    return remaining;
+}
+
+static int dissect_gtp_ext_hdr_long_pdcp_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
+{
+    /* Long PDCP PDU Number
+        * 3GPP 29.281 v15.2.0, 5.2.2.2A Long PDCP PDU Number
+        * This extension header is used for direct X2 or
+        * indirect S1 DL data forwarding during a Handover
+        * procedure between two eNBs. The Long PDCP PDU number
+        * extension header is 8 octets long, and therefore
+        * the Length field has value 2.
+        * The PDCP PDU number field of the Long PDCP PDU number
+        * extension header has a maximum value which requires 18
+        * bits (see 3GPP TS 36.323 [24]). Bit 2 of octet 2 is
+        * the most significant bit and bit 1 of octet 4 is the
+        * least significant bit, see Figure 5.2.2.2A-1. Bits 8 to
+        * 3 of octet 2, and Bits 8 to 1 of octets 5 to 7 shall be
+        * set to 0.
+        * NOTE: A G-PDU which includes a PDCP PDU Number contains
+        * either the extension header PDCP PDU Number or Long PDCP
+        * PDU Number.
+        */
+    unsigned offset = 2;
+    unsigned remaining = tvb_reported_length_remaining(tvb, offset);
+    if (remaining == 6) {
+        proto_tree_add_bits_item(tree, hf_gtp_ext_hdr_spare_bits, tvb, offset<<3, 6, ENC_BIG_ENDIAN);
+        proto_tree_add_item(tree, hf_gtp_ext_hdr_long_pdcp_sn, tvb, offset, 3, ENC_BIG_ENDIAN);
+        proto_tree_add_item(tree, hf_gtp_ext_hdr_spare_bytes, tvb, offset+3, 3, ENC_NA);
+    } else {
+        expert_add_info_format(pinfo, tree, &ei_gtp_ext_length_warn, "The length field for the Long PDCP SN Extension header should be 2.");
+    }
+    return remaining;
+}
+
+static int dissect_gtp_ext_hdr_xw_ran_cont(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, void *data _U_)
+{
+    /* Xw RAN Container
+     * 3GPP 29.281 v15.2.0, 5.2.2.5 Xw RAN Container
+     * This extension header may be transmitted in a
+     * G-PDU over the Xw user plane interface between
+     * the eNB and the WLAN Termination (WT). The Xw
+     * RAN Container has a variable length and its
+     * content is specified in 3GPP TS 36.464 [27].
+     * A G-PDU message with this extension header may
+     * be sent without a T-PDU.
+     */
+    unsigned offset = 2;
+    unsigned remaining = tvb_reported_length_remaining(tvb, offset);
+    proto_tree_add_item(tree, hf_gtp_ext_hdr_xw_ran_cont, tvb, offset, remaining, ENC_NA);
+    return remaining;
+}
+
+static int dissect_gtp_ext_hdr_nr_ran_cont(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, void *data _U_)
+{
+    /* NR RAN Container
+     * 3GPP 29.281 v15.2.0, 5.2.2.6 NR RAN Container
+     * This extension header may be transmitted in a
+     * G-PDU over the X2-U, Xn-U and F1-U user plane
+     * interfaces, within NG-RAN and, for EN-DC, within
+     * E-UTRAN. The NR RAN Container has a variable
+     * length and its content is specified in 3GPP TS
+     * 38.425 [30]. A G-PDU message with this extension
+     * header may be sent without a T-PDU.
+     */
+    unsigned offset = 2;
+    unsigned remaining = tvb_reported_length_remaining(tvb, offset);
+    proto_tree *ran_cont_tree;
+    ran_cont_tree = proto_tree_add_subtree(tree, tvb, offset, remaining, ett_gtp_nr_ran_cont, NULL, "NR RAN Container");
+    addRANContParameter(tvb, pinfo, ran_cont_tree, offset, remaining);
+    return remaining;
+}
+
+static int
+dissect_gtp_ext_hdr_pdu_session_cont(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
+{
+    /* PDU Session Container
+        * 3GPP 29.281 v15.2.0, 5.2.2.7 PDU Session Container
+        * This extension header may be transmitted in a G-PDU
+        * over the N3 and N9 user plane interfaces, between
+        * NG-RAN and UPF, or between two UPFs. The PDU Session
+        * Container has a variable length and its content is
+        * specified in 3GPP TS 38.415 [31].
+        */
+    static int * const flags1_dl[] = {
+        &hf_gtp_ext_hdr_pdu_ses_cont_qmp,
+        &hf_gtp_ext_hdr_pdu_ses_cont_snp_dl,
+        &hf_gtp_ext_hdr_pdu_ses_cont_msnp,
+        &hf_gtp_spare_b0,
+        NULL
+    };
+    static int * const flags1_ul[] = {
+        &hf_gtp_ext_hdr_pdu_ses_cont_qmp,
+        &hf_gtp_ext_hdr_pdu_ses_cont_dl_delay_ind,
+        &hf_gtp_ext_hdr_pdu_ses_cont_ul_delay_ind,
+        &hf_gtp_ext_hdr_pdu_ses_cont_snp_ul,
+        NULL
+    };
+    static int * const flags2[] = {
+        &hf_gtp_ext_hdr_pdu_ses_cont_ppp,
+        &hf_gtp_ext_hdr_pdu_ses_cont_rqi,
+        &hf_gtp_ext_hdr_pdu_ses_cont_qos_flow_id,
+        NULL
+    };
+    static int * const flags3[] = {
+        &hf_gtp_ext_hdr_pdu_ses_cont_ppi,
+        &hf_gtp_spare_b4b0,
+        NULL
+    };
+    static int * const flags4[] = {
+        &hf_gtp_ext_hdr_pdu_ses_cont_n3_n9_delay_ind,
+        &hf_gtp_ext_hdr_pdu_ses_cont_new_ie_flag,
+        &hf_gtp_ext_hdr_pdu_ses_cont_qos_flow_id,
+        NULL
+    };
+    static int * const flags5[] = {
+        &hf_gtp_ext_hdr_pdu_ses_cont_new_ie_flag_7,
+        &hf_gtp_ext_hdr_pdu_ses_cont_new_ie_flag_6,
+        &hf_gtp_ext_hdr_pdu_ses_cont_new_ie_flag_5,
+        &hf_gtp_ext_hdr_pdu_ses_cont_new_ie_flag_4,
+        &hf_gtp_ext_hdr_pdu_ses_cont_new_ie_flag_3,
+        &hf_gtp_ext_hdr_pdu_ses_cont_new_ie_flag_2,
+        &hf_gtp_ext_hdr_pdu_ses_cont_new_ie_flag_1,
+        &hf_gtp_ext_hdr_pdu_ses_cont_new_ie_flag_0,
+        NULL
+    };
+    static int * const flags6[] = {
+        &hf_gtp_spare_b7b1,
+        &hf_gtp_ext_hdr_pdu_ses_cont_d1_ul_pdcp_delay_result_ind,
+        NULL
+    };
+
+    proto_item *ti;
+    proto_tree *pdu_ses_cont_tree;
+    uint32_t pdu_type;
+    uint64_t flags1_val, flags2_val, flags4_val, flags5_val;
+    unsigned curr_offset = 2;
+    unsigned remaining = tvb_reported_length_remaining(tvb, curr_offset);
+
+    ti = proto_tree_add_item(tree, hf_gtp_ext_hdr_pdu_ses_cont, tvb, curr_offset, remaining, ENC_NA);
+    pdu_ses_cont_tree = proto_item_add_subtree(ti, ett_pdu_session_cont);
+    proto_tree_add_item_ret_uint(pdu_ses_cont_tree, hf_gtp_ext_hdr_pdu_ses_cont_pdu_type, tvb, curr_offset, 1, ENC_BIG_ENDIAN, &pdu_type);
+    switch (pdu_type) {
+    case 0:
+        /* PDU Type: DL PDU SESSION INFORMATION (0) */
+        /* PDU Type    QMP    SNP    MSNP    Spare */
+        proto_tree_add_bitmask_list_ret_uint64(pdu_ses_cont_tree, tvb, curr_offset, 1, flags1_dl, ENC_BIG_ENDIAN, &flags1_val);
+        curr_offset++;
+        /* PPP    RQI    QoS Flow Identifier */
+        proto_tree_add_bitmask_list_ret_uint64(pdu_ses_cont_tree, tvb, curr_offset, 1, flags2, ENC_BIG_ENDIAN, &flags2_val);
+        curr_offset++;
+        if (flags2_val & 0x80) {
+            /* PPI    Spare */
+            proto_tree_add_bitmask_list(pdu_ses_cont_tree, tvb, curr_offset, 1, flags3, ENC_BIG_ENDIAN);
+            curr_offset++;
+        }
+        if (flags1_val & 0x08) {
+            proto_tree_add_item(pdu_ses_cont_tree, hf_gtp_ext_hdr_pdu_ses_cont_dl_send_time_stamp, tvb, curr_offset, 8, ENC_TIME_NTP|ENC_BIG_ENDIAN);
+            curr_offset += 8;
+        }
+        if (flags1_val & 0x04) {
+            proto_tree_add_item(pdu_ses_cont_tree, hf_gtp_ext_hdr_pdu_ses_cont_dl_qfi_sn, tvb, curr_offset, 3, ENC_BIG_ENDIAN);
+            curr_offset += 3;
+        }
+        if (flags1_val & 0x02) {
+            proto_tree_add_item(pdu_ses_cont_tree, hf_gtp_ext_hdr_pdu_ses_cont_dl_mbs_qfi_sn, tvb, curr_offset, 4, ENC_BIG_ENDIAN);
+            //curr_offset += 4;
+        }
+        break;
+    case 1:
+        /* PDU Type: UL PDU SESSION INFORMATION (1)*/
+        /* PDU Type    QMP    DL Delay Ind    UL Delay Ind    SNP */
+        proto_tree_add_bitmask_list_ret_uint64(pdu_ses_cont_tree, tvb, curr_offset, 1, flags1_ul, ENC_BIG_ENDIAN, &flags1_val);
+        curr_offset++;
+        /* N3/N9 Delay ind    New IE Flag    QoS Flow Identifier */
+        proto_tree_add_bitmask_list_ret_uint64(pdu_ses_cont_tree, tvb, curr_offset, 1, flags4, ENC_BIG_ENDIAN, &flags4_val);
+        curr_offset++;
+        if (flags1_val & 0x08) {
+            proto_tree_add_item(pdu_ses_cont_tree, hf_gtp_ext_hdr_pdu_ses_cont_dl_send_time_stamp_repeat, tvb, curr_offset, 8, ENC_TIME_NTP|ENC_BIG_ENDIAN);
+            curr_offset += 8;
+            proto_tree_add_item(pdu_ses_cont_tree, hf_gtp_ext_hdr_pdu_ses_cont_dl_recv_time_stamp, tvb, curr_offset, 8, ENC_TIME_NTP|ENC_BIG_ENDIAN);
+            curr_offset += 8;
+            proto_tree_add_item(pdu_ses_cont_tree, hf_gtp_ext_hdr_pdu_ses_cont_ul_send_time_stamp, tvb, curr_offset, 8, ENC_TIME_NTP|ENC_BIG_ENDIAN);
+            curr_offset += 8;
+        }
+        if (flags1_val & 0x04) {
+            proto_tree_add_item(pdu_ses_cont_tree, hf_gtp_ext_hdr_pdu_ses_cont_dl_delay_result, tvb, curr_offset, 4, ENC_BIG_ENDIAN);
+            curr_offset += 4;
+        }
+        if (flags1_val & 0x02) {
+            proto_tree_add_item(pdu_ses_cont_tree, hf_gtp_ext_hdr_pdu_ses_cont_ul_delay_result, tvb, curr_offset, 4, ENC_BIG_ENDIAN);
+            curr_offset += 4;
+        }
+        if (flags1_val & 0x01) {
+            proto_tree_add_item(pdu_ses_cont_tree, hf_gtp_ext_hdr_pdu_ses_cont_ul_qfi_sn, tvb, curr_offset, 3, ENC_BIG_ENDIAN);
+            curr_offset += 3;
+        }
+        if (flags4_val & 0x80) {
+            proto_tree_add_item(pdu_ses_cont_tree, hf_gtp_ext_hdr_pdu_ses_cont_n3_n9_delay_result, tvb, curr_offset, 4, ENC_BIG_ENDIAN);
+            curr_offset += 4;
+        }
+        if (flags4_val & 0x40) {
+            proto_tree_add_bitmask_list_ret_uint64(pdu_ses_cont_tree, tvb, curr_offset, 1, flags5, ENC_BIG_ENDIAN, &flags5_val);
+            curr_offset++;
+            if (flags5_val & 0x01) {
+                proto_tree_add_bitmask_list(pdu_ses_cont_tree, tvb, curr_offset, 1, flags6, ENC_BIG_ENDIAN);
+                //curr_offset++;
+            }
+        }
+        break;
+    default:
+        proto_tree_add_expert(pdu_ses_cont_tree, pinfo, &ei_gtp_unknown_pdu_type, tvb, curr_offset, remaining);
+        break;
+    }
+    return remaining;
+}
+
+static int
+dissect_gtp_ext_hdr_pdcp_sn(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
+{
+    /* PDCP PDU
+     * 3GPP 29.281 v9.0.0, 5.2.2.2 PDCP PDU Number
+     *
+     * "This extension header is transmitted, for
+     * example in UTRAN, at SRNS relocation time,
+     * to provide the PDCP sequence number of not
+     * yet acknowledged N-PDUs. It is 4 octets long,
+     * and therefore the Length field has value 1.
+     *
+     * When used during a handover procedure between
+     * two eNBs at the X2 interface (direct DL data
+     * forwarding) or via the S1 interface (indirect
+     * DL data forwarding) in E-UTRAN, bit 8 of octet
+     * 2 is spare and shall be set to zero.
+     *
+     * Wireshark Note: TS 29.060 does not define bit
+     * 5-6 as spare, so no check is possible unless
+     * a preference is used.
+     */
+    /* Length should be 1 */
+    unsigned offset = 2;
+    unsigned remaining = tvb_reported_length_remaining(tvb, offset);
+    if (remaining == 2) {
+        proto_item* ext_item;
+
+        uint16_t ext_hdr_pdcpsn;
+        ext_item = proto_tree_add_item_ret_uint16(tree, hf_gtp_ext_hdr_pdcpsn, tvb, offset, 2, ENC_BIG_ENDIAN, &ext_hdr_pdcpsn);
+        if (ext_hdr_pdcpsn & 0x8000) {
+            expert_add_info(pinfo, ext_item, &ei_gtp_ext_hdr_pdcpsn);
+        }
+    } else {
+        expert_add_info_format(pinfo, tree, &ei_gtp_ext_length_warn, "The length field for the PDCP SN Extension header should be 1.");
+    }
+    return remaining;
+}
+
+static int
+dissect_gtp_ext_hdr_suspend_req(tvbuff_t *tvb _U_, packet_info *pinfo _U_, proto_tree *tree _U_, void *data _U_)
+{
+    /* Suspend Request (0xFF 0xFF) */
+    return 2;
+}
+
+static int
+dissect_gtp_ext_hdr_suspend_resp(tvbuff_t *tvb _U_, packet_info *pinfo _U_, proto_tree *tree _U_, void *data _U_)
+{
+    /* Suspend Response (0xFF 0xFF) */
+    return 2;
+}
+
+static unsigned
+dissect_gtp_ext_hdr(tvbuff_t *tvb, packet_info *pinfo, proto_tree *gtp_tree)
+{
+    proto_tree         *ext_tree;
+    proto_item         *tf, *hdr_ext_item, *ext_hdr_len_item;
+    uint8_t             next_hdr = 0;
+    unsigned            ext_hdr_length;
+    volatile unsigned   offset = 0;
+
+    hdr_ext_item = proto_tree_add_item_ret_uint8(gtp_tree, hf_gtp_ext_hdr_next, tvb, offset, 1, ENC_NA, &next_hdr);
+    offset++;
+    /* Add each extension header found. */
+    while (next_hdr != 0) {
+        tf = proto_tree_add_item(gtp_tree, hf_gtp_ext_hdr, tvb, offset, 0, ENC_NA);
+        proto_item_append_text(tf, " (%s)", val_to_str_const(next_hdr, next_extension_header_fieldvals, "Unknown"));
+        ext_tree = proto_item_add_subtree(tf, ett_gtp_ext_hdr);
+        ext_hdr_len_item = proto_tree_add_item_ret_uint(ext_tree, hf_gtp_ext_hdr_length, tvb, offset, 1, ENC_NA, &ext_hdr_length);
+        proto_item_set_len(tf, ext_hdr_length * 4);
+        if (ext_hdr_length == 0) {
+            expert_add_info_format(pinfo, ext_hdr_len_item, &ei_gtp_ext_length_mal,
+                                    "Extension header length is zero");
+            return tvb_reported_length(tvb);
+        }
+        offset++;
+
+        tvbuff_t * ext_hdr_tvb;
+        gtp_hdr_ext_info_t gtp_hdr_ext_info;
+
+        gtp_hdr_ext_info.hdr_ext_item = hdr_ext_item;
+        /* NOTE Type (of this ext hdr, not the next) and length included in the tvb */
+        ext_hdr_tvb = tvb_new_subset_length(tvb, offset - 2, ext_hdr_length * 4);
+        TRY {
+            dissector_try_uint_with_data(gtp_hdr_ext_dissector_table, next_hdr, ext_hdr_tvb, pinfo, ext_tree, false, &gtp_hdr_ext_info);
+        } CATCH (ReportedBoundsError) {
+            expert_add_info(pinfo, ext_hdr_len_item, &ei_gtp_ext_length_mal);
+        } ENDTRY;
+
+        offset += ext_hdr_length*4 - 2;
+        hdr_ext_item = proto_tree_add_item_ret_uint8(ext_tree, hf_gtp_ext_hdr_next, tvb, offset, 1, ENC_NA, &next_hdr);
+        offset++;
+    }
+    return offset;
+}
+
 static unsigned
 dissect_gtp_common(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
 {
     uint8_t          octet;
     gtp_hdr_t       *gtp_hdr = NULL;
-    proto_tree      *gtp_tree = NULL, *ext_tree;
-    proto_tree      *ran_cont_tree = NULL;
-    proto_item      *ti = NULL, *tf, *hdr_len_item, *ext_hdr_len_item, *message_item;
+    proto_tree      *gtp_tree = NULL;
+    proto_item      *ti = NULL, *hdr_len_item, *message_item;
     int              i, offset = 0, checked_field, mandatory;
     bool             gtp_prime, has_SN;
     unsigned         reported_len     = 0;
     unsigned         expected_gtp_payload_len = 0;
     unsigned         seq_no           = 0;
     unsigned         flow_label       = 0;
-    unsigned         pdu_no, next_hdr = 0;
+    unsigned         pdu_no;
     uint8_t          ext_hdr_val;
-    unsigned         ext_hdr_length;
-    uint32_t         ext_hdr_pdcpsn, value;
+    uint32_t         value;
     char            *tid_str;
     uint8_t          acfield_len      = 0;
     gtp_msg_hash_t  *gcrp             = NULL;
@@ -10585,6 +11010,7 @@ dissect_gtp_common(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
         /* We create the auxiliary lists */
         args->teid_list = wmem_list_new(pinfo->pool);
         args->ip_list = wmem_list_new(pinfo->pool);
+        args->replaced_list = wmem_list_new(pinfo->pool);
     }
 
     gtp_info = find_or_create_gtp_conv_info(pinfo, NULL);
@@ -10797,310 +11223,7 @@ dissect_gtp_common(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
                 offset++;
 
                 if (gtp_hdr->flags & GTP_E_MASK) {
-                    proto_item* hdr_ext_item;
-                    hdr_ext_item = proto_tree_add_item_ret_uint(gtp_tree, hf_gtp_ext_hdr_next, tvb, offset, 1, ENC_NA, &next_hdr);
-                    offset++;
-                    /* Add each extension header found. */
-                    while (next_hdr != 0) {
-                        tf = proto_tree_add_item(gtp_tree, hf_gtp_ext_hdr, tvb, offset, 0, ENC_NA);
-                        ext_tree = proto_item_add_subtree(tf, ett_gtp_ext_hdr);
-                        ext_hdr_len_item = proto_tree_add_item_ret_uint(ext_tree, hf_gtp_ext_hdr_length, tvb, offset, 1, ENC_NA, &ext_hdr_length);
-                        proto_item_set_len(tf, ext_hdr_length * 4);
-                        if (ext_hdr_length == 0) {
-                            expert_add_info_format(pinfo, ext_hdr_len_item, &ei_gtp_ext_length_mal,
-                                                   "Extension header length is zero");
-                            return tvb_reported_length(tvb);
-                        }
-                        offset++;
-                        proto_item_append_text(tf, " (%s)", val_to_str_const(next_hdr, next_extension_header_fieldvals, "Unknown"));
-
-                        switch (next_hdr) {
-
-                        case GTP_EXT_HDR_UDP_PORT:
-                            /* UDP Port
-                             * 3GPP 29.281 v9.0.0, 5.2.2.1 UDP Port
-                             * "This extension header may be transmitted in
-                             * Error Indication messages to provide the UDP
-                             * Source Port of the G-PDU that triggered the
-                             * Error Indication. It is 4 octets long, and
-                             * therefore the Length field has value 1"
-                             */
-                            if (ext_hdr_length == 1) {
-                                /* UDP Port of source */
-                                proto_tree_add_item(ext_tree, hf_gtp_ext_hdr_udp_port, tvb, offset, 2, ENC_BIG_ENDIAN);
-                            } else {
-                                /* Bad length */
-                                expert_add_info_format(pinfo, ext_tree, &ei_gtp_ext_length_warn, "The length field for the UDP Port Extension header should be 1.");
-                            }
-                            break;
-
-                        case GTP_EXT_HDR_RAN_CONT:
-                            /* RAN Container
-                             * 3GPP 29.281 v15.2.0, 5.2.2.4 RAN Container
-                             * This extension header may be transmitted in
-                             * a G-PDU over the X2 user plane interface
-                             * between the eNBs. The RAN Container has a
-                             * variable length and its content is specified
-                             * in 3GPP TS 36.425 [25]. A G-PDU message with
-                             * this extension header may be sent without a T-PDU.
-                             */
-                            proto_tree_add_item(ext_tree, hf_gtp_ext_hdr_ran_cont, tvb, offset, (4*ext_hdr_length)-1, ENC_NA);
-                            break;
-
-                        case GTP_EXT_HDR_LONG_PDCP_PDU:
-                            /* Long PDCP PDU Number
-                             * 3GPP 29.281 v15.2.0, 5.2.2.2A Long PDCP PDU Number
-                             * This extension header is used for direct X2 or
-                             * indirect S1 DL data forwarding during a Handover
-                             * procedure between two eNBs. The Long PDCP PDU number
-                             * extension header is 8 octets long, and therefore
-                             * the Length field has value 2.
-                             * The PDCP PDU number field of the Long PDCP PDU number
-                             * extension header has a maximum value which requires 18
-                             * bits (see 3GPP TS 36.323 [24]). Bit 2 of octet 2 is
-                             * the most significant bit and bit 1 of octet 4 is the
-                             * least significant bit, see Figure 5.2.2.2A-1. Bits 8 to
-                             * 3 of octet 2, and Bits 8 to 1 of octets 5 to 7 shall be
-                             * set to 0.
-                             * NOTE: A G-PDU which includes a PDCP PDU Number contains
-                             * either the extension header PDCP PDU Number or Long PDCP
-                             * PDU Number.
-                             */
-                            if (ext_hdr_length == 2) {
-                                proto_tree_add_bits_item(ext_tree, hf_gtp_ext_hdr_spare_bits, tvb, offset<<3, 6, ENC_BIG_ENDIAN);
-                                proto_tree_add_item(ext_tree, hf_gtp_ext_hdr_long_pdcp_sn, tvb, offset, 3, ENC_BIG_ENDIAN);
-                                proto_tree_add_item(ext_tree, hf_gtp_ext_hdr_spare_bytes, tvb, offset+3, 3, ENC_NA);
-                            } else {
-                                expert_add_info_format(pinfo, ext_tree, &ei_gtp_ext_length_warn, "The length field for the Long PDCP SN Extension header should be 2.");
-                            }
-                            break;
-
-                        case GTP_EXT_HDR_XW_RAN_CONT:
-                            /* Xw RAN Container
-                             * 3GPP 29.281 v15.2.0, 5.2.2.5 Xw RAN Container
-                             * This extension header may be transmitted in a
-                             * G-PDU over the Xw user plane interface between
-                             * the eNB and the WLAN Termination (WT). The Xw
-                             * RAN Container has a variable length and its
-                             * content is specified in 3GPP TS 36.464 [27].
-                             * A G-PDU message with this extension header may
-                             * be sent without a T-PDU.
-                             */
-                            proto_tree_add_item(ext_tree, hf_gtp_ext_hdr_xw_ran_cont, tvb, offset, (4*ext_hdr_length)-1, ENC_NA);
-                            break;
-
-                        case GTP_EXT_HDR_NR_RAN_CONT:
-                            /* NR RAN Container
-                             * 3GPP 29.281 v15.2.0, 5.2.2.6 NR RAN Container
-                             * This extension header may be transmitted in a
-                             * G-PDU over the X2-U, Xn-U and F1-U user plane
-                             * interfaces, within NG-RAN and, for EN-DC, within
-                             * E-UTRAN. The NR RAN Container has a variable
-                             * length and its content is specified in 3GPP TS
-                             * 38.425 [30]. A G-PDU message with this extension
-                             * header may be sent without a T-PDU.
-                             */
-                            ran_cont_tree = proto_tree_add_subtree(ext_tree, tvb, offset, (ext_hdr_length * 4) - 1, ett_gtp_nr_ran_cont, NULL, "NR RAN Container");
-                            addRANContParameter(tvb, pinfo, ran_cont_tree, offset, (ext_hdr_length * 4) - 1);
-                            break;
-
-                        case GTP_EXT_HDR_PDU_SESSION_CONT:
-                            {
-                                /* PDU Session Container
-                                 * 3GPP 29.281 v15.2.0, 5.2.2.7 PDU Session Container
-                                 * This extension header may be transmitted in a G-PDU
-                                 * over the N3 and N9 user plane interfaces, between
-                                 * NG-RAN and UPF, or between two UPFs. The PDU Session
-                                 * Container has a variable length and its content is
-                                 * specified in 3GPP TS 38.415 [31].
-                                 */
-                                static int * const flags1_dl[] = {
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_qmp,
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_snp_dl,
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_msnp,
-                                    &hf_gtp_spare_b0,
-                                    NULL
-                                };
-                                static int * const flags1_ul[] = {
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_qmp,
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_dl_delay_ind,
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_ul_delay_ind,
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_snp_ul,
-                                    NULL
-                                };
-                                static int * const flags2[] = {
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_ppp,
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_rqi,
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_qos_flow_id,
-                                    NULL
-                                };
-                                static int * const flags3[] = {
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_ppi,
-                                    &hf_gtp_spare_b4b0,
-                                    NULL
-                                };
-                                static int * const flags4[] = {
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_n3_n9_delay_ind,
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_new_ie_flag,
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_qos_flow_id,
-                                    NULL
-                                };
-                                static int * const flags5[] = {
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_new_ie_flag_7,
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_new_ie_flag_6,
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_new_ie_flag_5,
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_new_ie_flag_4,
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_new_ie_flag_3,
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_new_ie_flag_2,
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_new_ie_flag_1,
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_new_ie_flag_0,
-                                    NULL
-                                };
-                                static int * const flags6[] = {
-                                    &hf_gtp_spare_b7b1,
-                                    &hf_gtp_ext_hdr_pdu_ses_cont_d1_ul_pdcp_delay_result_ind,
-                                    NULL
-                                };
-
-                                proto_tree *pdu_ses_cont_tree;
-                                uint32_t pdu_type;
-                                uint64_t flags1_val, flags2_val, flags4_val, flags5_val;
-                                int curr_offset = offset;
-
-                                pdu_ses_cont_tree = proto_tree_add_subtree(ext_tree, tvb, curr_offset, (ext_hdr_length * 4) - 1, ett_pdu_session_cont, NULL, "PDU Session Container");
-                                proto_tree_add_item_ret_uint(pdu_ses_cont_tree, hf_gtp_ext_hdr_pdu_ses_cont_pdu_type, tvb, curr_offset, 1, ENC_BIG_ENDIAN, &pdu_type);
-                                switch (pdu_type) {
-                                case 0:
-                                    /* PDU Type: DL PDU SESSION INFORMATION (0) */
-                                    /* PDU Type    QMP    SNP    MSNP    Spare */
-                                    proto_tree_add_bitmask_list_ret_uint64(pdu_ses_cont_tree, tvb, curr_offset, 1, flags1_dl, ENC_BIG_ENDIAN, &flags1_val);
-                                    curr_offset++;
-                                    /* PPP    RQI    QoS Flow Identifier */
-                                    proto_tree_add_bitmask_list_ret_uint64(pdu_ses_cont_tree, tvb, curr_offset, 1, flags2, ENC_BIG_ENDIAN, &flags2_val);
-                                    curr_offset++;
-                                    if (flags2_val & 0x80) {
-                                        /* PPI    Spare */
-                                        proto_tree_add_bitmask_list(pdu_ses_cont_tree, tvb, curr_offset, 1, flags3, ENC_BIG_ENDIAN);
-                                        curr_offset++;
-                                    }
-                                    if (flags1_val & 0x08) {
-                                        proto_tree_add_item(pdu_ses_cont_tree, hf_gtp_ext_hdr_pdu_ses_cont_dl_send_time_stamp, tvb, curr_offset, 8, ENC_TIME_NTP|ENC_BIG_ENDIAN);
-                                        curr_offset += 8;
-                                    }
-                                    if (flags1_val & 0x04) {
-                                        proto_tree_add_item(pdu_ses_cont_tree, hf_gtp_ext_hdr_pdu_ses_cont_dl_qfi_sn, tvb, curr_offset, 3, ENC_BIG_ENDIAN);
-                                        curr_offset += 3;
-                                    }
-                                    if (flags1_val & 0x02) {
-                                        proto_tree_add_item(pdu_ses_cont_tree, hf_gtp_ext_hdr_pdu_ses_cont_dl_mbs_qfi_sn, tvb, curr_offset, 4, ENC_BIG_ENDIAN);
-                                        //curr_offset += 4;
-                                    }
-                                    break;
-                                case 1:
-                                    /* PDU Type: UL PDU SESSION INFORMATION (1)*/
-                                    /* PDU Type    QMP    DL Delay Ind    UL Delay Ind    SNP */
-                                    proto_tree_add_bitmask_list_ret_uint64(pdu_ses_cont_tree, tvb, curr_offset, 1, flags1_ul, ENC_BIG_ENDIAN, &flags1_val);
-                                    curr_offset++;
-                                    /* N3/N9 Delay ind    New IE Flag    QoS Flow Identifier */
-                                    proto_tree_add_bitmask_list_ret_uint64(pdu_ses_cont_tree, tvb, curr_offset, 1, flags4, ENC_BIG_ENDIAN, &flags4_val);
-                                    curr_offset++;
-                                    if (flags1_val & 0x08) {
-                                        proto_tree_add_item(pdu_ses_cont_tree, hf_gtp_ext_hdr_pdu_ses_cont_dl_send_time_stamp_repeat, tvb, curr_offset, 8, ENC_TIME_NTP|ENC_BIG_ENDIAN);
-                                        curr_offset += 8;
-                                        proto_tree_add_item(pdu_ses_cont_tree, hf_gtp_ext_hdr_pdu_ses_cont_dl_recv_time_stamp, tvb, curr_offset, 8, ENC_TIME_NTP|ENC_BIG_ENDIAN);
-                                        curr_offset += 8;
-                                        proto_tree_add_item(pdu_ses_cont_tree, hf_gtp_ext_hdr_pdu_ses_cont_ul_send_time_stamp, tvb, curr_offset, 8, ENC_TIME_NTP|ENC_BIG_ENDIAN);
-                                        curr_offset += 8;
-                                    }
-                                    if (flags1_val & 0x04) {
-                                        proto_tree_add_item(pdu_ses_cont_tree, hf_gtp_ext_hdr_pdu_ses_cont_dl_delay_result, tvb, curr_offset, 4, ENC_BIG_ENDIAN);
-                                        curr_offset += 4;
-                                    }
-                                    if (flags1_val & 0x02) {
-                                        proto_tree_add_item(pdu_ses_cont_tree, hf_gtp_ext_hdr_pdu_ses_cont_ul_delay_result, tvb, curr_offset, 4, ENC_BIG_ENDIAN);
-                                        curr_offset += 4;
-                                    }
-                                    if (flags1_val & 0x01) {
-                                        proto_tree_add_item(pdu_ses_cont_tree, hf_gtp_ext_hdr_pdu_ses_cont_ul_qfi_sn, tvb, curr_offset, 3, ENC_BIG_ENDIAN);
-                                        curr_offset += 3;
-                                    }
-                                    if (flags4_val & 0x80) {
-                                        proto_tree_add_item(pdu_ses_cont_tree, hf_gtp_ext_hdr_pdu_ses_cont_n3_n9_delay_result, tvb, curr_offset, 4, ENC_BIG_ENDIAN);
-                                        curr_offset += 4;
-                                    }
-                                    if (flags4_val & 0x40) {
-                                        proto_tree_add_bitmask_list_ret_uint64(pdu_ses_cont_tree, tvb, curr_offset, 1, flags5, ENC_BIG_ENDIAN, &flags5_val);
-                                        curr_offset++;
-                                        if (flags5_val & 0x01) {
-                                            proto_tree_add_bitmask_list(pdu_ses_cont_tree, tvb, curr_offset, 1, flags6, ENC_BIG_ENDIAN);
-                                            //curr_offset++;
-                                        }
-                                    }
-                                    break;
-                                default:
-                                    proto_tree_add_expert(pdu_ses_cont_tree, pinfo, &ei_gtp_unknown_pdu_type, tvb, offset, (ext_hdr_length * 4) - 1);
-                                    break;
-                                }
-                            }
-                            break;
-
-                        case GTP_EXT_HDR_PDCP_SN:
-                            /* PDCP PDU
-                             * 3GPP 29.281 v9.0.0, 5.2.2.2 PDCP PDU Number
-                             *
-                             * "This extension header is transmitted, for
-                             * example in UTRAN, at SRNS relocation time,
-                             * to provide the PDCP sequence number of not
-                             * yet acknowledged N-PDUs. It is 4 octets long,
-                             * and therefore the Length field has value 1.
-                             *
-                             * When used during a handover procedure between
-                             * two eNBs at the X2 interface (direct DL data
-                             * forwarding) or via the S1 interface (indirect
-                             * DL data forwarding) in E-UTRAN, bit 8 of octet
-                             * 2 is spare and shall be set to zero.
-                             *
-                             * Wireshark Note: TS 29.060 does not define bit
-                             * 5-6 as spare, so no check is possible unless
-                             * a preference is used.
-                             */
-                            /* First byte is length (should be 1) */
-                            if (ext_hdr_length == 1) {
-                                proto_item* ext_item;
-
-                                ext_item = proto_tree_add_item_ret_uint(ext_tree, hf_gtp_ext_hdr_pdcpsn, tvb, offset, 2, ENC_BIG_ENDIAN, &ext_hdr_pdcpsn);
-                                if (ext_hdr_pdcpsn & 0x8000) {
-                                    expert_add_info(pinfo, ext_item, &ei_gtp_ext_hdr_pdcpsn);
-                                }
-                            } else {
-                                expert_add_info_format(pinfo, ext_tree, &ei_gtp_ext_length_warn, "The length field for the PDCP SN Extension header should be 1.");
-                            }
-                            break;
-
-                        case GTP_EXT_HDR_SUSPEND_REQ:
-                            /* Suspend Request */
-                            break;
-
-                        case GTP_EXT_HDR_SUSPEND_RESP:
-                            /* Suspend Response */
-                            break;
-
-                        default:
-                            {
-                                tvbuff_t * ext_hdr_tvb;
-                                gtp_hdr_ext_info_t gtp_hdr_ext_info;
-
-                                gtp_hdr_ext_info.hdr_ext_item = hdr_ext_item;
-                                /* NOTE Type and length included in the call */
-                                ext_hdr_tvb = tvb_new_subset_remaining(tvb, offset - 2);
-                                dissector_try_uint_with_data(gtp_hdr_ext_dissector_table, next_hdr, ext_hdr_tvb, pinfo, ext_tree, false, &gtp_hdr_ext_info);
-                                break;
-                            }
-                        }
-                        offset += ext_hdr_length*4 - 2;
-                        hdr_ext_item = proto_tree_add_item_ret_uint(ext_tree, hf_gtp_ext_hdr_next, tvb, offset, 1, ENC_NA, &next_hdr);
-                        offset++;
-                    }
+                    offset += dissect_gtp_ext_hdr(tvb_new_subset_remaining(tvb, offset), pinfo, gtp_tree);
                 } else
                     offset++;
             }
@@ -11159,15 +11282,18 @@ dissect_gtp_common(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
         }
 
         if (args && !PINFO_FD_VISITED(pinfo)) {
-            /* We insert the lists inside the table*/
-            if(is_deinterlacing_supported(pinfo)) {
-                conversation_t *conv = find_conversation_strat(pinfo, CONVERSATION_IP, NO_PORT_X, false);
-                fill_map(args->teid_list, args->ip_list, pinfo->num, conv->conv_index, 0);
+            /* We insert the lists inside the table. GTP looks the TEIDs
+             * up without the conversation, so it ignores deinterlacing */
+            if (wmem_list_count(args->teid_list) >= GTP_SESSION_MAX_LIST ||
+                    wmem_list_count(args->ip_list) >= GTP_SESSION_MAX_LIST) {
+                /* The lists are only filled on the first pass: remember it */
+                p_add_proto_data(wmem_file_scope(), pinfo, proto_gtp, GTP_SESSION_LIST_FULL_KEY, GUINT_TO_POINTER(1));
             }
-            else {
-                // no deinterlacing supported/asked
-                fill_map(args->teid_list, args->ip_list, pinfo->num, 0, 1);
-            }
+            fill_map(args->teid_list, args->ip_list, pinfo->num, 0, 1, pinfo->pool, args->replaced_list);
+        }
+        if (args && p_get_proto_data(wmem_file_scope(), pinfo, proto_gtp, GTP_SESSION_LIST_FULL_KEY)) {
+            expert_add_info_format(pinfo, gtp_tree, &ei_gtp_session_list_full,
+                "More than %d TEIDs or addresses, the rest is not tracked for the session", GTP_SESSION_MAX_LIST);
         }
         /* Use sequence number to track Req/Resp pairs except GTP' message "Data Record Transfer Response".
          * For "Data Record Transfer Response" sequence numbers are analysed inside decoder of TLV "Requests Responded".
@@ -11179,7 +11305,7 @@ dissect_gtp_common(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
             }
             gcrp = gtp_match_response(tvb, pinfo, gtp_tree, seq_no, gtp_hdr->message, gtp_info, cause_aux);
             /*pass packet to tap for response time reporting*/
-            if (gcrp) {
+            if (gcrp && gcrp->rep_frame == pinfo->num) {
                 tap_queue_packet(gtp_tap,pinfo,gcrp);
             }
         }
@@ -11189,7 +11315,12 @@ dissect_gtp_common(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
     }
     proto_item_set_end(ti, tvb, offset);
 
-    if ((gtp_hdr->message == GTP_MSG_TPDU) && (tvb_reported_length_remaining(tvb, offset) > 0)) {
+    if ((gtp_hdr->message == GTP_MSG_TPDU) && (tvb_reported_length_remaining(tvb, offset) > 0)
+            && (wmem_list_count(pinfo->layers) + 16 >= prefs.gui_max_tree_depth)) {
+        /* GTP-U can carry IP carrying GTP-U, and so on */
+        proto_tree_add_expert_remaining(tree, pinfo, &ei_gtp_tpdu_nesting, tvb, offset);
+    } else if ((gtp_hdr->message == GTP_MSG_TPDU) && (tvb_reported_length_remaining(tvb, offset) > 0)) {
+        increment_dissection_depth(pinfo);
         switch (dissect_tpdu_as) {
         case GTP_TPDU_AS_TPDU_HEUR: {
             heur_dtbl_entry_t *hdtbl_entry;
@@ -11226,6 +11357,7 @@ dissect_gtp_common(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
             proto_tree_add_item(tree, hf_gtp_tpdu_data, tvb, offset, -1, ENC_NA);
             break;
         }
+        decrement_dissection_depth(pinfo);
     }
 
     tap_queue_packet(gtpv1_tap,pinfo, gtp_hdr);
@@ -11479,6 +11611,11 @@ proto_register_gtp(void)
            NULL, HFILL}
         },
 
+        { &hf_gtp_ext_hdr_pdu_ses_cont,
+         { "PDU Session Container", "gtp.ext_hdr.pdu_ses_con",
+           FT_NONE, BASE_NONE, NULL, 0,
+           NULL, HFILL}
+        },
         { &hf_gtp_ext_hdr_pdu_ses_cont_pdu_type,
          { "PDU Type", "gtp.ext_hdr.pdu_ses_con.pdu_type",
            FT_UINT8, BASE_DEC, VALS(gtp_ext_hdr_pdu_ses_cont_pdu_type_vals), 0xf0,
@@ -13212,6 +13349,8 @@ proto_register_gtp(void)
         { &ei_gtp_unknown_extension_header, { "gtp.unknown_extension_header", PI_PROTOCOL, PI_WARN, "Unknown extension header", EXPFILL }},
         { &ei_gtp_unknown_pdu_type, { "gtp.unknown_pdu_type", PI_PROTOCOL, PI_WARN, "Unknown PDU type", EXPFILL }},
         { &ei_gtp_source_type_unknown, { "gtp.source_type.unknown", PI_PROTOCOL, PI_WARN, "Unknown source type", EXPFILL }},
+        { &ei_gtp_session_list_full, { "gtp.session_list_full", PI_PROTOCOL, PI_NOTE, "Too many TEIDs or addresses", EXPFILL}},
+        { &ei_gtp_tpdu_nesting, { "gtp.tpdu_nesting", PI_MALFORMED, PI_ERROR, "Too many nested layers in the T-PDU", EXPFILL}},
         { &ei_gtp_cdr_rel_ext_invalid, { "gtp.cdr_rel_ext.invalid", PI_PROTOCOL, PI_WARN, "If Release Identifier is 0, Release Identifier Extension must be >= 16", EXPFILL}},
     };
 
@@ -13404,6 +13543,8 @@ proto_register_gtp(void)
     gtp_prime_handle = register_dissector("gtpprime", dissect_gtpprime, proto_gtpprime);
     nrup_handle = register_dissector("nrup", dissect_nrup, proto_nrup);
 
+    proto_gtp_ext_hdr = proto_register_protocol_in_name_only("GTP Extension Header", "GTP Ext Hdr", "gtp_ext_hdr", proto_gtp, FT_BYTES);
+
     gtp_priv_ext_dissector_table = register_dissector_table("gtp.priv_ext", "GTP Private Extension", proto_gtp, FT_UINT16, BASE_DEC);
     gtp_cdr_fmt_dissector_table = register_dissector_table("gtp.cdr_fmt", "GTP Data Record Type", proto_gtp, FT_UINT16, BASE_DEC);
     gtp_hdr_ext_dissector_table = register_dissector_table("gtp.hdr_ext", "GTP Header Extension", proto_gtp, FT_UINT16, BASE_DEC);
@@ -13411,8 +13552,10 @@ proto_register_gtp(void)
     session_table = wmem_map_new_autoreset(wmem_epan_scope(), wmem_file_scope(), g_direct_hash, g_direct_equal);
     session_imsi = wmem_map_new_autoreset(wmem_epan_scope(), wmem_file_scope(), g_direct_hash, g_direct_equal);
     frame_map = wmem_map_new_autoreset(wmem_epan_scope(), wmem_file_scope(), gtp_info_hash, gtp_info_equal);
-    frame_map_deint = wmem_map_new_autoreset(wmem_epan_scope(), wmem_file_scope(), gtp_info_hash, gtp_info_deint_equal);
+    rejected_frames = wmem_map_new_autoreset(wmem_epan_scope(), wmem_file_scope(), g_direct_hash, g_direct_equal);
+    frame_map_deint = wmem_map_new_autoreset(wmem_epan_scope(), wmem_file_scope(), gtp_info_deint_hash, gtp_info_deint_equal);
     teid_imsi = wmem_map_new_autoreset(wmem_epan_scope(), wmem_file_scope(), g_direct_hash, g_direct_equal);
+    fteid_imsi = wmem_map_new_autoreset(wmem_epan_scope(), wmem_file_scope(), gtp_info_hash, gtp_info_equal);
     register_init_routine(gtp_init);
     gtp_tap = register_tap("gtp");
     gtpv1_tap = register_tap("gtpv1");
@@ -13432,6 +13575,15 @@ proto_register_gtp(void)
  * all CGFs shall support the server port number.
  */
 
+static void
+gtp_register_ext_hdr(uint8_t type, dissector_t dissector)
+{
+    dissector_add_uint("gtp.hdr_ext", type,
+        create_dissector_handle_with_name_and_description(dissector, proto_gtp_ext_hdr,
+            NULL, val_to_str_const(type, next_extension_header_fieldvals, "Unknown")
+        ));
+}
+
 void
 proto_reg_handoff_gtp(void)
 {
@@ -13447,9 +13599,9 @@ proto_reg_handoff_gtp(void)
         radius_register_avp_dissector(VENDOR_THE3GPP, 12, dissect_radius_selection_mode);
 
         eth_handle           = find_dissector_add_dependency("eth_withoutfcs", proto_gtp);
-        ip_handle            = find_dissector_add_dependency("ip", proto_gtp);
-        ipv6_handle          = find_dissector_add_dependency("ipv6", proto_gtp);
-        ppp_handle           = find_dissector_add_dependency("ppp", proto_gtp);
+        /* ip_handle = */ find_dissector_add_dependency("ip", proto_gtp);
+        /* ipv6_handle = */ find_dissector_add_dependency("ipv6", proto_gtp);
+        /* ppp_handle = */ find_dissector_add_dependency("ppp", proto_gtp);
         sync_handle          = find_dissector_add_dependency("sync", proto_gtp);
         gtpcdr_handle        = find_dissector_add_dependency("gtpcdr", proto_gtp);
         sndcpxid_handle      = find_dissector_add_dependency("sndcpxid", proto_gtp);
@@ -13459,7 +13611,7 @@ proto_reg_handoff_gtp(void)
         pdcp_lte_handle      = find_dissector_add_dependency("pdcp-lte", proto_gtp);
         proto_pdcp_lte       = dissector_handle_get_protocol_index(pdcp_lte_handle);
 
-        bssap_pdu_type_table = find_dissector_table("bssap.pdu_type");
+        // bssap_pdu_type_table = find_dissector_table("bssap.pdu_type");
         /* AVP Code: 5 3GPP-GPRS Negotiated QoS profile */
         dissector_add_uint("diameter.3gpp", 5, create_dissector_handle(dissect_diameter_3gpp_qosprofile, proto_gtp));
         /* AVP Code: 903 MBMS-Service-Area */
@@ -13472,6 +13624,17 @@ proto_reg_handoff_gtp(void)
         // TPDU payload detection
         int eth_proto_id = dissector_handle_get_protocol_index(eth_handle);
         heur_dissector_add("gtp.tpdu", dissect_eth_heur, "Ethernet over GTP", "eth_gtp.tpdu", eth_proto_id, HEURISTIC_ENABLE);
+
+        gtp_register_ext_hdr(GTP_EXT_HDR_UDP_PORT, dissect_gtp_ext_hdr_udp_port);
+        gtp_register_ext_hdr(GTP_EXT_HDR_RAN_CONT, dissect_gtp_ext_hdr_ran_cont);
+        gtp_register_ext_hdr(GTP_EXT_HDR_LONG_PDCP_PDU_NUMBER, dissect_gtp_ext_hdr_long_pdcp_pdu);
+        gtp_register_ext_hdr(GTP_EXT_HDR_LONG_PDCP_PDU, dissect_gtp_ext_hdr_long_pdcp_pdu);
+        gtp_register_ext_hdr(GTP_EXT_HDR_XW_RAN_CONT, dissect_gtp_ext_hdr_xw_ran_cont);
+        gtp_register_ext_hdr(GTP_EXT_HDR_NR_RAN_CONT, dissect_gtp_ext_hdr_nr_ran_cont);
+        gtp_register_ext_hdr(GTP_EXT_HDR_PDU_SESSION_CONT, dissect_gtp_ext_hdr_pdu_session_cont);
+        gtp_register_ext_hdr(GTP_EXT_HDR_PDCP_SN, dissect_gtp_ext_hdr_pdcp_sn);
+        gtp_register_ext_hdr(GTP_EXT_HDR_SUSPEND_REQ, dissect_gtp_ext_hdr_suspend_req);
+        gtp_register_ext_hdr(GTP_EXT_HDR_SUSPEND_RESP, dissect_gtp_ext_hdr_suspend_resp);
 
         Initialized = true;
     } else {

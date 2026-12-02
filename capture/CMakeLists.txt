@@ -45,7 +45,7 @@ target_link_libraries(caputils
 		${WIN_IPHLPAPI_LIBRARY}
 )
 if(WIN32)
-	target_link_libraries(caputils PRIVATE ${GMODULE2_LIBRARIES})
+	target_link_libraries(caputils PRIVATE $<TARGET_NAME_IF_EXISTS:GLib2::GModule>)
 endif()
 
 set_target_properties(caputils PROPERTIES
@@ -58,6 +58,7 @@ endif()
 set(CAPCHILD_SRC
 	capture_ifinfo.c
 	capture_sync.c
+	sync_pipe_read.c
 	sync_pipe_write.c
 )
 

@@ -8,7 +8,7 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * References: 3GPP TS 38.473 V19.2.0 (2026-03)
+ * References: 3GPP TS 38.473 V19.4.0 (2026-09)
  */
 
 #include "config.h"
@@ -186,6 +186,9 @@ static int ett_f1ap_OndemandSIB1Config;
 static int ett_f1ap_SBFD_Frequency_Configuration;
 static int ett_f1ap_SSB_resource_config;
 static int ett_f1ap_sRS_Resource;
+static int ett_f1ap_CSI_RSResourceSetToReleaseList;
+static int ett_f1ap_CSI_IMResourceToReleaseList;
+static int ett_f1ap_CSI_IMResourceSetToReleaseList;
 #include "packet-f1ap-ett.c"
 
 enum{
@@ -553,6 +556,9 @@ typedef struct {
   uint32_t gdb_cu_ue_f1ap_id;
   e212_number_type_t number_type;
   struct f1ap_tap_t  *stats_tap;
+  proto_tree *top_tree;
+  proto_tree *rrc_tree;
+  tvbuff_t *rrc_tvb;
 } f1ap_private_data_t;
 
 typedef struct {
@@ -585,16 +591,26 @@ static int dissect_SuccessfulOutcomeValue(tvbuff_t *tvb, packet_info *pinfo, pro
 static int dissect_UnsuccessfulOutcomeValue(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *);
 
 
-static proto_tree *top_tree;
+static f1ap_private_data_t*
+f1ap_get_private_data(packet_info *pinfo)
+{
+  f1ap_private_data_t *f1ap_data = (f1ap_private_data_t*)p_get_proto_data(pinfo->pool, pinfo, proto_f1ap, 0);
+  if (!f1ap_data) {
+    f1ap_data = wmem_new0(pinfo->pool, f1ap_private_data_t);
+    f1ap_data->srb_id = -1;
+    f1ap_data->gdb_cu_ue_f1ap_id = 1;
+    p_add_proto_data(pinfo->pool, pinfo, proto_f1ap, 0, f1ap_data);
+  }
+  return f1ap_data;
+}
 
 static void set_message_label(asn1_ctx_t *actx, int type)
 {
   const char *label = val_to_str_ext_const(type, &mtype_names_ext, "Unknown");
   col_append_sep_str(actx->pinfo->cinfo, COL_INFO, NULL, label);
-  /* N.B. would like to be able to use actx->subTree.top_tree, but not easy to set.. */
-  proto_item_append_text(top_tree, " (%s)", label);
+  f1ap_private_data_t *priv_data = f1ap_get_private_data(actx->pinfo);
+  proto_item_append_text(priv_data->top_tree, " (%s)", label);
 }
-
 
 
 static void
@@ -621,32 +637,23 @@ f1ap_N6Jitter_fmt(char *s, uint32_t v)
   snprintf(s, ITEM_LABEL_LENGTH, "%.1fms (%d)", (float)v/2, (int32_t)v);
 }
 
-static f1ap_private_data_t*
-f1ap_get_private_data(packet_info *pinfo)
-{
-  f1ap_private_data_t *f1ap_data = (f1ap_private_data_t*)p_get_proto_data(wmem_file_scope(), pinfo, proto_f1ap, 0);
-  if (!f1ap_data) {
-    f1ap_data = wmem_new0(wmem_file_scope(), f1ap_private_data_t);
-    f1ap_data->srb_id = -1;
-    f1ap_data->gdb_cu_ue_f1ap_id = 1;
-    p_add_proto_data(wmem_file_scope(), pinfo, proto_f1ap, 0, f1ap_data);
-  }
-  return f1ap_data;
-}
-
 static void
 add_nr_pdcp_meta_data(packet_info *pinfo, uint8_t direction, uint8_t srb_id)
 {
   pdcp_nr_info *p_pdcp_nr_info;
 
-  /* Only need to set info once per session. */
-  if (get_pdcp_nr_proto_data(pinfo)) {
-      return;
-  }
-
   f1ap_private_data_t *f1ap_data = f1ap_get_private_data(pinfo);
 
-  p_pdcp_nr_info = wmem_new0(wmem_file_scope(), pdcp_nr_info);
+  /* Several F1AP PDUs can share one frame, each with its own UE and bearer.
+   * PDCP-NR reads the frame's single info struct, so reuse it and refill it
+   * for every PDU, on every pass. */
+  p_pdcp_nr_info = get_pdcp_nr_proto_data(pinfo);
+  if (p_pdcp_nr_info) {
+    memset(p_pdcp_nr_info, 0, sizeof(*p_pdcp_nr_info));
+  } else {
+    p_pdcp_nr_info = wmem_new0(wmem_file_scope(), pdcp_nr_info);
+    set_pdcp_nr_proto_data(pinfo, p_pdcp_nr_info);
+  }
   p_pdcp_nr_info->direction = direction;
   p_pdcp_nr_info->ueid = f1ap_data->gdb_cu_ue_f1ap_id;
   p_pdcp_nr_info->bearerType = Bearer_DCCH;
@@ -654,7 +661,6 @@ add_nr_pdcp_meta_data(packet_info *pinfo, uint8_t direction, uint8_t srb_id)
   p_pdcp_nr_info->plane = NR_SIGNALING_PLANE;
   p_pdcp_nr_info->seqnum_length = PDCP_NR_SN_LENGTH_12_BITS;
   p_pdcp_nr_info->maci_present = true;
-  set_pdcp_nr_proto_data(pinfo, p_pdcp_nr_info);
 }
 
 #include "packet-f1ap-fn.c"
@@ -730,7 +736,9 @@ f1ap_stats_tree_packet(stats_tree* st, packet_info* pinfo,
 static void set_stats_message_type(packet_info *pinfo, int type)
 {
     f1ap_private_data_t* priv_data = f1ap_get_private_data(pinfo);
-    priv_data->stats_tap->f1ap_mtype = type;
+    if (priv_data->stats_tap) {
+        priv_data->stats_tap->f1ap_mtype = type;
+    }
 }
 
 static int
@@ -752,13 +760,22 @@ dissect_f1ap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_
   f1ap_item = proto_tree_add_item(tree, proto_f1ap, tvb, 0, -1, ENC_NA);
   f1ap_tree = proto_item_add_subtree(f1ap_item, ett_f1ap);
 
-  /* Store top-level tree */
-  top_tree = f1ap_tree;
 
   /* Add stats tap to private struct */
   f1ap_private_data_t *priv_data = f1ap_get_private_data(pinfo);
   priv_data->stats_tap = f1ap_info;
 
+  /* The private data is shared by all F1AP PDUs of a frame, so do not
+   * carry per-PDU state over from a previous PDU. */
+  priv_data->rrc_tvb = NULL;
+  priv_data->rrc_tree = NULL;
+  priv_data->srb_id = -1;
+  priv_data->sib_type = 0;
+  priv_data->number_type = E212_NONE;
+  priv_data->obj_id = NULL;
+
+  /* Store top-level tree */
+  priv_data->top_tree = f1ap_tree;
 
   dissect_F1AP_PDU_PDU(tvb, pinfo, f1ap_tree, NULL);
 
@@ -988,6 +1005,9 @@ void proto_register_f1ap(void) {
     &ett_f1ap_SBFD_Frequency_Configuration,
     &ett_f1ap_SSB_resource_config,
     &ett_f1ap_sRS_Resource,
+    &ett_f1ap_CSI_RSResourceSetToReleaseList,
+    &ett_f1ap_CSI_IMResourceToReleaseList,
+    &ett_f1ap_CSI_IMResourceSetToReleaseList,
 #include "packet-f1ap-ettarr.c"
   };
 

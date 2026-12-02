@@ -39,30 +39,51 @@ static int lbtru_tap_handle = -1;
 
 static const address lbtru_null_address = ADDRESS_INIT_NONE;
 
+/*
+ * The transport conversation (source, none, sport, 0) and a client
+ * conversation (source, receiver, sport, rport) can be the same conversation
+ * (for example when an Exported PDU has no address or port tags), so both
+ * kinds of session tree live in one structure.
+ */
+typedef struct
+{
+    wmem_tree_t * transport_sessions;
+    wmem_tree_t * client_sessions;
+} lbtru_conv_data_t;
+
+static lbtru_conv_data_t * lbtru_conv_data_get(conversation_t * conv)
+{
+    lbtru_conv_data_t * conv_data;
+
+    conv_data = (lbtru_conv_data_t *) conversation_get_proto_data(conv, proto_lbtru);
+    if (conv_data == NULL)
+    {
+        conv_data = wmem_new(wmem_file_scope(), lbtru_conv_data_t);
+        conv_data->transport_sessions = wmem_tree_new(wmem_file_scope());
+        conv_data->client_sessions = wmem_tree_new(wmem_file_scope());
+        conversation_add_proto_data(conv, proto_lbtru, (void *) conv_data);
+    }
+    return conv_data;
+}
+
 static lbtru_transport_t * lbtru_transport_find(const address * source_address, uint16_t source_port, uint32_t session_id, uint32_t frame)
 {
     lbtru_transport_t * entry = NULL;
-    wmem_tree_t * session_tree = NULL;
+    lbtru_conv_data_t * conv_data = NULL;
     conversation_t * conv = NULL;
 
+    /*
+     * The conversation's setup and last frames are only extended by
+     * lbtru_transport_add() on the first pass; later passes must not
+     * change them.
+     */
     conv = find_conversation(frame, source_address, &lbtru_null_address, CONVERSATION_UDP, source_port, 0, 0);
     if (conv != NULL)
     {
-        if (frame != 0)
+        conv_data = (lbtru_conv_data_t *) conversation_get_proto_data(conv, proto_lbtru);
+        if (conv_data != NULL)
         {
-            if (conv->setup_frame == 0)
-            {
-                conv->setup_frame = frame;
-            }
-            if (frame > conv->last_frame)
-            {
-                conv->last_frame = frame;
-            }
-        }
-        session_tree = (wmem_tree_t *) conversation_get_proto_data(conv, proto_lbtru);
-        if (session_tree != NULL)
-        {
-            entry = (lbtru_transport_t *) wmem_tree_lookup32(session_tree, session_id);
+            entry = (lbtru_transport_t *) wmem_tree_lookup32(conv_data->transport_sessions, session_id);
         }
     }
     return (entry);
@@ -71,7 +92,7 @@ static lbtru_transport_t * lbtru_transport_find(const address * source_address, 
 lbtru_transport_t * lbtru_transport_add(const address * source_address, uint16_t source_port, uint32_t session_id, uint32_t frame)
 {
     lbtru_transport_t * entry = NULL;
-    wmem_tree_t * session_tree = NULL;
+    lbtru_conv_data_t * conv_data = NULL;
     conversation_t * conv = NULL;
 
     conv = find_conversation(frame, source_address, &lbtru_null_address, CONVERSATION_UDP, source_port, 0, 0);
@@ -90,13 +111,8 @@ lbtru_transport_t * lbtru_transport_add(const address * source_address, uint16_t
             conv->last_frame = frame;
         }
     }
-    session_tree = (wmem_tree_t *) conversation_get_proto_data(conv, proto_lbtru);
-    if (session_tree == NULL)
-    {
-        session_tree = wmem_tree_new(wmem_file_scope());
-        conversation_add_proto_data(conv, proto_lbtru, (void *)session_tree);
-    }
-    entry = (lbtru_transport_t *) wmem_tree_lookup32(session_tree, session_id);
+    conv_data = lbtru_conv_data_get(conv);
+    entry = (lbtru_transport_t *) wmem_tree_lookup32(conv_data->transport_sessions, session_id);
     if (entry != NULL)
     {
         return (entry);
@@ -108,7 +124,7 @@ lbtru_transport_t * lbtru_transport_add(const address * source_address, uint16_t
     entry->channel = lbm_channel_assign(LBM_CHANNEL_TRANSPORT_LBTRU);
     entry->next_client_id = 1;
     entry->client_list = wmem_list_new(wmem_file_scope());
-    wmem_tree_insert32(session_tree, session_id, (void *) entry);
+    wmem_tree_insert32(conv_data->transport_sessions, session_id, (void *) entry);
     return (entry);
 }
 
@@ -124,12 +140,12 @@ static lbtru_client_transport_t * lbtru_client_transport_find(lbtru_transport_t 
     client_conv = find_conversation(frame, &(transport->source_address), receiver_address, CONVERSATION_UDP, transport->source_port, receiver_port, 0);
     if (client_conv != NULL)
     {
-        wmem_tree_t * session_tree = NULL;
+        lbtru_conv_data_t * client_data = NULL;
 
-        session_tree = (wmem_tree_t *) conversation_get_proto_data(client_conv, proto_lbtru);
-        if (session_tree != NULL)
+        client_data = (lbtru_conv_data_t *) conversation_get_proto_data(client_conv, proto_lbtru);
+        if (client_data != NULL)
         {
-            entry = (lbtru_client_transport_t *) wmem_tree_lookup32(session_tree, transport->session_id);
+            entry = (lbtru_client_transport_t *) wmem_tree_lookup32(client_data->client_sessions, transport->session_id);
         }
     }
     return (entry);
@@ -139,7 +155,7 @@ static lbtru_client_transport_t * lbtru_client_transport_add(lbtru_transport_t *
 {
     lbtru_client_transport_t * entry = NULL;
     conversation_t * client_conv = NULL;
-    wmem_tree_t * session_tree = NULL;
+    lbtru_conv_data_t * client_data = NULL;
 
     if (transport == NULL)
     {
@@ -174,19 +190,9 @@ static lbtru_client_transport_t * lbtru_client_transport_add(lbtru_transport_t *
     if (client_conv == NULL)
     {
         client_conv = conversation_new(frame, &(transport->source_address), receiver_address, CONVERSATION_UDP, transport->source_port, receiver_port, 0);
-        session_tree = wmem_tree_new(wmem_file_scope());
-        conversation_add_proto_data(client_conv, proto_lbtru, (void *) session_tree);
     }
-    else
-    {
-        session_tree = (wmem_tree_t *) conversation_get_proto_data(client_conv, proto_lbtru);
-        if (session_tree == NULL)
-        {
-            session_tree = wmem_tree_new(wmem_file_scope());
-            conversation_add_proto_data(client_conv, proto_lbtru, (void *) session_tree);
-        }
-    }
-    wmem_tree_insert32(session_tree, transport->session_id, (void *) entry);
+    client_data = lbtru_conv_data_get(client_conv);
+    wmem_tree_insert32(client_data->client_sessions, transport->session_id, (void *) entry);
 
     /* Add this client to the transport. */
     wmem_list_append(transport->client_list, (void *) entry);
@@ -405,10 +411,10 @@ static char * lbtru_transport_source_string_format(wmem_allocator_t *scope, cons
     return (bufptr);
 }
 
-char * lbtru_transport_source_string(const address * source_address, uint16_t source_port, uint32_t session_id)
+char * lbtru_transport_source_string(wmem_allocator_t * pool, const address * source_address, uint16_t source_port, uint32_t session_id)
 {
-    /* Returns a file-scoped string. */
-    return lbtru_transport_source_string_format(wmem_file_scope(), source_address, source_port, session_id);
+    /* Returns a string allocated from pool. */
+    return lbtru_transport_source_string_format(pool, source_address, source_port, session_id);
 }
 
 static char * lbtru_transport_source_string_transport(wmem_allocator_t *scope, lbtru_transport_t * transport)
@@ -1068,7 +1074,10 @@ typedef struct
     proto_tree * tree;
     tvbuff_t * tvb;
     uint32_t current_frame;
+    unsigned listed;
 } lbtru_sqn_frame_list_callback_data_t;
+
+#define LBTRU_SQN_FRAME_LIST_MAX 100
 
 static bool dissect_lbtru_sqn_frame_list_callback(const void *key _U_, void * frame, void * user_data)
 {
@@ -1078,6 +1087,13 @@ static bool dissect_lbtru_sqn_frame_list_callback(const void *key _U_, void * fr
 
     if (sqn_frame->frame != cb_data->current_frame)
     {
+        if (cb_data->listed >= LBTRU_SQN_FRAME_LIST_MAX)
+        {
+            transport_item = proto_tree_add_uint_format_value(cb_data->tree, hf_lbtru_analysis_sqn_frame, cb_data->tvb, 0, 0, sqn_frame->frame, "%" PRIu32 " (list truncated)", sqn_frame->frame);
+            proto_item_set_generated(transport_item);
+            return true;
+        }
+        cb_data->listed++;
         if (sqn_frame->retransmission)
         {
             transport_item = proto_tree_add_uint_format_value(cb_data->tree, hf_lbtru_analysis_sqn_frame, cb_data->tvb, 0, 0, sqn_frame->frame, "%" PRIu32 " (RX)", sqn_frame->frame);
@@ -1275,6 +1291,8 @@ static int dissect_lbtru(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree,
         case LBTRU_PACKET_TYPE_RST:
             ei_item = proto_tree_add_item(header_tree, hf_lbtru_hdr_reason, tvb, O_LBTRU_HDR_T_FLAGS_OR_RES, L_LBTRU_HDR_T_FLAGS_OR_RES, ENC_BIG_ENDIAN);
             expert_add_info_format(pinfo, ei_item, &ei_lbtru_analysis_rst, "RST %s", val_to_str(pinfo->pool, flags_or_res, lbtru_rst_reason, "Unknown (0x%04x)"));
+            total_dissected_len += L_LBTRU_HDR_T_FLAGS_OR_RES;
+            ofs += L_LBTRU_HDR_T_FLAGS_OR_RES;
             break;
         default:
             break;
@@ -1351,8 +1369,7 @@ static int dissect_lbtru(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree,
                     return (total_dissected_len);
                 }
                 proto_tree_add_bitmask(opt_tree, tvb, ofs + O_LBTRU_BASIC_OPT_T_RES, hf_lbtru_opt_sid_flags, ett_lbtru_opt_sid_flags, sid_flags, ENC_BIG_ENDIAN);
-                proto_tree_add_item(opt_tree, hf_lbtru_opt_sid_session_id, tvb, ofs + L_LBTRU_BASIC_OPT_T + O_LBTRU_SID_OPT_T_SESSION_ID, L_LBTRU_SID_OPT_T_SESSION_ID, ENC_BIG_ENDIAN);
-                session_id = tvb_get_ntohl(tvb, ofs + L_LBTRU_BASIC_OPT_T + O_LBTRU_SID_OPT_T_SESSION_ID);
+                proto_tree_add_item_ret_uint(opt_tree, hf_lbtru_opt_sid_session_id, tvb, ofs + L_LBTRU_BASIC_OPT_T + O_LBTRU_SID_OPT_T_SESSION_ID, L_LBTRU_SID_OPT_T_SESSION_ID, ENC_BIG_ENDIAN, &session_id);
                 break;
             case LBTRU_NHDR_CID:
                 fld_item = proto_tree_add_item(lbtru_tree, hf_lbtru_opt_cid, tvb, ofs, L_LBTRU_BASIC_OPT_T + L_LBTRU_CID_OPT_T, ENC_NA);
@@ -1369,7 +1386,7 @@ static int dissect_lbtru(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree,
                 break;
             default:
                 expert_add_info_format(pinfo, next_hdr_item, &ei_lbtru_analysis_unknown_header, "Unrecognized header 0x%02x", next_hdr);
-                fld_item = proto_tree_add_item(lbtru_tree, hf_lbtru_opt_unknown, tvb, ofs, L_LBTRU_BASIC_OPT_T + L_LBTRU_CID_OPT_T, ENC_NA);
+                fld_item = proto_tree_add_item(lbtru_tree, hf_lbtru_opt_unknown, tvb, ofs, hdrlen, ENC_NA);
                 opt_tree = proto_item_add_subtree(fld_item, ett_lbtru_opt);
                 next_hdr_item = proto_tree_add_item(opt_tree, hf_lbtru_opt_unknown_next_hdr, tvb, ofs + O_LBTRU_BASIC_OPT_T_NEXT_HDR, L_LBTRU_BASIC_OPT_T_NEXT_HDR, ENC_BIG_ENDIAN);
                 hdr_length_item = proto_tree_add_item(opt_tree, hf_lbtru_opt_unknown_hdr_len, tvb, ofs + O_LBTRU_BASIC_OPT_T_HDR_LEN, L_LBTRU_BASIC_OPT_T_HDR_LEN, ENC_BIG_ENDIAN);
@@ -1490,6 +1507,7 @@ static int dissect_lbtru(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree,
                                 cb_data.tree = frame_tree;
                                 cb_data.tvb = tvb;
                                 cb_data.current_frame = pinfo->num;
+                                cb_data.listed = 0;
                                 wmem_tree_foreach(sqn->frame, dissect_lbtru_sqn_frame_list_callback, (void *) &cb_data);
                             }
                         }
@@ -1545,6 +1563,7 @@ static int dissect_lbtru(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree,
                                 cb_data.tree = frame_tree;
                                 cb_data.tvb = tvb;
                                 cb_data.current_frame = pinfo->num;
+                                cb_data.listed = 0;
                                 wmem_tree_foreach(sqn->frame, dissect_lbtru_sqn_frame_list_callback, (void *) &cb_data);
                             }
                         }

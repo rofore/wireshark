@@ -180,19 +180,21 @@ typedef struct {
 } iseries_t;
 
 static bool iseries_read (wtap * wth, wtap_rec *rec,
-                              int *err, char ** err_info, int64_t *data_offset);
+                          int *err, char ** err_info, int64_t *data_offset);
 static bool iseries_seek_read (wtap * wth, int64_t seek_off,
-                                   wtap_rec *rec,
-                                   int *err, char ** err_info);
-static bool iseries_check_file_type (wtap * wth, int *err, char **err_info,
-                                         int format);
+                               wtap_rec *rec,
+                               int *err, char ** err_info);
+WS_WARN_UNUSED static bool iseries_check_file_type (wtap * wth, int *err,
+                                                    char **err_info,
+                                                    int format);
 static int64_t iseries_seek_next_packet (wtap * wth, int *err, char **err_info);
-static bool iseries_parse_packet (wtap * wth, FILE_T fh,
-                                      wtap_rec *rec,
-                                      int *err, char ** err_info);
+WS_WARN_UNUSED static bool iseries_parse_packet (wtap * wth, FILE_T fh,
+                                                 wtap_rec *rec,
+                                                 int *err, char ** err_info);
 static int iseries_UNICODE_to_ASCII (uint8_t * buf, unsigned bytes);
-static bool iseries_parse_hex_string (const char * ascii, uint8_t * buf,
-                                          size_t len);
+WS_WARN_UNUSED static bool iseries_parse_hex_string (const char * ascii,
+                                                     uint8_t * buf,
+                                                     size_t len);
 
 static int iseries_file_type_subtype = -1;
 static int iseries_unicode_file_type_subtype = -1;
@@ -200,8 +202,9 @@ static int iseries_unicode_file_type_subtype = -1;
 void register_iseries(void);
 
 /*
- * XXX - it would probably be cleaner to use a UCS-2 flavor of file_gets(),
- * rather than file_gets(), if we're reading a UCS-2 file.
+ * XXX - it would probably be cleaner to use a UCS-2 flavor of
+ * wtap_read_line_or_eof(), rather than wtap_read_line_or_eof(),
+ * if we're reading a UCS-2 file.
  */
 wtap_open_return_val
 iseries_open (wtap * wth, int *err, char ** err_info)
@@ -344,10 +347,12 @@ iseries_check_file_type (wtap * wth, int *err, char **err_info, int format)
   for (line = 0; line < ISERIES_HDR_LINES_TO_CHECK; line++)
     {
       memset(buf, 0x0, sizeof(buf));
-      if (file_gets (buf, ISERIES_LINE_LENGTH, wth->fh) == NULL)
+      if (!wtap_read_line_or_eof (wth->fh, buf, ISERIES_LINE_LENGTH, NULL, err, err_info))
         {
-          /* EOF or error. */
-          *err = file_error (wth->fh, err_info);
+          /*
+           * EOF or error; treat a short read error the same way we treat
+           * an EOF.
+           */
           if (*err == WTAP_ERR_SHORT_READ)
             *err = 0;
           break;
@@ -435,10 +440,9 @@ iseries_seek_next_packet (wtap * wth, int *err, char **err_info)
 
   for (line = 0; line < ISERIES_MAX_TRACE_LEN; line++)
     {
-      if (file_gets (buf, ISERIES_LINE_LENGTH, wth->fh) == NULL)
+      if (!wtap_read_line_or_eof (wth->fh, buf, ISERIES_LINE_LENGTH, NULL, err, err_info))
         {
           /* EOF or error. */
-          *err = file_error (wth->fh, err_info);
           return -1;
         }
       /* Convert UNICODE to ASCII if required and determine    */
@@ -626,9 +630,8 @@ iseries_parse_packet (wtap * wth, FILE_T fh, wtap_rec *rec,
   isValid = false;
   for (line = 1; line < ISERIES_PKT_LINES_TO_CHECK; line++)
     {
-      if (file_gets (data, ISERIES_LINE_LENGTH, fh) == NULL)
+      if (!wtap_read_line_or_eof (fh, data, ISERIES_LINE_LENGTH, NULL, err, err_info))
         {
-          *err = file_error (fh, err_info);
           return false;
         }
       /* Convert UNICODE data to ASCII */
@@ -830,9 +833,8 @@ iseries_parse_packet (wtap * wth, FILE_T fh, wtap_rec *rec,
     {
       pktline++;
       /* Read the next line */
-      if (file_gets (data, ISERIES_LINE_LENGTH, fh) == NULL)
+      if (!wtap_read_line_or_eof (fh, data, ISERIES_LINE_LENGTH, NULL, err, err_info))
         {
-          *err = file_error (fh, err_info);
           if (*err == 0)
             {
               /* Hit the EOF without an error */
@@ -974,7 +976,15 @@ iseries_parse_packet (wtap * wth, FILE_T fh, wtap_rec *rec,
   /* Make sure we have enough room for the packet. */
   ws_buffer_assure_space (&rec->data, rec->rec_header.packet_header.caplen);
   /* Convert ascii data to binary and return in the frame buffer */
-  iseries_parse_hex_string (ascii_buf, ws_buffer_start_ptr (&rec->data), ascii_offset);
+  if (!iseries_parse_hex_string (ascii_buf, ws_buffer_start_ptr (&rec->data), ascii_offset))
+    {
+      /* The Ethernet header fields are read with sscanf() and not checked
+       * for hex digits, unlike everything added with append_hex_digits(),
+       * so if this fails it must be in the header. */
+      *err = WTAP_ERR_BAD_FILE;
+      *err_info = g_strdup ("iseries: packet header isn't valid hex");
+      goto errxit;
+    }
   ws_buffer_increase_length(&rec->data, rec->rec_header.packet_header.caplen);
 
   /* free buffer allocs and return */

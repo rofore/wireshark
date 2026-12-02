@@ -82,12 +82,15 @@ struct _output_fields {
     char          aggregator;
     GPtrArray    *fields;
     GPtrArray    *field_dfilters;
+    header_field_info **field_hfinfos; /* NULL entry for a complex expression */
     GHashTable   *field_indicies;
     GPtrArray   **field_values;
     wmem_map_t   *protocolfilter;
     char          quote;
     bool          escape;
+    bool          escape_formulas;
     bool          includes_col_fields;
+    char         *split_by;       /* protocol abbreviation to split rows on */
 };
 
 static char *get_field_hex_value(GSList *src_list, field_info *fi);
@@ -109,7 +112,7 @@ static void write_specified_fields(fields_format format,
                                    FILE *fh,
                                    json_dumper *dumper);
 static void print_escaped_xml(FILE *fh, const char *unescaped_string);
-static void print_escaped_csv(FILE *fh, const char *unescaped_string, char delimiter, char quote_char, bool escape_wsp);
+static void append_escaped_csv(wmem_strbuf_t *buf, const char *unescaped_string, char delimiter, char quote_char, bool escape_wsp, bool escape_formulas);
 
 typedef void (*proto_node_value_writer)(proto_node *, write_json_data *);
 static void write_json_index(json_dumper *dumper, epan_dissect_t *edt);
@@ -720,11 +723,11 @@ proto_tree_write_node_pdml(proto_node *node, void *data)
 }
 
 json_dumper
-write_json_preamble(FILE *fh)
+write_json_preamble(FILE *fh, bool compact)
 {
     json_dumper dumper = {
         .output_file = fh,
-        .flags = JSON_DUMPER_FLAGS_PRETTY_PRINT
+        .flags = compact ? 0 : JSON_DUMPER_FLAGS_PRETTY_PRINT
     };
     json_dumper_begin_array(&dumper);
     return dumper;
@@ -791,7 +794,7 @@ write_json_proto_tree(output_fields_t* fields,
         data.cached_src = edt->pi.data_src ?
             (struct data_source *)edt->pi.data_src->data : NULL;
         data.cached_src_idx = 0;
-        data.grouping_table = g_hash_table_new(g_direct_hash, g_direct_equal);
+        data.grouping_table = g_hash_table_new(g_str_hash, g_str_equal);
 
         write_json_proto_node_children(edt->tree, &data);
         g_hash_table_destroy(data.grouping_table);
@@ -1215,7 +1218,7 @@ proto_node_group_children_by_json_key(proto_node *node)
      * hashmap.
      */
     GSList *same_key_nodes_list = NULL;
-    GHashTable *lookup_by_json_key = g_hash_table_new(g_direct_hash, g_direct_equal);
+    GHashTable *lookup_by_json_key = g_hash_table_new(g_str_hash, g_str_equal);
     proto_node *current_child = node->first_child;
 
     /**
@@ -1699,6 +1702,25 @@ write_psml_finale(FILE *fh)
     fputs("</psml>\n", fh);
 }
 
+/*
+ * Field and column values come from the capture file, so a crafted packet can
+ * put a spreadsheet formula such as "=HYPERLINK(...)" into an exported CSV
+ * cell. CSV syntax escaping does not help, because spreadsheets evaluate
+ * quoted cells as formulas too; the value itself has to change. Prefix it
+ * with an apostrophe, which spreadsheets read as "treat this cell as text"
+ * and strip on display.
+ *
+ * Returns a newly allocated string that the caller must g_free(), or NULL if
+ * the value needs no neutralization.
+ */
+static char *csv_escape_formula(const char *str)
+{
+    if (!ws_csv_value_is_formula(str))
+        return NULL;
+
+    return ws_strdup_printf("'%s", str);
+}
+
 static char *csv_massage_str(const char *source, const char *exceptions)
 {
     char *csv_str;
@@ -1721,9 +1743,14 @@ static char *csv_massage_str(const char *source, const char *exceptions)
     return csv_str;
 }
 
-static void csv_write_str(const char *str, char sep, FILE *fh, bool print_separator)
+static void csv_write_str(const char *str, char sep, FILE *fh, bool print_separator, bool escape_formulas)
 {
     char *csv_str;
+    char *formula_str = NULL;
+
+    if (escape_formulas && (formula_str = csv_escape_formula(str)) != NULL) {
+        str = formula_str;
+    }
 
     /* Do not escape the UTF-8 right arrow character */
     csv_str = csv_massage_str(str, UTF8_RIGHTWARDS_ARROW);
@@ -1733,10 +1760,44 @@ static void csv_write_str(const char *str, char sep, FILE *fh, bool print_separa
         fprintf(fh, "\"%s\"", csv_str);
     }
     g_free(csv_str);
+    g_free(formula_str);
+}
+
+static void csv_write_str_utf8(const char *str, char sep, FILE *fh, bool print_separator, bool escape_wsp, bool escape_formulas)
+{
+    char *csv_str;
+    char *formula_str = NULL;
+
+    if (escape_formulas && (formula_str = csv_escape_formula(str)) != NULL) {
+        str = formula_str;
+    }
+
+    csv_str = ws_escape_csv(NULL, str, true, '\"', true, escape_wsp);
+    g_free(formula_str);
+    if (print_separator) {
+        fprintf(fh, "%c%s", sep, csv_str);
+    } else {
+        fprintf(fh, "%s", csv_str);
+    }
+    g_free(csv_str);
 }
 
 void
 write_csv_column_titles(column_info *cinfo, FILE *fh)
+{
+    print_args_csv_t csv_args = {0};
+    write_csv_column_titles_with_args(cinfo, fh, csv_args);
+}
+
+void
+write_csv_columns(epan_dissect_t *edt, FILE *fh)
+{
+    print_args_csv_t csv_args = {0};
+    write_csv_columns_with_args(edt, fh, csv_args);
+}
+
+void
+write_csv_column_titles_with_args(column_info *cinfo, FILE *fh, print_args_csv_t csv_args)
 {
     unsigned i;
     bool print_separator = false;
@@ -1745,7 +1806,13 @@ write_csv_column_titles(column_info *cinfo, FILE *fh)
     for (i = 0; i < cinfo->num_cols; i++) {
         if (!get_column_visible(i))
             continue;
-        csv_write_str(cinfo->columns[i].col_title, ',', fh, print_separator);
+        /* Column titles are configured by the user rather than taken from the
+         * capture file, so they don't need formula neutralization. */
+        if (csv_args.print_utf8) {
+            csv_write_str_utf8(cinfo->columns[i].col_title, ',', fh, print_separator, csv_args.escape_wsp, false);
+        } else {
+            csv_write_str(cinfo->columns[i].col_title, ',', fh, print_separator, false);
+        }
         print_separator = true;
     }
     if (print_separator) { // Only add line break if anything was output
@@ -1754,7 +1821,7 @@ write_csv_column_titles(column_info *cinfo, FILE *fh)
 }
 
 void
-write_csv_columns(epan_dissect_t *edt, FILE *fh)
+write_csv_columns_with_args(epan_dissect_t *edt, FILE *fh, print_args_csv_t csv_args)
 {
     unsigned i;
     bool print_separator = false;
@@ -1763,7 +1830,11 @@ write_csv_columns(epan_dissect_t *edt, FILE *fh)
     for (i = 0; i < edt->pi.cinfo->num_cols; i++) {
         if (!get_column_visible(i))
             continue;
-        csv_write_str(get_column_text(edt->pi.cinfo, i), ',', fh, print_separator);
+        if (csv_args.print_utf8) {
+            csv_write_str_utf8(get_column_text(edt->pi.cinfo, i), ',', fh, print_separator, csv_args.escape_wsp, csv_args.escape_formulas);
+        } else {
+            csv_write_str(get_column_text(edt->pi.cinfo, i), ',', fh, print_separator, csv_args.escape_formulas);
+        }
         print_separator = true;
     }
     if (print_separator) { // Only add line break if anything was output
@@ -1772,18 +1843,41 @@ write_csv_columns(epan_dissect_t *edt, FILE *fh)
 }
 
 void
-write_carrays_hex_data(uint32_t num, FILE *fh, epan_dissect_t *edt)
+write_carrays_preamble(FILE *fh _U_, GPtrArray *index, print_args_carrays_t args)
+{
+    if (args.print_index) {
+        if (args.print_secondary_data_sources) {
+            g_ptr_array_add(index, g_strdup("static struct { \n"
+                "    unsigned frame_num;\n"
+                "    unsigned data_src_num;\n"
+                "    unsigned data_size;\n"
+                "    const unsigned char *data;\n"
+                "    const char *data_src_name;\n"
+                "} data_source_list[] = {\n"));
+        } else {
+            g_ptr_array_add(index, g_strdup("static struct { \n"
+                "    unsigned frame_num;\n"
+                "    unsigned data_size;\n"
+                "    const unsigned char *data;\n"
+                "} frame_list[] = {\n"));
+        }
+    }
+}
+
+void
+write_carrays_hex_data_with_args(uint32_t num, FILE *fh, epan_dissect_t *edt, GPtrArray *index, print_args_carrays_t args)
 {
     uint32_t      i = 0, src_num = 0;
     GSList       *src_le;
     tvbuff_t     *tvb;
     char         *description;
+    char         *pkt_name;
     const unsigned char *cp;
     unsigned      length;
     char          ascii[9];
     struct data_source *src;
 
-    for (src_le = edt->pi.data_src; src_le != NULL; src_le = src_le->next) {
+    for (src_le = edt->pi.data_src; src_le != NULL; src_le = args.print_secondary_data_sources ? src_le->next : NULL) {
         memset(ascii, 0, sizeof(ascii));
         src = (struct data_source *)src_le->data;
         tvb = get_data_source_tvb(src);
@@ -1793,18 +1887,28 @@ write_carrays_hex_data(uint32_t num, FILE *fh, epan_dissect_t *edt)
 
         cp = tvb_get_ptr(tvb, 0, length);
 
+        // This cannot return NULL with non-NULL src
         description = get_data_source_description(src);
-        if (description) {
-            fprintf(fh, "// %s\n", description);
-            wmem_free(NULL, description);
-        }
+        fprintf(fh, "// %s\n", description);
         if (src_num) {
-            fprintf(fh, "static const unsigned char pkt%u_%u[%u] = {\n",
-                    num, src_num, length);
+            pkt_name = ws_strdup_printf("pkt%u_%u", num, src_num);
         } else {
-            fprintf(fh, "static const unsigned char pkt%u[%u] = {\n",
-                    num, length);
+            pkt_name = ws_strdup_printf("pkt%u", num);
         }
+
+        fprintf(fh, "static const unsigned char %s[%u] = {\n", pkt_name, length);
+        if (index && args.print_index) {
+            if (args.print_secondary_data_sources) {
+                g_ptr_array_add(index, ws_strdup_printf("    { %u, %u, %4u, %s, \"%s\" },\n",
+                                                        num, src_num, length, pkt_name,
+                                                        get_data_source_name(src)));
+            } else {
+                g_ptr_array_add(index, ws_strdup_printf("    { %u, %4u, %s },\n",
+                                                        num, length, pkt_name));
+            }
+        }
+        wmem_free(NULL, pkt_name);
+        wmem_free(NULL, description);
         src_num++;
 
         for (i = 0; i < length; i++) {
@@ -1829,6 +1933,30 @@ write_carrays_hex_data(uint32_t num, FILE *fh, epan_dissect_t *edt)
             } else {
                 fprintf(fh, ", ");
             }
+        }
+    }
+}
+
+void
+write_carrays_hex_data(uint32_t num, FILE *fh, epan_dissect_t *edt)
+{
+    print_args_carrays_t args = {.print_secondary_data_sources = true};
+    write_carrays_hex_data_with_args(num, fh, edt, NULL, args);
+}
+
+void
+write_carrays_finale(FILE *fh, GPtrArray *index, print_args_carrays_t args)
+{
+    if (args.print_index) {
+        for (unsigned dsnum = 0; dsnum < index->len; dsnum++) {
+            fprintf(fh, "%s", (char*)g_ptr_array_index(index, dsnum));
+        }
+        /* Using 0L instead of NULL just to avoid any dependency on
+         * standard headers or versions of C/C++, but probably overkill. */
+        if (args.print_secondary_data_sources) {
+            fputs("    { 0, 0, 0, 0L, 0L },\n};\n", fh);
+        } else {
+            fputs("    { 0, 0, 0L },\n};\n", fh);
         }
     }
 }
@@ -1974,10 +2102,16 @@ print_escaped_xml(FILE *fh, const char *unescaped_string)
 }
 
 static void
-print_escaped_csv(FILE *fh, const char *unescaped_string, char delimiter, char quote_char, bool escape_wsp)
+append_escaped_csv(wmem_strbuf_t *buf, const char *unescaped_string, char delimiter, char quote_char, bool escape_wsp, bool escape_formulas)
 {
-    if (fh == NULL || unescaped_string == NULL) {
+    char *formula_string = NULL;
+
+    if (buf == NULL || unescaped_string == NULL) {
         return;
+    }
+
+    if (escape_formulas && (formula_string = csv_escape_formula(unescaped_string)) != NULL) {
+        unescaped_string = formula_string;
     }
 
     /* XXX: What about the field aggregator? Should that be escaped?
@@ -1993,8 +2127,9 @@ print_escaped_csv(FILE *fh, const char *unescaped_string, char delimiter, char q
     } else {
         escaped_string = ws_escape_csv(NULL, unescaped_string, true, quote_char, true, escape_wsp);
     }
-    fputs(escaped_string, fh);
+    wmem_strbuf_append(buf, escaped_string);
     wmem_free(NULL, escaped_string);
+    g_free(formula_string);
 }
 
 static void
@@ -2007,7 +2142,7 @@ pdml_write_field_hex_value(write_pdml_data *pdata, field_info *fi)
         return;
 
     if (fi->length > (unsigned)tvb_captured_length_remaining(fi->ds_tvb, fi->start)) {
-        fprintf(pdata->fh, "field length invalid!");
+        fprintf(pdata->fh, "field length invalid.");
         return;
     }
 
@@ -2084,7 +2219,7 @@ json_write_field_hex_value(write_json_data *pdata, field_info *fi)
     }
 
     if (fi->length > (unsigned)tvb_captured_length_remaining(fi->ds_tvb, fi->start)) {
-        json_dumper_value_string_noesc(pdata->dumper, "field length invalid!", 21);
+        json_dumper_value_string_noesc(pdata->dumper, "field length invalid.", 21);
         return;
     }
 
@@ -2213,6 +2348,8 @@ void output_fields_free(output_fields_t* fields)
             g_ptr_array_unref(fields->field_dfilters);
         }
 
+        g_free(fields->field_hfinfos);
+
         if (NULL != fields->field_values) {
             g_free(fields->field_values);
         }
@@ -2224,6 +2361,7 @@ void output_fields_free(output_fields_t* fields)
         g_ptr_array_free(fields->fields, true);
     }
 
+    g_free(fields->split_by);
     g_free(fields);
 }
 
@@ -2437,6 +2575,24 @@ bool output_fields_set_option(output_fields_t *info, char *option)
         }
         return true;
     }
+    else if (0 == strcmp(option_name, "escape_formulas")) {
+        switch (*option_value) {
+        case 'n':
+            info->escape_formulas = false;
+            break;
+        case 'y':
+            info->escape_formulas = true;
+            break;
+        default:
+            return false;
+        }
+        return true;
+    }
+    else if (0 == strcmp(option_name, "split")) {
+        g_free(info->split_by);
+        info->split_by = g_strdup(option_value);
+        return true;
+    }
 
     return false;
 }
@@ -2450,6 +2606,8 @@ void output_fields_list_options(FILE *fh)
     fputs("occurrence=f|l|a  Select the occurrence of a field to use;\n     \"f\" = first, \"l\" = last, \"a\" = all (def: a: all)\n", fh);
     fputs("aggregator=,|/s|<character>   Set the aggregator to use;\n     \",\" = comma, \"/s\" = space (def: ,: comma)\n", fh);
     fputs("quote=d|s|n   Print either d: double-quotes, s: single quotes or \n     n: no quotes around field values (def: n: none)\n", fh);
+    fputs("escape_formulas=y|n   Prefix values that a spreadsheet would evaluate as a\n     formula ('=', '+', '-', '@') with an apostrophe (def: N: no)\n", fh);
+    fputs("split=<proto>   Split output into one row per message instance of <proto>\n     (e.g., split=diameter)\n", fh);
 }
 
 bool output_fields_has_cols(output_fields_t* fields)
@@ -2459,15 +2617,8 @@ bool output_fields_has_cols(output_fields_t* fields)
 }
 
 static void
-output_field_prime_edt(void *data, void *user_data)
+output_field_prime_edt(header_field_info *hfinfo, epan_dissect_t *edt)
 {
-    char *field = (char *)data;
-    epan_dissect_t *edt = (epan_dissect_t*)user_data;
-
-    /* Find a hf. Note in tshark we already converted the protocol from
-     * its alias, if any.
-     */
-    header_field_info *hfinfo = proto_registrar_get_byname(field);
     if (hfinfo) {
         /* Rewind to the first hf of that name. */
         while (hfinfo->same_name_prev_id != -1) {
@@ -2504,23 +2655,33 @@ dfilter_free_cb(void *data)
 void output_fields_prime_edt(epan_dissect_t *edt, output_fields_t* fields)
 {
     if (fields->fields != NULL) {
-        g_ptr_array_foreach(fields->fields, output_field_prime_edt, edt);
-
         if (fields->field_dfilters == NULL) {
             fields->field_dfilters = g_ptr_array_new_full(fields->fields->len, dfilter_free_cb);
+            fields->field_hfinfos = g_new0(header_field_info *, fields->fields->len);
 
             for (size_t i = 0; i < fields->fields->len; ++i) {
                 char *field = (char *)g_ptr_array_index(fields->fields, i);
                 dfilter_t *dfilter = NULL;
 
+                /* Find a hf. Note in tshark we already converted the
+                 * protocol from its alias, if any. Look it up once here,
+                 * not for every packet: the lookup hashes the name, and
+                 * with many fields that can cost more than the dissection.
+                 */
+                fields->field_hfinfos[i] = proto_registrar_get_byname(field);
+
                 /* For now, we only compile a filter for complex expressions.
                  * If it's just a field name, use the previous method.
                  */
-                if (!proto_registrar_get_byname(field)) {
+                if (!fields->field_hfinfos[i]) {
                     dfilter_compile_full(field, &dfilter, NULL, DF_EXPAND_MACROS|DF_OPTIMIZE|DF_RETURN_VALUES, __func__);
                 }
                 g_ptr_array_add(fields->field_dfilters, dfilter);
             }
+        }
+
+        for (size_t i = 0; i < fields->fields->len; ++i) {
+            output_field_prime_edt(fields->field_hfinfos[i], edt);
         }
 
         g_ptr_array_foreach(fields->field_dfilters, output_field_dfilter_prime_edt, edt);
@@ -2636,6 +2797,174 @@ static void proto_tree_get_node_field_values(proto_node *node, void *data)
     }
 }
 
+/* --- Message-instance split mode --- */
+
+typedef struct {
+    output_fields_t *fields;
+    epan_dissect_t  *edt;
+    const char      *split_proto;    /* protocol abbreviation to split on */
+    GPtrArray       *instance_nodes; /* array of proto_node* for each message instance */
+    /* Per-instance field values: array of (GPtrArray **), each entry is
+     * an array[num_fields] of GPtrArray* (same layout as fields->field_values) */
+    GPtrArray       *instance_values;
+    GPtrArray      **global_values;  /* values for fields not under any split instance */
+    unsigned         num_fields;
+} split_field_data_t;
+
+/* Find the nearest ancestor node that is one of the split instance nodes */
+static int find_split_instance_index(proto_node *node, split_field_data_t *sdata)
+{
+    for (proto_node *p = node->parent; p != NULL; p = p->parent) {
+        for (unsigned k = 0; k < sdata->instance_nodes->len; k++) {
+            if (g_ptr_array_index(sdata->instance_nodes, k) == p) {
+                return (int)k;
+            }
+        }
+    }
+    return -1;  /* not under any split instance */
+}
+
+/* Collect split protocol instance nodes by iterating the tree */
+static void find_split_protocol_nodes(proto_node *node, const char *split_proto, GPtrArray *instances)
+{
+    GPtrArray *stack = g_ptr_array_new();
+    g_ptr_array_add(stack, node);
+
+    while (stack->len > 0) {
+        proto_node *cur = (proto_node *)g_ptr_array_index(stack, stack->len - 1);
+        g_ptr_array_set_size(stack, stack->len - 1);
+
+        for (proto_node *child = cur->first_child; child != NULL; child = child->next) {
+            if (child->hfinfo && child->hfinfo->type == FT_PROTOCOL &&
+                strcmp(child->hfinfo->abbrev, split_proto) == 0) {
+                g_ptr_array_add(instances, child);
+            } else {
+                g_ptr_array_add(stack, child);
+            }
+        }
+    }
+    g_ptr_array_free(stack, true);
+}
+
+/* Recursively collect field values bucketed by message instance */
+static void proto_tree_get_node_field_values_split(proto_node *node, void *data)
+{
+    split_field_data_t *sdata = (split_field_data_t *)data;
+    field_info *fi = PNODE_FINFO(node);
+
+    if (fi) {
+        void *field_index = g_hash_table_lookup(sdata->fields->field_indicies, fi->hfinfo->abbrev);
+        if (NULL != field_index) {
+            unsigned indx = GPOINTER_TO_UINT(field_index) - 1;
+            char *value = get_node_field_value(fi, sdata->edt);
+            if (value) {
+                int inst = find_split_instance_index(node, sdata);
+                GPtrArray **bucket;
+                if (inst >= 0) {
+                    bucket = (GPtrArray **)g_ptr_array_index(sdata->instance_values, inst);
+                } else {
+                    bucket = sdata->global_values;
+                }
+                if (bucket[indx] == NULL) {
+                    bucket[indx] = g_ptr_array_new_with_free_func(g_free);
+                }
+                g_ptr_array_add(bucket[indx], value);
+            }
+        }
+    }
+
+    if (node->first_child != NULL) {
+        proto_tree_children_foreach(node, proto_tree_get_node_field_values_split, data);
+    }
+}
+
+/* Output one CSV row from a field_values bucket */
+static void output_csv_row(output_fields_t *fields, GPtrArray **bucket,
+                           GPtrArray **global_values, FILE *fh)
+{
+    /* Build the row, then write it with one call. See write_specified_fields(). */
+    wmem_strbuf_t *line = wmem_strbuf_new_sized(NULL, fields->fields->len);
+
+    for (unsigned i = 0; i < fields->fields->len; ++i) {
+        if (0 != i) {
+            wmem_strbuf_append_c(line, fields->separator);
+        }
+        /* Use instance-specific value if present, else global */
+        GPtrArray *fv_p = bucket ? bucket[i] : NULL;
+        if (fv_p == NULL)
+            fv_p = global_values ? global_values[i] : NULL;
+        if (fv_p != NULL && g_ptr_array_len(fv_p) != 0) {
+            wmem_strbuf_t *buf = wmem_strbuf_new(NULL, g_ptr_array_index(fv_p, 0));
+            for (size_t j = 1; j < g_ptr_array_len(fv_p); j++) {
+                wmem_strbuf_append_c(buf, fields->aggregator);
+                wmem_strbuf_append(buf, (char *)g_ptr_array_index(fv_p, j));
+            }
+            append_escaped_csv(line, wmem_strbuf_get_str(buf), fields->separator, fields->quote, fields->escape, fields->escape_formulas);
+            wmem_strbuf_destroy(buf);
+        }
+    }
+    fwrite(wmem_strbuf_get_str(line), 1, wmem_strbuf_get_len(line), fh);
+    wmem_strbuf_destroy(line);
+}
+
+/* Write fields in split mode: one CSV row per message instance */
+static void write_split_fields_csv(output_fields_t *fields, epan_dissect_t *edt, FILE *fh)
+{
+    unsigned num_fields = fields->fields->len;
+
+    /* Find all instances of the split protocol */
+    split_field_data_t sdata;
+    sdata.fields = fields;
+    sdata.edt = edt;
+    sdata.split_proto = fields->split_by;
+    sdata.instance_nodes = g_ptr_array_new();
+    sdata.instance_values = g_ptr_array_new();
+    sdata.global_values = g_new0(GPtrArray*, num_fields);
+    sdata.num_fields = num_fields;
+
+    find_split_protocol_nodes(edt->tree, sdata.split_proto, sdata.instance_nodes);
+
+    /* Allocate per-instance value arrays */
+    for (unsigned k = 0; k < sdata.instance_nodes->len; k++) {
+        GPtrArray **inst = g_new0(GPtrArray*, num_fields);
+        g_ptr_array_add(sdata.instance_values, inst);
+    }
+
+    /* Collect field values */
+    proto_tree_children_foreach(edt->tree, proto_tree_get_node_field_values_split, &sdata);
+
+    /* Output rows */
+    if (sdata.instance_nodes->len == 0) {
+        /* No split instances found, output global values as a single row */
+        output_csv_row(fields, NULL, sdata.global_values, fh);
+        fputc('\n', fh);
+    } else {
+        for (unsigned k = 0; k < sdata.instance_nodes->len; k++) {
+            GPtrArray **bucket = (GPtrArray **)g_ptr_array_index(sdata.instance_values, k);
+            output_csv_row(fields, bucket, sdata.global_values, fh);
+            fputc('\n', fh);
+            /* Free instance bucket */
+            for (unsigned i = 0; i < num_fields; i++) {
+                if (bucket[i]) {
+                    g_ptr_array_free(bucket[i], true);
+                }
+            }
+            g_free(bucket);
+        }
+    }
+
+    /* Free global values */
+    for (unsigned i = 0; i < num_fields; i++) {
+        if (sdata.global_values[i]) {
+            g_ptr_array_free(sdata.global_values[i], true);
+        }
+    }
+    g_free(sdata.global_values);
+    g_ptr_array_free(sdata.instance_nodes, true);
+    g_ptr_array_free(sdata.instance_values, true);
+}
+
+
 static void write_specified_fields(fields_format format, output_fields_t *fields, epan_dissect_t *edt, column_info *cinfo _U_, FILE *fh, json_dumper *dumper)
 {
     unsigned    i;
@@ -2670,6 +2999,12 @@ static void write_specified_fields(fields_format format, output_fields_t *fields
                 g_hash_table_insert(fields->field_indicies, field, GUINT_TO_POINTER(i));
             }
         }
+    }
+
+    /* Split mode: one row per message instance */
+    if (fields->split_by && format == FORMAT_CSV) {
+        write_split_fields_csv(fields, edt, fh);
+        return;
     }
 
     /* Array buffer to store values for this packet              */
@@ -2714,9 +3049,16 @@ static void write_specified_fields(fields_format format, output_fields_t *fields
 
     switch (format) {
     case FORMAT_CSV:
+    {
+        /* Build the row, then write it with one call. Each stdio call
+         * locks the stream, and with many fields a call per separator
+         * and value can cost more than formatting the values.
+         */
+        wmem_strbuf_t *line = wmem_strbuf_new_sized(NULL, fields->fields->len);
+
         for(i = 0; i < fields->fields->len; ++i) {
             if (0 != i) {
-                fputc(fields->separator, fh);
+                wmem_strbuf_append_c(line, fields->separator);
             }
             if (NULL != fields->field_values[i]) {
                 GPtrArray *fv_p;
@@ -2730,14 +3072,17 @@ static void write_specified_fields(fields_format format, output_fields_t *fields
                         wmem_strbuf_append_c(buf, fields->aggregator);
                         wmem_strbuf_append(buf, (char *)g_ptr_array_index(fv_p, j));
                     }
-                    print_escaped_csv(fh, wmem_strbuf_get_str(buf), fields->separator, fields->quote, fields->escape);
+                    append_escaped_csv(line, wmem_strbuf_get_str(buf), fields->separator, fields->quote, fields->escape, fields->escape_formulas);
                     wmem_strbuf_destroy(buf);
                 }
                 g_ptr_array_free(fv_p, true);  /* get ready for the next packet */
                 fields->field_values[i] = NULL;
             }
         }
+        fwrite(wmem_strbuf_get_str(line), 1, wmem_strbuf_get_len(line), fh);
+        wmem_strbuf_destroy(line);
         break;
+    }
     case FORMAT_XML:
         for(i = 0; i < fields->fields->len; ++i) {
             char *field = (char *)g_ptr_array_index(fields->fields, i);
@@ -2925,7 +3270,7 @@ get_field_hex_value(GSList *src_list, field_info *fi)
         return NULL;
 
     if (fi->length > (unsigned)tvb_captured_length_remaining(fi->ds_tvb, fi->start)) {
-        return g_strdup("field length invalid!");
+        return g_strdup("field length invalid.");
     }
 
     /* Find the data for this field. */
@@ -2963,13 +3308,21 @@ output_fields_t* output_fields_new(void)
     fields->aggregator          = ',';
     fields->fields              = NULL; /*Do lazy initialisation */
     fields->field_dfilters      = NULL;
+    fields->field_hfinfos       = NULL;
     fields->field_indicies      = NULL;
     fields->field_values        = NULL;
     fields->protocolfilter      = NULL;
     fields->quote               ='\0';
     fields->escape              = true;
+    fields->escape_formulas     = false;
     fields->includes_col_fields = false;
+    fields->split_by            = NULL;
     return fields;
+}
+
+bool output_fields_has_split(output_fields_t* fields)
+{
+    return fields->split_by != NULL;
 }
 
 /*

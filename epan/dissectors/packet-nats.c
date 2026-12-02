@@ -30,7 +30,7 @@ static const int EOL_LEN = 2; // CRLF length
 
 static int proto_nats;
 static dissector_handle_t handle_nats;
-static dissector_table_t subject_table;
+//static dissector_table_t subject_table;
 
 static dissector_handle_t json_handle;
 
@@ -128,11 +128,13 @@ static nats_tvb_info_t* get_or_create_tvb_info(packet_info* pinfo)
     if (!PINFO_FD_VISITED(pinfo) && tvb_info == NULL)
     {
         tvb_info = wmem_alloc(wmem_file_scope(), sizeof(nats_tvb_info_t));
+        /* Keyed by the offset of the PDU in the tvb, as a frame can carry
+         * several PDUs that use the same subject */
         tvb_info->req_table =
-            wmem_map_new(wmem_file_scope(), g_str_hash, g_str_equal);
+            wmem_map_new(wmem_file_scope(), g_direct_hash, g_direct_equal);
 
         tvb_info->rsp_table =
-            wmem_map_new(wmem_file_scope(), g_str_hash, g_str_equal);
+            wmem_map_new(wmem_file_scope(), g_direct_hash, g_direct_equal);
 
         p_set_proto_data(wmem_file_scope(), pinfo, proto_nats, 0, tvb_info);
     }
@@ -194,7 +196,7 @@ nats_parse_tokens(tvbuff_t* tvb, unsigned offset, unsigned last_offset, packet_i
     return max_tokens;
 }
 
-static void dissect_nats_header_version(tvbuff_t* tvb, unsigned offset, int end_offset,
+static void dissect_nats_header_version(tvbuff_t* tvb, unsigned offset, unsigned end_offset,
                                         packet_info* pinfo, proto_tree* header_tree)
 {
     proto_item *header_version = proto_tree_add_item(header_tree, hf_nats_header_version, tvb,
@@ -219,7 +221,7 @@ static void dissect_nats_header_version(tvbuff_t* tvb, unsigned offset, int end_
         return;
 
     const unsigned major_offset = slash_offset + 1;
-    const int minor_offset = dot_offset + 1;
+    const unsigned minor_offset = dot_offset + 1;
 
     const unsigned major_length = dot_offset - slash_offset - 1;
     const unsigned minor_length = end_offset - dot_offset - 1;
@@ -248,7 +250,9 @@ static void dissect_nats_headers(tvbuff_t* tvb, unsigned offset, unsigned end_of
 {
     unsigned len = end_offset - offset;
     unsigned next_offset = 0;
-    tvb_find_line_end_length(tvb, offset, len, NULL, &next_offset);
+    unsigned linelen = 0;
+    /* linelen is the whole block if there is no line end in it */
+    tvb_find_line_end_length(tvb, offset, len, &linelen, &next_offset);
 
     proto_item* ti;
     proto_tree* header_tree;
@@ -257,22 +261,23 @@ static void dissect_nats_headers(tvbuff_t* tvb, unsigned offset, unsigned end_of
                              end_offset - offset, ENC_NA);
     header_tree = proto_item_add_subtree(ti, ett_nats_headers);
 
-    dissect_nats_header_version(tvb, offset, next_offset - EOL_LEN, pinfo, header_tree);
+    dissect_nats_header_version(tvb, offset, offset + linelen, pinfo, header_tree);
 
     len -= next_offset - offset;
     offset = next_offset;
 
-    nats_data->headers_map = wmem_map_new(wmem_file_scope(), g_str_hash, g_str_equal);
+    nats_data->headers_map = wmem_map_new(pinfo->pool, g_str_hash, g_str_equal);
 
-    while (tvb_find_line_end_length(tvb, offset, len, NULL, &next_offset))
+    while (tvb_find_line_end_length(tvb, offset, len, &linelen, &next_offset))
     {
         unsigned colon_offset;
-        if (tvb_find_uint8_length(tvb, offset, next_offset - offset, ':', &colon_offset))
+        const unsigned line_end = offset + linelen;
+        if (tvb_find_uint8_length(tvb, offset, linelen, ':', &colon_offset))
         {
             const uint8_t* header_name = tvb_get_string_enc(pinfo->pool, tvb, offset, colon_offset - offset, ENC_UTF_8);
-            int value_offset = tvb_skip_wsp(tvb, colon_offset + 1, next_offset - colon_offset - EOL_LEN - 1);
+            unsigned value_offset = tvb_skip_wsp(tvb, colon_offset + 1, line_end - colon_offset - 1);
             const uint8_t* header_value = tvb_get_string_enc(pinfo->pool, tvb, value_offset,
-                                                             next_offset - value_offset - EOL_LEN, ENC_UTF_8);
+                                                             line_end - value_offset, ENC_UTF_8);
 
             wmem_list_t* list = wmem_map_lookup(nats_data->headers_map, header_name);
             if (!list)
@@ -287,13 +292,13 @@ static void dissect_nats_headers(tvbuff_t* tvb, unsigned offset, unsigned end_of
             }
 
             proto_item *header_item = proto_tree_add_item(header_tree, hf_nats_header, tvb,
-                                                          offset, next_offset - offset - EOL_LEN, ENC_UTF_8);
+                                                          offset, linelen, ENC_UTF_8);
             proto_tree *header_item_tree = proto_item_add_subtree(header_item, ett_nats_headers);
 
             proto_tree_add_item(header_item_tree, hf_nats_header_name, tvb,
                                 offset, colon_offset - offset, ENC_ASCII);
             proto_tree_add_item(header_item_tree, hf_nats_header_value, tvb,
-                                value_offset, next_offset - value_offset - EOL_LEN, ENC_ASCII);
+                                value_offset, line_end - value_offset, ENC_ASCII);
         }
 
         len -= next_offset - offset;
@@ -313,7 +318,7 @@ static void nats_dissector_search(const char* table_name _U_, ftenum_t selector_
     //       But for now support only upper level dissectors
     //       which subscribe to exactly one subject (no wildcards)
     //       or all subjects using the ">" wildcard
-    if (context->dissector == NULL && strncmp(subject_regexp, context->subject, context->subject_length) == 0)
+    if (context->dissector == NULL && strcmp(subject_regexp, context->subject) == 0)
     {
         context->dissector = dissector_handle;
     }
@@ -357,10 +362,11 @@ static int dissect_nats_with_payload(tvbuff_t* tvb, unsigned offset, unsigned ne
 
     body_bytes = total_bytes - header_bytes;
 
-    if (available < total_bytes + EOL_LEN)
+    if ((uint64_t)available < (uint64_t)total_bytes + EOL_LEN)
     {
         pinfo->desegment_offset = offset;
-        pinfo->desegment_len = total_bytes + EOL_LEN - available;
+        uint64_t missing = (uint64_t)total_bytes + EOL_LEN - available;
+        pinfo->desegment_len = (missing > UINT32_MAX) ? DESEGMENT_ONE_MORE_SEGMENT : (uint32_t)missing;
 
         return tvb_reported_length_remaining(tvb, offset);
     }
@@ -422,7 +428,7 @@ static int dissect_nats_with_payload(tvbuff_t* tvb, unsigned offset, unsigned ne
             req_info->rsp_frame_num = pinfo->fd->num;
             req_info->rsp_abs_ts = pinfo->abs_ts;
 
-            wmem_map_insert(tvb_info->rsp_table, wmem_strdup(wmem_file_scope(), token_subject.value), req_info);
+            wmem_map_insert(tvb_info->rsp_table, GUINT_TO_POINTER(offset), req_info);
             wmem_map_remove(conv_data->matches_table, token_subject.value);
         }
 
@@ -442,7 +448,7 @@ static int dissect_nats_with_payload(tvbuff_t* tvb, unsigned offset, unsigned ne
             new_req_info->req_frame_num = pinfo->fd->num;
             new_req_info->req_abs_ts = pinfo->abs_ts;
 
-            wmem_map_insert(tvb_info->req_table, key, new_req_info);
+            wmem_map_insert(tvb_info->req_table, GUINT_TO_POINTER(offset), new_req_info);
             wmem_map_insert(conv_data->matches_table, key, new_req_info);
         }
     }
@@ -466,7 +472,7 @@ static int dissect_nats_with_payload(tvbuff_t* tvb, unsigned offset, unsigned ne
         if (tvb_info)
         {
             nats_request_info_t* req_info =
-                wmem_map_lookup(tvb_info->rsp_table, token_subject.value);
+                wmem_map_lookup(tvb_info->rsp_table, GUINT_TO_POINTER(offset));
             if (req_info && req_info->req_subject)
             {
                 subject = req_info->req_subject;
@@ -496,7 +502,7 @@ static int dissect_nats_with_payload(tvbuff_t* tvb, unsigned offset, unsigned ne
     if (tvb_info)
     {
         nats_request_info_t* req_info =
-            wmem_map_lookup(tvb_info->rsp_table, token_subject.value);
+            wmem_map_lookup(tvb_info->rsp_table, GUINT_TO_POINTER(offset));
         if (req_info)
         {
             nstime_t delta;
@@ -515,7 +521,7 @@ static int dissect_nats_with_payload(tvbuff_t* tvb, unsigned offset, unsigned ne
         if (token_reply_to)
         {
             nats_request_info_t* rsp_info =
-                wmem_map_lookup(tvb_info->req_table, token_reply_to->value);
+                wmem_map_lookup(tvb_info->req_table, GUINT_TO_POINTER(offset));
 
             if (rsp_info && rsp_info->rsp_frame_num)
             {
@@ -863,6 +869,19 @@ static int dissect_nats_pong(tvbuff_t* tvb, unsigned offset, unsigned next_offse
     return next_offset - offset;
 }
 
+/* End of the text of the line [offset, next_offset), without the line end:
+ * CRLF, or a LF or CR alone, as tvb_find_line_end() takes them */
+static unsigned nats_line_text_end(tvbuff_t* tvb, unsigned offset, unsigned next_offset)
+{
+    unsigned end = next_offset;
+
+    if (end > offset && tvb_get_uint8(tvb, end - 1) == '\n')
+        end--;
+    if (end > offset && tvb_get_uint8(tvb, end - 1) == '\r')
+        end--;
+    return end;
+}
+
 static unsigned dissect_nats_info(tvbuff_t* tvb, unsigned offset, unsigned next_offset,
                              packet_info* pinfo, proto_tree* tree)
 {
@@ -876,7 +895,8 @@ static unsigned dissect_nats_info(tvbuff_t* tvb, unsigned offset, unsigned next_
     unsigned features_offset = tvb_skip_wsp(tvb, op_offset + op_length,
                                        next_offset - op_offset - op_length);
 
-    unsigned features_length = next_offset - features_offset - EOL_LEN;
+    unsigned text_end = nats_line_text_end(tvb, offset, next_offset);
+    unsigned features_length = (text_end > features_offset) ? text_end - features_offset : 0;
 
     col_append_sep_str(pinfo->cinfo, COL_INFO, NULL, "INFO");
 
@@ -911,7 +931,8 @@ static unsigned dissect_nats_connect(tvbuff_t* tvb, unsigned offset, unsigned ne
     unsigned features_offset = tvb_skip_wsp(tvb, op_offset + op_length,
                                        next_offset - op_offset - op_length);
 
-    unsigned features_length = next_offset - features_offset - EOL_LEN;
+    unsigned text_end = nats_line_text_end(tvb, offset, next_offset);
+    unsigned features_length = (text_end > features_offset) ? text_end - features_offset : 0;
 
     col_append_sep_str(pinfo->cinfo, COL_INFO, NULL, "CONNECT");
 
@@ -972,7 +993,8 @@ static int dissect_nats_err(tvbuff_t* tvb, unsigned offset, unsigned next_offset
     unsigned message_offset = tvb_skip_wsp(tvb, op_offset + op_length,
                                        next_offset - op_offset - op_length);
 
-    unsigned message_length = next_offset - message_offset - EOL_LEN;
+    unsigned text_end = nats_line_text_end(tvb, offset, next_offset);
+    unsigned message_length = (text_end > message_offset) ? text_end - message_offset : 0;
 
     col_append_sep_str(pinfo->cinfo, COL_INFO, NULL, "-ERR");
 
@@ -1097,8 +1119,9 @@ dissect_nats(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree, void* data _U_
 
 static void nats_prompt(packet_info *pinfo, char* result)
 {
+    const char *subject = (const char *)p_get_proto_data(pinfo->pool, pinfo, proto_nats, pinfo->curr_layer_num);
     snprintf(result, MAX_DECODE_AS_PROMPT_LEN, "Nats subject %s as",
-             (char *)p_get_proto_data(pinfo->pool, pinfo, proto_nats, pinfo->curr_layer_num));
+             subject ? subject : "");
 }
 
 static void *nats_value(packet_info *pinfo)
@@ -1369,7 +1392,7 @@ void proto_register_nats(void)
     proto_register_field_array(proto_nats, hf, array_length(hf));
     proto_register_subtree_array(ett, array_length(ett));
 
-    subject_table = register_dissector_table(
+    /* subject_table = */ register_dissector_table(
         "nats.subject", // table name
         "NATS Subject", // UI name
         proto_nats, // protocol id

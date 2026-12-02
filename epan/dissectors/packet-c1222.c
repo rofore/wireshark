@@ -485,7 +485,7 @@ parse_c1222_detailed(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int cm
         auth_len = tvb_get_uint8(tvb, *offset);
         proto_tree_add_uint(tree, hf_c1222_auth_len, tvb, *offset, 1, auth_len);
         *offset += 1;
-        if (*length >= auth_len) {
+        if (*length >= auth_len + 1U) {
           auth_req = tvb_bytes_to_str(pinfo->pool, tvb, *offset, auth_len);
           proto_tree_add_item(tree, hf_c1222_auth_data, tvb, *offset, auth_len, ENC_NA);
           *offset += auth_len;
@@ -541,7 +541,7 @@ parse_c1222_detailed(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int cm
         proto_tree_add_uint(tree, hf_c1222_write_size, tvb, *offset, 2, tblsize);
         *offset += 2;
         *length -= 2;
-        if (*length >= tblsize+1U) {
+        if (*length >= tblsize+1U && (table != 7 || tblsize >= 3)) {
           if (table == 7) {/* is it a procedure call? */
             procedure_num = tvb_get_uint16(tvb, *offset, c1222_big_endian ? ENC_BIG_ENDIAN : ENC_LITTLE_ENDIAN);
             proto_tree_add_uint(tree, hf_c1222_procedure_response, tvb, *offset, 2, procedure_num);
@@ -748,10 +748,10 @@ get_ber_len_size(uint32_t n)
  * \param maxsize is the maximum number of bytes we're allowed to write
  * \returns length of encoded value in bytes
  */
-static int
-encode_ber_len(uint8_t *ptr, uint32_t n, int maxsize)
+static uint32_t
+encode_ber_len(uint8_t *ptr, uint32_t n, uint32_t maxsize)
 {
-  int len = get_ber_len_size(n);
+  uint32_t len = get_ber_len_size(n);
   if (len > maxsize) return 0;
   if (len == 1) {
     *ptr = 0x7f & n;
@@ -820,7 +820,7 @@ static bool
 canonify_unencrypted_header(unsigned char *buff, uint32_t *offset, uint32_t buffsize)
 {
   const TOP_ELEMENT_CONTROL *t = canonifyTable;
-  uint32_t len, allocated;
+  uint32_t len, allocated, ret;
 
   for (t = canonifyTable; t->element != NULL; t++)
   {
@@ -831,8 +831,13 @@ canonify_unencrypted_header(unsigned char *buff, uint32_t *offset, uint32_t buff
     if (*(t->element) != NULL) {
       if (t->addtag) {
         /* recreate original tag and length */
+        if (buffsize < *offset + 1)
+            return false;
         buff[(*offset)++] = t->tag;
-        (*offset) += encode_ber_len(&buff[*offset], len, 4);
+        ret = encode_ber_len(&buff[*offset], len, MIN(buffsize - *offset, 4));
+        if (ret == 0)
+            return false;
+        (*offset) += ret;
       }
       if (t->truncate) {
         len = 3+2*get_ber_len_size(len);
@@ -1013,6 +1018,11 @@ dissect_epsem(tvbuff_t *tvb, int offset, uint32_t len, packet_info *pinfo, proto
       len2 = tvb_reported_length_remaining(tvb, offset);
       if (len2 <= 0)
         return offset;
+      if (len2 < 4) {
+        /* Not even room for the <mac> */
+        expert_add_info(pinfo, tree, &ei_c1222_mac_missing);
+        return offset+len;
+      }
       encrypted = true;
       if (c1222_decrypt) {
         buffer = (unsigned char *)tvb_memdup(pinfo->pool, tvb, offset, len2);
@@ -1033,6 +1043,11 @@ dissect_epsem(tvbuff_t *tvb, int offset, uint32_t len, packet_info *pinfo, proto
       len2 = tvb_reported_length_remaining(tvb, offset);
       if (len2 <= 0)
         return offset;
+      if (len2 < 4) {
+        /* Not even room for the <mac> */
+        expert_add_info(pinfo, tree, &ei_c1222_mac_missing);
+        return offset+len;
+      }
       epsem_buffer = tvb_new_subset_remaining(tvb, offset);
       buffer = (unsigned char *)tvb_memdup(pinfo->pool, tvb, offset, len2);
       if (c1222_decrypt) {
@@ -1077,6 +1092,11 @@ dissect_epsem(tvbuff_t *tvb, int offset, uint32_t len, packet_info *pinfo, proto
         expert_add_info(pinfo, tree, &ei_c1222_epsem_ber_length_error);
         return offset+len;
       }
+      if (len2 == 0) {
+        /* A service has at least a command or response octet */
+        expert_add_info(pinfo, tree, &ei_c1222_epsem_field_length_error);
+        return offset+len;
+      }
       if (tvb_captured_length_remaining(epsem_buffer, local_offset) >= len2) {
         cmd_err = tvb_get_uint8(epsem_buffer, local_offset);
         ct = proto_tree_add_item(tree, hf_c1222_epsem_total, epsem_buffer, local_offset, len2, ENC_NA);
@@ -1094,9 +1114,9 @@ dissect_epsem(tvbuff_t *tvb, int offset, uint32_t len, packet_info *pinfo, proto
       yt = proto_tree_add_item(tree, hf_c1222_epsem_mac, epsem_buffer, local_offset, 4, ENC_NA);
       /* now we have enough information to fill in the crypto subtree */
       crypto_tree = proto_item_add_subtree(yt, ett_c1222_crypto);
-      item = proto_tree_add_boolean(crypto_tree, hf_c1222_epsem_crypto_good, tvb, local_offset, 4, crypto_good);
+      item = proto_tree_add_boolean(crypto_tree, hf_c1222_epsem_crypto_good, epsem_buffer, local_offset, 4, crypto_good);
       proto_item_set_generated(item);
-      item = proto_tree_add_boolean(crypto_tree, hf_c1222_epsem_crypto_bad, tvb, local_offset, 4, crypto_bad);
+      item = proto_tree_add_boolean(crypto_tree, hf_c1222_epsem_crypto_bad, epsem_buffer, local_offset, 4, crypto_bad);
       proto_item_set_generated(item);
     } else {
       expert_add_info(pinfo, tree, &ei_c1222_mac_missing);
@@ -1587,6 +1607,9 @@ get_c1222_message_len(packet_info *pinfo, tvbuff_t *tvb, int offset, void *data 
   orig_offset = offset;
   /* note that this assumes a Tag length of 1 which is always valid for C12.22 */
   offset = dissect_ber_length(pinfo, NULL, tvb, offset+1, &length, &ind);
+  /* Clamp so that the sum cannot wrap around */
+  if (length > UINT32_MAX - (unsigned)(offset - orig_offset))
+    return UINT32_MAX;
   return length+(offset - orig_offset);
 }
 

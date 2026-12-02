@@ -41,6 +41,7 @@ static int hf_btavctp_number_of_packets;
 static int ett_btavctp;
 
 static expert_field ei_btavctp_unexpected_frame;
+static expert_field ei_btavctp_reassembled_too_long;
 static expert_field ei_btavctp_invalid_profile;
 
 static dissector_handle_t btavctp_handle;
@@ -58,6 +59,7 @@ typedef struct _fragments_t {
     uint32_t     count;
     uint32_t     number_of_packets;
     uint32_t     pid;
+    uint32_t     end_frame;     /* frame of the END packet, 0 if not seen yet */
     wmem_tree_t  *fragment;
 } fragments_t;
 
@@ -112,7 +114,7 @@ dissect_btavctp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
     int             previous_proto;
 
     previous_proto = (GPOINTER_TO_INT(wmem_list_frame_data(wmem_list_frame_prev(wmem_list_tail(pinfo->layers)))));
-    if (previous_proto == proto_btl2cap) {
+    if (previous_proto == proto_btl2cap && data != NULL) {
         btl2cap_data_t  *l2cap_data;
 
         l2cap_data = (btl2cap_data_t *) data;
@@ -177,7 +179,7 @@ dissect_btavctp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
             uuid.data[0] = pid >> 8;
             uuid.data[1] = pid & 0xFF;
 
-            value_data = wmem_strdup(wmem_file_scope(), print_numeric_bluetooth_uuid(pinfo->pool, &uuid));
+            value_data = wmem_strdup(pinfo->pool, print_numeric_bluetooth_uuid(pinfo->pool, &uuid));
 
             p_add_proto_data(pinfo->pool, pinfo, proto_bluetooth, PROTO_DATA_BLUETOOTH_SERVICE_UUID, value_data);
         }
@@ -205,6 +207,8 @@ dissect_btavctp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
     length = tvb_reported_length_remaining(tvb, offset);
 
     /* reassembling */
+    /* XXX - All of this can and should be replaced with the standard reassembly API with
+     * custom key functions. */
     next_tvb = tvb_new_subset_length(tvb, offset, length);
     if (packet_type == PACKET_TYPE_SINGLE) {
         bluetooth_uuid_t  uuid;
@@ -247,6 +251,7 @@ dissect_btavctp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
 
                 fragments = wmem_new(wmem_file_scope(), fragments_t);
                 fragments->number_of_packets = number_of_packets;
+                fragments->end_frame = 0;
                 fragments->pid = pid;
 
                 fragments->count = 1;
@@ -279,7 +284,7 @@ dissect_btavctp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
                     fragments->psm == psm))
                 fragments = NULL;
 
-            if (!pinfo->fd->visited && fragments != NULL) {
+            if (!pinfo->fd->visited && fragments != NULL && fragments->end_frame == 0) {
                 fragment = wmem_new(wmem_file_scope(), fragment_t);
                 fragment->length = length;
                 fragment->data = (uint8_t *) wmem_alloc(wmem_file_scope(), fragment->length);
@@ -322,7 +327,8 @@ dissect_btavctp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
                     fragments->psm == psm))
                 fragments = NULL;
 
-            if (!pinfo->fd->visited && fragments != NULL) {
+            if (!pinfo->fd->visited && fragments != NULL && fragments->end_frame == 0) {
+                fragments->end_frame = pinfo->num;
                 fragment = wmem_new(wmem_file_scope(), fragment_t);
                 fragment->length = length;
                 fragment->data = (uint8_t *) wmem_alloc(wmem_file_scope(), fragment->length);
@@ -355,19 +361,29 @@ dissect_btavctp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
             }
 
             length = 0;
-            if (!fragments || fragments->count != fragments->number_of_packets) {
+            if (!fragments || fragments->end_frame != pinfo->num ||
+                    fragments->count != fragments->number_of_packets) {
                 expert_add_info(pinfo, pitem, &ei_btavctp_unexpected_frame);
                 call_data_dissector(next_tvb, pinfo, tree);
             } else {
                 uint8_t  *reassembled = NULL;
+                unsigned new_length;
                 bluetooth_uuid_t  uuid;
 
                 for (i_frame = 1; i_frame <= fragments->count; ++i_frame) {
                     fragment = (fragment_t *)wmem_tree_lookup32_le(fragments->fragment, i_frame);
                     if (fragment) {
-                        reassembled = (uint8_t*)wmem_realloc(pinfo->pool, reassembled, length + fragment->length);
+                        if (ckd_add(&new_length, length, fragment->length) || new_length > INT32_MAX) {
+                            expert_add_info(pinfo, pitem, &ei_btavctp_reassembled_too_long);
+                            new_length = INT32_MAX;
+                            reassembled = (uint8_t*)wmem_realloc(pinfo->pool, reassembled, new_length);
+                            memcpy(reassembled + length, fragment->data, new_length - length);
+                            length = new_length;
+                            break;
+                        }
+                        reassembled = (uint8_t*)wmem_realloc(pinfo->pool, reassembled, new_length);
                         memcpy(reassembled + length, fragment->data, fragment->length);
-                        length += fragment->length;
+                        length = new_length;
                     }
                 }
 
@@ -443,6 +459,7 @@ proto_register_btavctp(void)
 
     static ei_register_info ei[] = {
         { &ei_btavctp_unexpected_frame, { "btavctp.unexpected_frame", PI_PROTOCOL, PI_WARN, "Unexpected frame", EXPFILL }},
+        { &ei_btavctp_reassembled_too_long, { "btavctp.reassembled.too_long", PI_REASSEMBLE, PI_WARN, "Reassembled PDU too long, truncated", EXPFILL }},
         { &ei_btavctp_invalid_profile,  { "btavctp.invalid_profile",  PI_PROTOCOL, PI_NOTE, "Invalid Profile", EXPFILL }},
     };
 
@@ -467,7 +484,7 @@ proto_register_btavctp(void)
 void
 proto_reg_handoff_btavctp(void)
 {
-    dissector_add_string("bluetooth.uuid", "17", btavctp_handle);
+    dissector_add_string("bluetooth.uuid", "0017", btavctp_handle);
 
     dissector_add_uint("btl2cap.psm", BTL2CAP_PSM_AVCTP_CTRL, btavctp_handle);
     dissector_add_uint("btl2cap.psm", BTL2CAP_PSM_AVCTP_BRWS, btavctp_handle);

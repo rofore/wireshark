@@ -382,11 +382,17 @@ sub ElementLevel($$$$$$$$)
 			} elsif (property_matches($e, "flag", ".*LIBNDR_FLAG_STR_SIZE4.*")) {
 				$self->pidl_code("offset = dissect_ndr_vstring(tvb, offset, pinfo, tree, di, drep, $bs, $hf, false, NULL);");
 			} elsif (property_matches($e, "flag", ".*STR_NULLTERM.*")) {
+				# These helpers do not know about the conformant run, in
+				# which a pointed-to string must not consume anything.
+				$self->pidl_code("if (!di->conformant_run) {");
+				$self->indent;
 				if ($bs == 2) {
 					$self->pidl_code("offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, $hf , 0);")
 				} else {
 					$self->pidl_code("offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, $hf , 0);")
 				}
+				$self->deindent;
+				$self->pidl_code("}");
 			} else {
 				warn("Unable to handle string with flags $e->{PROPERTIES}->{flag}");
 			}
@@ -454,14 +460,23 @@ sub ElementLevel($$$$$$$$)
 		$self->pidl_code("di->call_data->flags &= ~DCERPC_IS_NDR64;");
 
 		$self->pidl_code("subtvb = tvb_new_subset_length(tvb, offset, (const unsigned)size);");
+		# Restore the flag even if the subdissector throws
+		$self->{uses_exceptions} = 1;
+		$self->pidl_code("TRY {");
+		$self->indent;
 		if ($param ne 0) {
 			$self->{conformance}->{dissectorparams}->{$myname}->{USED} = 1;
 			$self->pidl_code("$myname\_(subtvb, 0, pinfo, tree, di, drep, $param);");
 		} else {
 			$self->pidl_code("$myname\_(subtvb, 0, pinfo, tree, di, drep);");
 		}
-		$self->pidl_code("offset += (unsigned)size;");
+		$self->deindent;
+		$self->pidl_code("} FINALLY {");
+		$self->indent;
 		$self->pidl_code("di->call_data->flags = saved_flags;");
+		$self->deindent;
+		$self->pidl_code("} ENDTRY;");
+		$self->pidl_code("offset += (unsigned)size;");
 		$self->deindent;
 		$self->pidl_code("}");
 	} elsif ($_->{TYPE} eq "PIPE") {
@@ -1261,6 +1276,10 @@ sub Parse($$$$$)
 		$self->ProcessInterface($_) if ($_->{TYPE} eq "INTERFACE");
 		$self->ProcessImport(@{$_->{PATHS}}) if ($_->{TYPE} eq "IMPORT");
 		$self->ProcessInclude(@{$_->{PATHS}}) if ($_->{TYPE} eq "INCLUDE");
+	}
+
+	if ($self->{uses_exceptions}) {
+		$self->{res}->{headers} =~ s/#include <epan\/tfs.h>\n/#include <epan\/tfs.h>\n#include <epan\/exceptions.h>\n/;
 	}
 
 	$self->{res}->{ett} = DumpEttDeclaration($self->{ett});

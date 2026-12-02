@@ -765,7 +765,6 @@ enum {
 /* which A-bis OML dialect to use (preference) */
 static int global_oml_dialect = OML_DIALECT_ETSI;
 
-static proto_tree *top_tree;
 
 static dissector_handle_t sub_om2000;
 
@@ -1560,6 +1559,7 @@ dissect_ipacc_test_rep(proto_tree *tree, packet_info *pinfo, tvbuff_t *tvb)
 						  att_tree, offset);
 			break;
 		default:
+			offset += len;
 			break;
 		}
 	}
@@ -1760,20 +1760,23 @@ dissect_oml_attrs(tvbuff_t *tvb, int base_offs, int length,
 				if (!len)
 					break;
 
-				loffset = offset;
+				loffset = 0;
 
-				not_counted = tvb_get_uint8(tvb, offset);
+				not_counted = tvb_get_uint8(sub_tvb, 0);
 				proto_tree_add_item(att_tree, hf_attr_ari_not_reported_cnt,
-						    tvb, loffset, 1,
+						    sub_tvb, loffset, 1,
 						    ENC_LITTLE_ENDIAN);
 				loffset++;
+				/* The list must stay inside this IE */
+				if (not_counted > len - 1)
+					not_counted = len - 1;
 				for (i = 0; i < not_counted; i++) {
 					proto_tree_add_item(att_tree, hf_attr_ari_not_reported_attr,
-							    tvb, loffset++, 1,
+							    sub_tvb, loffset++, 1,
 							    ENC_LITTLE_ENDIAN);
 				}
 				increment_dissection_depth(pinfo);
-				dissect_oml_attrs(tvb, loffset, len - 1 - not_counted, pinfo, att_tree);
+				dissect_oml_attrs(sub_tvb, loffset, len - 1 - not_counted, pinfo, att_tree);
 				decrement_dissection_depth(pinfo);
 			}
 			break;
@@ -1987,8 +1990,8 @@ dissect_oml_manuf(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 			    offset + 1, len, ENC_ASCII);
 
 	/* Some implementations include '\0', some don't - handle this */
-	if ((len == (sizeof(ipaccess_magic) + 1) || len == sizeof(ipaccess_magic)) &&
-	    !tvb_memeql(tvb, offset+1, ipaccess_magic, sizeof(ipaccess_magic))) {
+	if ((len == (sizeof(ipaccess_magic) - 1) || len == sizeof(ipaccess_magic)) &&
+	    !tvb_memeql(tvb, offset+1, ipaccess_magic, sizeof(ipaccess_magic) - 1)) {
 		offset += len + 1;
 		return dissect_oml_fom(tvb, pinfo, tree, offset, top_ti);
 	} else {
@@ -2010,8 +2013,6 @@ dissect_abis_oml(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data
 
 
 	col_set_str(pinfo->cinfo, COL_PROTOCOL, "OML");
-
-	top_tree = tree;
 
 	ti = proto_tree_add_item(tree, proto_abis_oml, tvb, 0, -1, ENC_NA);
 	oml_tree = proto_item_add_subtree(ti, ett_oml);

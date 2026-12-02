@@ -209,6 +209,16 @@ static const value_string megaco_context_vals[] = {
 static unsigned megaco_tvb_skip_wsp(tvbuff_t *tvb, unsigned offset);
 static unsigned megaco_tvb_skip_wsp_return(tvbuff_t *tvb, unsigned offset);
 
+/* Search for needle from offset up to and including the absolute offset
+ * end_offset; tvb_find_uint8_length() takes a length, not an end offset. */
+static bool
+megaco_find_uint8_to(tvbuff_t *tvb, unsigned offset, unsigned end_offset, uint8_t needle, unsigned *found_offset)
+{
+    unsigned maxlen = (end_offset >= offset) ? end_offset - offset + 1 : 0;
+
+    return tvb_find_uint8_length(tvb, offset, maxlen, needle, found_offset);
+}
+
 #define NUM_TIMESTATS 12
 
 static const value_string megaco_message_type[] = {
@@ -483,10 +493,15 @@ static int dissect_megaco_text_tcp(tvbuff_t *tvb, packet_info *pinfo, proto_tree
      * The minimum length of a MEGACO message is 6?:
      * Re-assembly ?
      */
-    if (is_tpkt(tvb, 6, NULL)) {
+    if (!is_tpkt(tvb, 6, NULL)) {
         /*
          * It's not a TPKT packet;
          * Is in MEGACO ?
+         *
+         * XXX - Why call dissect_tpkt_encap after deciding that
+         * MEGACO is not in TPKT? For the Continuation case? But
+         * dissect_megaco_text can call the data dissector if it
+         * doesn't look like MEGACO, so it's duplicative.
          */
         dissect_megaco_text(tvb, pinfo, tree, data);
     }
@@ -819,7 +834,7 @@ dissect_megaco_text(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* d
              * transactionAck = transactionID / (transactionID "-" transactionID)
              */
         case RESPONSEACKTOKEN:
-            tvb_find_uint8_length(tvb, tvb_offset, tvb_transaction_end_offset, '{', &tvb_LBRKT);
+            megaco_find_uint8_to(tvb, tvb_offset, tvb_transaction_end_offset, '{', &tvb_LBRKT);
             tvb_offset = tvb_LBRKT;
             save_offset = tvb_previous_offset;
             save_length = tvb_current_offset-tvb_previous_offset;
@@ -844,10 +859,10 @@ dissect_megaco_text(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* d
         /* Pe and PN is transactionPending, P+"any char" is transactionReply */
         case PENDINGTOKEN:
 
-            tvb_find_uint8_length(tvb, tvb_previous_offset, tvb_transaction_end_offset, '=', &tvb_offset);
+            megaco_find_uint8_to(tvb, tvb_previous_offset, tvb_transaction_end_offset, '=', &tvb_offset);
             tvb_offset += 1;
             tvb_offset = megaco_tvb_skip_wsp(tvb, tvb_offset);
-            tvb_find_uint8_length(tvb, tvb_offset, tvb_transaction_end_offset, '{', &tvb_LBRKT);
+            megaco_find_uint8_to(tvb, tvb_offset, tvb_transaction_end_offset, '{', &tvb_LBRKT);
             tvb_current_offset = tvb_LBRKT;
             save_offset = tvb_previous_offset;
             save_length = tvb_current_offset-tvb_previous_offset;
@@ -866,14 +881,14 @@ dissect_megaco_text(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* d
         /* transactionReply */
         case REPLYTOKEN:
             trx_type = GCP_TRX_REPLY;
-            tvb_find_uint8_length(tvb, tvb_offset, tvb_transaction_end_offset, '{', &tvb_LBRKT);
+            megaco_find_uint8_to(tvb, tvb_offset, tvb_transaction_end_offset, '{', &tvb_LBRKT);
             save_offset = tvb_previous_offset;
             save_length = tvb_LBRKT-tvb_previous_offset;
 
             megaco_tree_add_string(megaco_tree, hf_megaco_transaction, tvb, save_offset, save_length, "Reply" );
 
-            tvb_find_uint8_length(tvb, tvb_previous_offset, tvb_transaction_end_offset, '=', &tvb_offset);
-            tvb_offset = megaco_tvb_skip_wsp(tvb, tvb_offset);
+            megaco_find_uint8_to(tvb, tvb_previous_offset, tvb_transaction_end_offset, '=', &tvb_offset);
+            tvb_offset = megaco_tvb_skip_wsp(tvb, tvb_offset + 1);
             tvb_current_offset  = megaco_tvb_skip_wsp_return(tvb, tvb_LBRKT-1);
             len = tvb_current_offset - tvb_offset;
 
@@ -900,7 +915,7 @@ dissect_megaco_text(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* d
             megaco_tree_add_string(megaco_tree, hf_megaco_transaction, tvb,
                     save_offset, save_length, "Request" );
 
-            tvb_find_uint8_length(tvb, tvb_offset, tvb_transaction_end_offset, '=', &tvb_offset);
+            megaco_find_uint8_to(tvb, tvb_offset, tvb_transaction_end_offset, '=', &tvb_offset);
             tvb_offset += 1;
             tvb_offset = megaco_tvb_skip_wsp(tvb, tvb_offset);
             tvb_current_offset  = megaco_tvb_skip_wsp_return(tvb, tvb_current_offset-1);
@@ -941,11 +956,11 @@ nextcontext:
 
 
         /* Check result???*/
-        tvb_find_uint8_length(tvb, tvb_previous_offset, tvb_transaction_end_offset, '{', &tvb_next_offset);
+        megaco_find_uint8_to(tvb, tvb_previous_offset, tvb_transaction_end_offset, '{', &tvb_next_offset);
         context_offset = tvb_previous_offset;
         context_length = tvb_next_offset-tvb_previous_offset+1;
 
-        tvb_find_uint8_length(tvb, tvb_current_offset, tvb_transaction_end_offset, '=', &tvb_previous_offset);
+        megaco_find_uint8_to(tvb, tvb_current_offset, tvb_transaction_end_offset, '=', &tvb_previous_offset);
         tvb_previous_offset += 1;
         tvb_previous_offset = megaco_tvb_skip_wsp(tvb, tvb_previous_offset);
 
@@ -997,12 +1012,12 @@ nextcontext:
         /* The following loop find the individual contexts, commands and call the for every Descriptor a subroutine */
 
         do {
-            if ( !tvb_find_uint8_length(tvb, tvb_command_end_offset + 1, tvb_transaction_end_offset, ',', &tvb_command_end_offset) || tvb_command_end_offset > tvb_transaction_end_offset){
+            if ( !megaco_find_uint8_to(tvb, tvb_command_end_offset + 1, tvb_transaction_end_offset, ',', &tvb_command_end_offset) || tvb_command_end_offset > tvb_transaction_end_offset){
                 tvb_command_end_offset = tvb_transaction_end_offset ;
             }
 
             /* checking how many left brackets are before the next comma */
-            while (tvb_find_uint8_length(tvb, tvb_LBRKT + 1 + 1, tvb_transaction_end_offset, '{', &toffset)
+            while (megaco_find_uint8_to(tvb, tvb_LBRKT + 1 + 1, tvb_transaction_end_offset, '{', &toffset)
                 && toffset < tvb_command_end_offset){
 
                 tvb_LBRKT = toffset;
@@ -1011,11 +1026,11 @@ nextcontext:
 
             /* checking how many right brackets are before the next comma */
 
-            while ( (tvb_find_uint8_length(tvb, tvb_RBRKT+1,tvb_transaction_end_offset, '}', &toffset))
+            while ( (megaco_find_uint8_to(tvb, tvb_RBRKT+1, tvb_transaction_end_offset, '}', &toffset))
                     && toffset <= tvb_command_end_offset
                 && LBRKT_counter != 0){
 
-                tvb_find_uint8_length(tvb, tvb_RBRKT + 1, tvb_transaction_end_offset, '}', &tvb_RBRKT);
+                megaco_find_uint8_to(tvb, tvb_RBRKT + 1, tvb_transaction_end_offset, '}', &tvb_RBRKT);
                 RBRKT_counter++;
 
 
@@ -1025,7 +1040,7 @@ nextcontext:
 
             if ( LBRKT_counter <= RBRKT_counter ){
 
-                tvb_find_uint8_length(tvb, tvb_command_start_offset, tvb_transaction_end_offset, '{', &tvb_current_offset);
+                megaco_find_uint8_to(tvb, tvb_command_start_offset, tvb_transaction_end_offset, '{', &tvb_current_offset);
 
 
                 /* includes no descriptors */
@@ -1035,7 +1050,7 @@ nextcontext:
                     tvb_current_offset = tvb_command_end_offset;
 
                     /* the last command in a context */
-                    if (tvb_find_uint8_length(tvb, tvb_command_start_offset, tvb_transaction_end_offset, '}', &toffset)
+                    if (megaco_find_uint8_to(tvb, tvb_command_start_offset, tvb_transaction_end_offset, '}', &toffset)
                         && toffset < tvb_current_offset){
 
                         tvb_previous_offset = toffset;
@@ -1103,12 +1118,12 @@ nextcontext:
 
                     if ( tempchar == 'P' || tempchar == 'O'){
                         unsigned tvb_topology_end_offset;
-                        if ( !tvb_find_uint8_length(tvb, tvb_command_start_offset, tvb_transaction_end_offset, '}', &tvb_topology_end_offset) ){
+                        if ( !megaco_find_uint8_to(tvb, tvb_command_start_offset, tvb_transaction_end_offset, '}', &tvb_topology_end_offset) ){
                             expert_add_info_format(pinfo, sub_ti, &ei_megaco_parse_error, "Parse error: Missing \"}\"");
                             return tvb_captured_length(tvb);
                         }
 
-                        if ( !tvb_find_uint8_length(tvb, tvb_command_start_offset, tvb_transaction_end_offset, '}', &tvb_command_start_offset)){
+                        if ( !megaco_find_uint8_to(tvb, tvb_command_start_offset, tvb_transaction_end_offset, '}', &tvb_command_start_offset)){
                             expert_add_info_format(pinfo, sub_ti, &ei_megaco_parse_error, "Parse error: Missing \"{\"");
                             return tvb_captured_length(tvb);
                         }
@@ -1116,7 +1131,7 @@ nextcontext:
                         dissect_megaco_topologydescriptor(tvb, megaco_tree_command_line, tvb_topology_end_offset-1, tvb_command_start_offset+1);
 
                         /* Command after Topology Descriptor */
-                        if ( !tvb_find_uint8_length(tvb, tvb_topology_end_offset + 1, tvb_transaction_end_offset, ',', &tvb_command_start_offset)){
+                        if ( !megaco_find_uint8_to(tvb, tvb_topology_end_offset + 1, tvb_transaction_end_offset, ',', &tvb_command_start_offset)){
                             /* No Command present after Topology Descriptor */
                             break;
 
@@ -1149,7 +1164,7 @@ nextcontext:
                     tvb_command_start_offset = tvb_command_start_offset+2;
                 }
 
-                if (!tvb_find_uint8_length(tvb, tvb_command_start_offset + 1, tvb_transaction_end_offset, '=', &tvb_offset)) {
+                if (!megaco_find_uint8_to(tvb, tvb_command_start_offset + 1, tvb_transaction_end_offset, '=', &tvb_offset)) {
                     proto_tree_add_expert_format(megaco_tree, pinfo, &ei_megaco_parse_error, tvb, tvb_command_start_offset, len+1, "Parse error: Missing \"=\"");
                     return tvb_captured_length(tvb);
                 }
@@ -1427,7 +1442,7 @@ nextcontext:
                         tap_queue_packet(megaco_tap, pinfo, cmd);
                     }
 
-                    if (!tvb_find_uint8_length(tvb, tvb_command_start_offset, tvb_transaction_end_offset, '=', &tvb_offset)) {
+                    if (!megaco_find_uint8_to(tvb, tvb_command_start_offset, tvb_transaction_end_offset, '=', &tvb_offset)) {
                         expert_add_info_format(pinfo, sub_ti, &ei_megaco_parse_error, "Parse error: Missing \"=\"");
                         return tvb_captured_length(tvb);
                     }
@@ -1513,8 +1528,10 @@ nextcontext:
                                 tvb_format_text(pinfo->pool, tvb, tvb_offset,
                                     tokenlen));
 
-                            term->len = tokenlen;
-                            term->buffer = (const uint8_t*)(term->str = tvb_format_text(pinfo->pool, tvb, tvb_offset, tokenlen));
+                            term->str = tvb_format_text(pinfo->pool, tvb, tvb_offset, tokenlen);
+                            term->buffer = (const uint8_t*)term->str;
+                            /* The formatted text can be shorter than the packet bytes */
+                            term->len = (int)strlen(term->str);
 
                             gcp_cmd_add_term(msg, trx, cmd, term, wild_term, pinfo, keep_persistent_data);
                             break;
@@ -1531,7 +1548,7 @@ nextcontext:
             if ( LBRKT_counter != 0 && tvb_current_offset != tvb_command_end_offset){
 
                 unsigned tvb_descriptors_start_offset, tvb_descriptors_end_offset;
-                tvb_find_uint8_length(tvb, tvb_command_start_offset, tvb_transaction_end_offset, '{', &tvb_descriptors_start_offset);
+                megaco_find_uint8_to(tvb, tvb_command_start_offset, tvb_transaction_end_offset, '{', &tvb_descriptors_start_offset);
 
                 tvb_descriptors_end_offset = tvb_descriptors_start_offset;
                 if ( tvb_descriptors_end_offset > tvb_transaction_end_offset )
@@ -1539,7 +1556,7 @@ nextcontext:
 
                 while ( LBRKT_counter > 0 ){
 
-                    tvb_find_uint8_length(tvb, tvb_descriptors_end_offset + 1, tvb_transaction_end_offset, '}', &tvb_descriptors_end_offset);
+                    megaco_find_uint8_to(tvb, tvb_descriptors_end_offset + 1, tvb_transaction_end_offset, '}', &tvb_descriptors_end_offset);
                     LBRKT_counter--;
 
                 }
@@ -1744,12 +1761,12 @@ dissect_megaco_mediadescriptor(tvbuff_t *tvb, proto_tree *megaco_tree_command_li
 
         mediaParm = find_megaco_mediaParm_names(tvb, tvb_current_offset, tokenlen);
 
-        if (!tvb_find_uint8_length(tvb, tvb_next_offset, tvb_last_RBRKT, '{', &tvb_LBRKT)) {
+        if (!megaco_find_uint8_to(tvb, tvb_next_offset, tvb_last_RBRKT, '{', &tvb_LBRKT)) {
             // Not found, use the end offset.
             tvb_LBRKT = tvb_last_RBRKT;
         }
 
-        if (!tvb_find_uint8_length(tvb, tvb_current_offset + 1, tvb_last_RBRKT, '}', &tvb_RBRKT)) {
+        if (!megaco_find_uint8_to(tvb, tvb_current_offset + 1, tvb_last_RBRKT, '}', &tvb_RBRKT)) {
             // Not found, use the end offset.
             tvb_RBRKT = tvb_last_RBRKT;
         }
@@ -1783,7 +1800,7 @@ dissect_megaco_mediadescriptor(tvbuff_t *tvb, proto_tree *megaco_tree_command_li
             break;
         case MEGACO_STREAM_TOKEN:
             save_offset = tvb_current_offset;
-            tvb_find_uint8_length(tvb, tvb_previous_offset, tvb_last_RBRKT, '=', &equal_offset);
+            megaco_find_uint8_to(tvb, tvb_previous_offset, tvb_last_RBRKT, '=', &equal_offset);
             tvb_current_offset = megaco_tvb_skip_wsp(tvb, equal_offset+1);
             tvb_offset = megaco_tvb_skip_wsp_return(tvb, tvb_LBRKT-1);
             tokenlen =  tvb_offset - tvb_current_offset;
@@ -1812,17 +1829,12 @@ dissect_megaco_mediadescriptor(tvbuff_t *tvb, proto_tree *megaco_tree_command_li
             break;
         };
         /* more parameters ? */
-        if ( !tvb_find_uint8_length(tvb, tvb_current_offset + 1, tvb_last_RBRKT, ',', &tvb_next_offset)){
-            /* (raw formatting removed)
-               tokenlen = tvb_next_offset - tvb_RBRKT+1;
-               proto_tree_add_format_text(megaco_mediadescriptor_tree, tvb, tvb_RBRKT, tokenlen); */
-            tvb_previous_offset = tvb_next_offset+1;
-        } else{
+        if (megaco_find_uint8_to(tvb, tvb_current_offset + 1, tvb_last_RBRKT, ',', &tvb_next_offset)) {
             if (tvb_next_offset > tvb_last_RBRKT) {
                 tvb_next_offset = tvb_last_RBRKT;
             }
-            /* Add the trailing '}' (raw formatting removed) */
-            /* proto_tree_add_format_text(megaco_mediadescriptor_tree, tvb, tvb_RBRKT, 1); */
+            tvb_previous_offset = tvb_next_offset+1;
+        } else {
             tvb_previous_offset = tvb_last_RBRKT;
         }
 
@@ -1900,6 +1912,9 @@ dissect_megaco_h245(tvbuff_t *tvb, packet_info *pinfo, proto_tree *megaco_tree, 
 
             buf[i]=(uint8_t)val;
             i++;
+            if (i >= 10240) {
+                break;
+            }
         }
         if(i==0){
             return;
@@ -1978,6 +1993,9 @@ dissect_megaco_h324_h223caprn(tvbuff_t *tvb, packet_info *pinfo, proto_tree *meg
 
             buf[i]=(uint8_t)val;
             i++;
+            if (i >= 10240) {
+                break;
+            }
         }
         if(i==0){
             return;
@@ -2142,7 +2160,7 @@ dissect_megaco_signaldescriptor(tvbuff_t *tvb, packet_info *pinfo, proto_tree *m
       return;                               /* and return */
     }
 
-    LBRKT_found = tvb_find_uint8_length(tvb, tvb_previous_offset, tvb_signals_end_offset, '{', &tvb_LBRKT);
+    LBRKT_found = megaco_find_uint8_to(tvb, tvb_previous_offset, tvb_signals_end_offset, '{', &tvb_LBRKT);
     if (LBRKT_found == false) {
       // This should not happen, because we should at least find the '{' found
       // above at tvb_current_offset. DISSECTOR_ASSERT?
@@ -2168,10 +2186,10 @@ dissect_megaco_signaldescriptor(tvbuff_t *tvb, packet_info *pinfo, proto_tree *m
 
         do {
 
-            tvb_find_uint8_length(tvb, tvb_RBRKT+1, tvb_signals_end_offset, '}', &tvb_RBRKT);
-            LBRKT_found = tvb_find_uint8_length(tvb, tvb_LBRKT, tvb_signals_end_offset, '{', &tvb_LBRKT);
+            megaco_find_uint8_to(tvb, tvb_RBRKT+1, tvb_signals_end_offset, '}', &tvb_RBRKT);
+            LBRKT_found = megaco_find_uint8_to(tvb, tvb_LBRKT, tvb_signals_end_offset, '{', &tvb_LBRKT);
 
-            found  = tvb_find_uint8_length(tvb, tvb_previous_offset, tvb_signals_end_offset, ',', &tvb_current_offset);
+            found  = megaco_find_uint8_to(tvb, tvb_previous_offset, tvb_signals_end_offset, ',', &tvb_current_offset);
 
             if (found == false || tvb_current_offset > tvb_signals_end_offset){
                 tvb_current_offset = tvb_signals_end_offset;
@@ -2191,14 +2209,14 @@ dissect_megaco_signaldescriptor(tvbuff_t *tvb, packet_info *pinfo, proto_tree *m
 
                 while (LBRKT_found == true && tvb_RBRKT > tvb_LBRKT ){
 
-                    LBRKT_found = tvb_find_uint8_length(tvb, tvb_LBRKT+1, tvb_signals_end_offset, '{', &tvb_LBRKT);
+                    LBRKT_found = megaco_find_uint8_to(tvb, tvb_LBRKT+1, tvb_signals_end_offset, '{', &tvb_LBRKT);
                     if ( tvb_LBRKT < tvb_RBRKT && LBRKT_found == true)
-                        tvb_find_uint8_length(tvb, tvb_RBRKT+1, tvb_signals_end_offset, '}', &tvb_RBRKT);
+                        megaco_find_uint8_to(tvb, tvb_RBRKT+1, tvb_signals_end_offset, '}', &tvb_RBRKT);
                 }
 
             }
 
-            found = tvb_find_uint8_length(tvb, tvb_previous_offset, tvb_signals_end_offset, '{', &tvb_help_offset);
+            found = megaco_find_uint8_to(tvb, tvb_previous_offset, tvb_signals_end_offset, '{', &tvb_help_offset);
 
             /* if there are signalparameter  */
 
@@ -2232,7 +2250,7 @@ dissect_megaco_signaldescriptor(tvbuff_t *tvb, packet_info *pinfo, proto_tree *m
                 /* proto_tree_add_format_text( megaco_requestedsignal_tree, tvb, tvb_RBRKT, 1); */
             }
 
-            found = tvb_find_uint8_length(tvb, tvb_RBRKT, tvb_signals_end_offset, ',', &tvb_current_offset);
+            found = megaco_find_uint8_to(tvb, tvb_RBRKT, tvb_signals_end_offset, ',', &tvb_current_offset);
 
             if (found == false || tvb_current_offset > tvb_signals_end_offset || tvb_current_offset < tvb_previous_offset){
                 tvb_current_offset = tvb_signals_end_offset;
@@ -2466,7 +2484,7 @@ dissect_megaco_servicechangedescriptor(tvbuff_t *tvb, packet_info* pinfo, proto_
     unsigned    reason;
     bool        reason_valid;
 
-    tvb_find_uint8_length(tvb, tvb_previous_offset, tvb_RBRKT, '{', &tvb_LBRKT);
+    megaco_find_uint8_to(tvb, tvb_previous_offset, tvb_RBRKT, '{', &tvb_LBRKT);
     /*
     if (tvb_LBRKT == -1)
         return;
@@ -2487,7 +2505,7 @@ dissect_megaco_servicechangedescriptor(tvbuff_t *tvb, packet_info* pinfo, proto_
         tokenlen = tvb_offset - tvb_previous_offset;
         token_index = find_megaco_megaco_serviceChangeParm_names(tvb, tvb_previous_offset, tokenlen);
 
-        found = tvb_find_uint8_length(tvb, tvb_offset, tvb_RBRKT, ',', &tvb_offset);
+        found = megaco_find_uint8_to(tvb, tvb_offset, tvb_RBRKT, ',', &tvb_offset);
         if ((found == false)||(tvb_offset >=tvb_RBRKT)){
             more_params = false;
             tvb_offset = megaco_tvb_skip_wsp_return(tvb, tvb_RBRKT-1);
@@ -2506,7 +2524,7 @@ dissect_megaco_servicechangedescriptor(tvbuff_t *tvb, packet_info* pinfo, proto_
             /* As the reason code ( if a digit ) can be in quoted string or 'just' digit
              * look for a nine and hope for the best.
              */
-            found = tvb_find_uint8_length(tvb, tvb_previous_offset, tvb_RBRKT, '9', &tvb_current_offset);
+            found = megaco_find_uint8_to(tvb, tvb_previous_offset, tvb_RBRKT, '9', &tvb_current_offset);
             if ( found == false)
                 break;
 
@@ -2569,7 +2587,7 @@ dissect_megaco_statisticsdescriptor(tvbuff_t *tvb, proto_tree *megaco_tree_comma
     unsigned tokenlen;
     proto_tree  *megaco_statisticsdescriptor_tree;
     proto_item  *megaco_statisticsdescriptor_ti;
-    unsigned tvb_help_offset, param_start_offset, param_end_offset = 0;
+    unsigned tvb_help_offset, param_start_offset, param_end_offset;
 
     /* statisticsDescriptor = StatsToken LBRKT statisticsParameter
      *                        *(COMMA statisticsParameter ) RBRKT
@@ -2757,8 +2775,8 @@ dissect_megaco_Packagesdescriptor(tvbuff_t *tvb, packet_info *pinfo _U_, proto_t
     megaco_packagesdescriptor_ti = proto_tree_add_item(megaco_tree_command_line,hf_megaco_packages_descriptor,tvb,tvb_previous_offset,tokenlen, ENC_UTF_8);
     megaco_packagesdescriptor_tree = proto_item_add_subtree(megaco_packagesdescriptor_ti, ett_megaco_packagesdescriptor);
 
-    found = tvb_find_uint8_length(tvb, tvb_previous_offset, tvb_RBRKT, '=', &tvb_current_offset);
-    tvb_find_uint8_length(tvb, tvb_previous_offset, tvb_RBRKT, '{', &tvb_next_offset);
+    found = megaco_find_uint8_to(tvb, tvb_previous_offset, tvb_RBRKT, '=', &tvb_current_offset);
+    megaco_find_uint8_to(tvb, tvb_previous_offset, tvb_RBRKT, '{', &tvb_next_offset);
 
     if ( tvb_current_offset < tvb_RBRKT && found == true ){
 
@@ -2781,10 +2799,11 @@ dissect_megaco_Packagesdescriptor(tvbuff_t *tvb, packet_info *pinfo _U_, proto_t
 
         do {
 
-            tvb_find_uint8_length(tvb, tvb_RBRKT+1, tvb_packages_end_offset, '}', &tvb_RBRKT);
-            tvb_LBRKT_found = tvb_find_uint8_length(tvb, tvb_LBRKT, tvb_packages_end_offset, '{', &tvb_LBRKT);
+            megaco_find_uint8_to(tvb, tvb_RBRKT+1, tvb_packages_end_offset, '}', &tvb_RBRKT);
+            tvb_LBRKT_found = megaco_find_uint8_to(tvb, tvb_LBRKT, tvb_packages_end_offset, '{', &tvb_LBRKT);
 
-            found  = tvb_find_uint8_length(tvb, tvb_previous_offset, tvb_packages_end_offset, ',', &tvb_current_offset);
+            /* Find the comma that delimits the next packagesItem */
+            found  = megaco_find_uint8_to(tvb, tvb_previous_offset, tvb_packages_end_offset, ',', &tvb_current_offset);
 
             if (found == false || tvb_current_offset > tvb_packages_end_offset){
                 tvb_current_offset = tvb_packages_end_offset;
@@ -2804,9 +2823,9 @@ dissect_megaco_Packagesdescriptor(tvbuff_t *tvb, packet_info *pinfo _U_, proto_t
 
                 while (tvb_LBRKT_found == true && tvb_RBRKT > tvb_LBRKT ){
 
-                    tvb_LBRKT_found = tvb_find_uint8_length(tvb, tvb_LBRKT+1, tvb_packages_end_offset, '{', &tvb_LBRKT);
+                    tvb_LBRKT_found = megaco_find_uint8_to(tvb, tvb_LBRKT+1, tvb_packages_end_offset, '{', &tvb_LBRKT);
                     if ( tvb_LBRKT < tvb_RBRKT && tvb_LBRKT_found == true)
-                        tvb_find_uint8_length(tvb, tvb_RBRKT+1, tvb_packages_end_offset, '}', &tvb_RBRKT);
+                        megaco_find_uint8_to(tvb, tvb_RBRKT+1, tvb_packages_end_offset, '}', &tvb_RBRKT);
                 }
 
             }
@@ -2815,18 +2834,13 @@ dissect_megaco_Packagesdescriptor(tvbuff_t *tvb, packet_info *pinfo _U_, proto_t
 
             proto_tree_add_format_text(megaco_packagesdescriptor_tree, tvb, tvb_previous_offset, tokenlen);
 
-            found = tvb_find_uint8_length(tvb, tvb_RBRKT, tvb_packages_end_offset, ',', &tvb_current_offset);
-
-            if (found == false || tvb_current_offset > tvb_packages_end_offset ){
-                tvb_current_offset = tvb_packages_end_offset;
-            }
-
+            /* Move past the comma and any LWSP */
             tvb_previous_offset = megaco_tvb_skip_wsp(tvb, tvb_current_offset+1);
 
             tvb_LBRKT = tvb_previous_offset;
             tvb_RBRKT = tvb_previous_offset;
 
-        } while ( tvb_current_offset < tvb_packages_end_offset );
+        } while ( tvb_previous_offset < tvb_packages_end_offset );
     }
 
 }
@@ -2933,7 +2947,7 @@ dissect_megaco_errordescriptor(tvbuff_t *tvb, packet_info* pinfo, proto_tree *me
     proto_tree*         error_tree;
     bool                error_code_valid;
 
-    tvb_find_uint8_length(tvb, tvb_previous_offset , tvb_RBRKT, '=', &tvb_current_offset);
+    megaco_find_uint8_to(tvb, tvb_previous_offset , tvb_RBRKT, '=', &tvb_current_offset);
     tvb_current_offset = megaco_tvb_skip_wsp(tvb, tvb_current_offset +1);
 
     tokenlen =  (tvb_RBRKT) - tvb_previous_offset+1;
@@ -2949,8 +2963,8 @@ dissect_megaco_errordescriptor(tvbuff_t *tvb, packet_info* pinfo, proto_tree *me
         expert_add_info(pinfo, item, &ei_megaco_error_code_invalid);
 
     /* Get the error string (even though we have a value_string that should match) */
-    tvb_find_uint8_length(tvb, tvb_current_offset, tvb_RBRKT, '\"', &tvb_previous_offset);
-    tvb_find_uint8_length(tvb, tvb_previous_offset+1, tvb_RBRKT, '\"', &tvb_current_offset);
+    megaco_find_uint8_to(tvb, tvb_current_offset, tvb_RBRKT, '\"', &tvb_previous_offset);
+    megaco_find_uint8_to(tvb, tvb_previous_offset+1, tvb_RBRKT, '\"', &tvb_current_offset);
 
     tokenlen =  tvb_current_offset - tvb_previous_offset-1;
     proto_tree_add_item(error_tree, hf_megaco_error_string, tvb, tvb_previous_offset+1, tokenlen, ENC_UTF_8);
@@ -2962,6 +2976,7 @@ dissect_megaco_TerminationStatedescriptor(tvbuff_t *tvb, packet_info *pinfo, pro
     unsigned tokenlen;
     unsigned tvb_offset, tvb_current_offset=0;
     uint8_t tempchar;
+    bool more;
 
     proto_tree  *megaco_TerminationState_tree, *megaco_TerminationState_ti;
 
@@ -2976,9 +2991,11 @@ dissect_megaco_TerminationStatedescriptor(tvbuff_t *tvb, packet_info *pinfo, pro
         if ((tempchar >= 'a') && (tempchar <= 'z'))
             tempchar = tempchar - 0x20;
 
-        if (tvb_find_uint8_remaining(tvb, tvb_current_offset, ',', &tvb_offset)) {
+        more = tvb_find_uint8_remaining(tvb, tvb_current_offset, ',', &tvb_offset);
+        /* tvb_offset is at the ',' or, for the last value, at the end of
+         * the descriptor; exclude the closing '}' there. */
+        if (!more && tvb_offset > tvb_current_offset)
             tvb_offset--;
-        }
         tokenlen = tvb_offset - tvb_current_offset;
         switch ( tempchar ){
 
@@ -3008,6 +3025,8 @@ dissect_megaco_TerminationStatedescriptor(tvbuff_t *tvb, packet_info *pinfo, pro
             break;
         }
 
+        if (!more)
+            break;
         tvb_current_offset = megaco_tvb_skip_wsp(tvb, tvb_offset + 1);
     }
     /* (raw formatting removed)
@@ -3150,7 +3169,7 @@ dissect_megaco_LocalControldescriptor(tvbuff_t *tvb, proto_tree *megaco_mediades
     unsigned tokenlen;
     unsigned token_name_len;
     unsigned tvb_offset = 0, tvb_help_offset, tvb_current_offset = 0, endoff;
-    int token_index = 0;
+    int token_index;
     char *msg;
     proto_item* item;
     uint32_t dscp;
@@ -3268,7 +3287,7 @@ dissect_megaco_LocalControldescriptor(tvbuff_t *tvb, proto_tree *megaco_mediades
             break;
 
         case MEGACO_DS_DSCP:
-            tvb_get_string_uint(tvb, tvb_current_offset, 3, ENC_STR_NUM, &dscp, &endoff);
+            tvb_get_string_uint(tvb, tvb_current_offset, 3, ENC_STR_HEX, &dscp, &endoff);
             item = proto_tree_add_uint(megaco_LocalControl_tree, hf_megaco_ds_dscp, tvb,
                 tvb_help_offset, 1, dscp);
             proto_item_set_len(item, tvb_offset-tvb_help_offset);
@@ -3433,7 +3452,7 @@ dissect_megaco_descriptors(tvbuff_t *tvb, proto_tree *megaco_command_tree, packe
             break;
         case MEGACO_MEDIA_TOKEN:
             /*TODO: Move this to the top when all branches fixed !!!*/
-            tvb_find_uint8_length(tvb, tvb_previous_offset,tvb_descriptors_end_offset, '{', &temp_offset);
+            megaco_find_uint8_to(tvb, tvb_previous_offset, tvb_descriptors_end_offset, '{', &temp_offset);
             save_offset = tvb_previous_offset;
 
             tvb_previous_offset = megaco_tvb_skip_wsp(tvb, temp_offset +1);
@@ -3519,7 +3538,7 @@ static void tvb_raw_text_add(tvbuff_t *tvb, proto_tree *tree){
 * Returns: The position in tvb of the first non-whitespace
 */
 static unsigned megaco_tvb_skip_wsp(tvbuff_t* tvb, unsigned offset ){
-    unsigned counter = offset;
+    unsigned counter;
     unsigned end = tvb_reported_length(tvb);
 
     for(counter = offset; counter < end &&
@@ -3528,7 +3547,7 @@ static unsigned megaco_tvb_skip_wsp(tvbuff_t* tvb, unsigned offset ){
 }
 
 static unsigned megaco_tvb_skip_wsp_return(tvbuff_t* tvb, unsigned offset){
-    unsigned counter = offset;
+    unsigned counter;
     unsigned end = 0;
 
     for(counter = offset; counter > end &&
@@ -3578,7 +3597,7 @@ megaco_fmt_content( char *result, uint32_t context )
         (void) g_strlcpy(result, val_to_str_const(context, megaco_context_vals, "Unknown"), ITEM_LABEL_LENGTH);
         break;
     default:
-        snprintf( result, ITEM_LABEL_LENGTH, "%d", context);
+        snprintf( result, ITEM_LABEL_LENGTH, "%u", context);
     }
 }
 

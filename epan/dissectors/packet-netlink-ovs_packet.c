@@ -103,7 +103,7 @@ dissect_ovs_packet_attrs(tvbuff_t *tvb, void *data,
 {
 	struct netlink_ovs_packet_info *info =
 		(struct netlink_ovs_packet_info *) data;
-	enum ws_ovs_packet_attr type = (enum ws_ovs_packet_attr) nla_type;
+	enum ws_ovs_packet_attr type = (enum ws_ovs_packet_attr) (nla_type & NLA_TYPE_MASK);
 	uint32_t value;
 
 	DISSECTOR_ASSERT(info);
@@ -135,23 +135,31 @@ dissect_ovs_packet_attrs(tvbuff_t *tvb, void *data,
 		return 1;
 
 	case WS_OVS_PACKET_ATTR_MRU:
+		if (len != 2)
+			return 0;
 		proto_tree_add_item_ret_uint(tree, hf_ovs_packet_mru, tvb,
 			offset, 2, nl_data->encoding, &value);
 		proto_item_append_text(tree, ": %u", value);
 		return 1;
 
 	case WS_OVS_PACKET_ATTR_LEN:
+		if (len != 4)
+			return 0;
 		proto_tree_add_item_ret_uint(tree, hf_ovs_packet_len, tvb,
 			offset, 4, nl_data->encoding, &value);
 		proto_item_append_text(tree, ": %u", value);
 		return 1;
 
 	case WS_OVS_PACKET_ATTR_HASH:
+		if (len != 4)
+			return 0;
 		proto_tree_add_item(tree, hf_ovs_packet_hash, tvb,
 			offset, 4, nl_data->encoding);
 		return 1;
 
 	case WS_OVS_PACKET_ATTR_UPCALL_PID:
+		if (len != 4)
+			return 0;
 		proto_tree_add_item_ret_uint(tree, hf_ovs_packet_upcall_pid,
 			tvb, offset, 4, nl_data->encoding, &value);
 		proto_item_append_text(tree, ": %u", value);
@@ -172,7 +180,8 @@ dissect_netlink_ovs_packet(tvbuff_t *tvb, packet_info *pinfo,
 	proto_item *pi;
 	int offset;
 
-	DISSECTOR_ASSERT(genl_info);
+	if (!genl_info)
+		return 0;
 
 	col_set_str(pinfo->cinfo, COL_PROTOCOL, "ovs_packet");
 	col_clear(pinfo->cinfo, COL_INFO);

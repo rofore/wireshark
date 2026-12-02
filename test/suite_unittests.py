@@ -10,7 +10,12 @@
 #
 '''EPAN unit tests'''
 
+import os
 import subprocess
+import sys
+from pathlib import Path
+
+import pytest
 
 
 class TestUnitTests:
@@ -50,11 +55,26 @@ class TestUnitTests:
             '--verbose'
         ), env=base_env)
 
+    def test_unit_wiretap(self, program, base_env):
+        """Wiretap unit tests"""
+        subprocess.check_call((program('test_wiretap'), '--verbose'), env=base_env)
+
     def test_unit_wsutil(self, program, base_env):
         '''wsutil unit tests'''
         subprocess.check_call((program('test_wsutil'),
             '--verbose'
         ), env=base_env)
+
+    def test_unit_qt_zoom_scaling(self, program_path, base_env):
+        '''qt_zoom_scaling_test'''
+        prog = os.path.join(program_path, 'qt_zoom_scaling_test' +
+            ('.exe' if sys.platform.startswith('win32') else ''))
+        if not os.access(prog, os.X_OK):
+            pytest.skip('Qt not built')
+        stylesheets = Path(__file__).resolve().parent.parent / 'ui' / 'stylesheets'
+        files = sorted(stylesheets.rglob('*.qss'))
+        assert files, 'no stylesheets found'
+        subprocess.check_call([prog, '1.21', *map(str, files)], env=base_env)
 
     def test_unit_fieldcount(self, cmd_tshark, test_env):
         '''fieldcount'''
@@ -64,7 +84,7 @@ class Proto:
     """Data for a protocol."""
     def __init__(self, line):
         data = line.split("\t")
-        assert len(data) == 3, "expected 3 columns in %s" % data
+        assert len(data) == 3, f"expected 3 columns in {data}"
         assert data[0] == "P"
         self.name = data[1]
         self.abbrev = data[2]
@@ -73,7 +93,7 @@ class Field:
     """Data for a field."""
     def __init__(self, line):
         data = line.split("\t")
-        assert len(data) == 8, "expected 8 columns in %s" % data
+        assert len(data) == 8, f"expected 8 columns in {data}"
         assert data[0] == "F"
         self.name = data[1]
         self.abbrev = data[2]
@@ -97,12 +117,12 @@ class TestUnitFtSanity:
 
         err_list = []
         for field in fields:
-            if field.bitmask != 0:
-                if field.ftype.find("FT_UINT") != 0 and \
-                        field.ftype.find("FT_INT") != 0 and \
-                        field.ftype != "FT_BOOLEAN" and \
-                        field.ftype != "FT_CHAR":
-                    err_list.append("%s has a bitmask 0x%x but is type %s" % \
-                            (field.abbrev, field.bitmask, field.ftype))
+            if (field.bitmask != 0 and
+                field.ftype.find("FT_UINT") != 0 and
+                field.ftype.find("FT_INT") != 0 and
+                field.ftype != "FT_BOOLEAN" and
+                field.ftype != "FT_CHAR"):
+
+                err_list.append(f"{field.abbrev} has a bitmask 0x{field.bitmask} but is type {field.ftype}")
 
         assert len(err_list) == 0, 'Found field type errors: \n' + '\n'.join(err_list)

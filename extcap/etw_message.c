@@ -23,7 +23,7 @@ ULONGLONG g_num_events;
 * length attribute, the size is inferred from the data type. The length will be zero for variable
 * length, null-terminated strings and structures.
 */
-static DWORD GetPropertyLength(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, USHORT i, PUSHORT PropertyLength)
+static DWORD GetPropertyLength(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, ULONG i, PUSHORT PropertyLength)
 {
     DWORD status = ERROR_SUCCESS;
     PROPERTY_DATA_DESCRIPTOR DataDescriptor = { 0 };
@@ -36,13 +36,22 @@ static DWORD GetPropertyLength(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, US
     */
     if ((pInfo->EventPropertyInfoArray[i].Flags & PropertyParamLength) == PropertyParamLength)
     {
-        DWORD Length = 0;  // Expects the length to be defined by a UINT16 or UINT32
+        /* Expects the length to be defined by a UINT16 or UINT32 */
+        DWORD Length = 0;
         DWORD j = pInfo->EventPropertyInfoArray[i].lengthPropertyIndex;
+
+        if (j >= pInfo->PropertyCount)
+            return ERROR_EVT_INVALID_EVENT_DATA;
+
         DataDescriptor.PropertyName = ((ULONGLONG)(pInfo)+(ULONGLONG)pInfo->EventPropertyInfoArray[j].NameOffset);
         DataDescriptor.ArrayIndex = ULONG_MAX;
         status = TdhGetPropertySize(pEvent, 0, NULL, 1, &DataDescriptor, &PropertySize);
         if (status != ERROR_SUCCESS)
             return status;
+
+        if (PropertySize != sizeof(USHORT) && PropertySize != sizeof(DWORD))
+            return ERROR_EVT_INVALID_EVENT_DATA;
+
         status = TdhGetProperty(pEvent, 0, NULL, 1, &DataDescriptor, PropertySize, (PBYTE)&Length);
         *PropertyLength = (USHORT)Length;
     }
@@ -73,7 +82,7 @@ static DWORD GetPropertyLength(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, US
             }
             else
             {
-                ws_debug("Event %d Unexpected length of 0 for intype %d and outtype %d", g_num_events,
+                ws_debug("Event %llu Unexpected length of 0 for intype %d and outtype %d", g_num_events,
                     pInfo->EventPropertyInfoArray[i].nonStructType.InType,
                     pInfo->EventPropertyInfoArray[i].nonStructType.OutType);
 
@@ -86,7 +95,7 @@ cleanup:
     return status;
 }
 
-static DWORD GetArraySize(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, USHORT i, PUSHORT ArraySize)
+static DWORD GetArraySize(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, ULONG i, PUSHORT ArraySize)
 {
     DWORD status = ERROR_SUCCESS;
     PROPERTY_DATA_DESCRIPTOR DataDescriptor = { 0 };
@@ -97,11 +106,19 @@ static DWORD GetArraySize(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, USHORT 
         /* Expects the count to be defined by a UINT16 or UINT32 */
         DWORD Count = 0;
         DWORD j = pInfo->EventPropertyInfoArray[i].countPropertyIndex;
+
+        if (j >= pInfo->PropertyCount)
+            return ERROR_EVT_INVALID_EVENT_DATA;
+
         DataDescriptor.PropertyName = ((ULONGLONG)(pInfo)+(ULONGLONG)(pInfo->EventPropertyInfoArray[j].NameOffset));
         DataDescriptor.ArrayIndex = ULONG_MAX;
         status = TdhGetPropertySize(pEvent, 0, NULL, 1, &DataDescriptor, &PropertySize);
         if (status != ERROR_SUCCESS)
             return status;
+
+        if (PropertySize != sizeof(USHORT) && PropertySize != sizeof(DWORD))
+            return ERROR_EVT_INVALID_EVENT_DATA;
+
         status = TdhGetProperty(pEvent, 0, NULL, 1, &DataDescriptor, PropertySize, (PBYTE)&Count);
         *ArraySize = (USHORT)Count;
     }
@@ -134,7 +151,7 @@ static DWORD GetMapInfo(PEVENT_RECORD pEvent, LPWSTR pMapName, PEVENT_MAP_INFO* 
     if (ERROR_NOT_FOUND == status)
     {
         /* This case is okay. */
-        status = ERROR_SUCCESS; 
+        status = ERROR_SUCCESS;
     }
 
 cleanup:
@@ -143,7 +160,7 @@ cleanup:
 }
 
 
-PBYTE extract_property(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, DWORD PointerSize, USHORT i, PBYTE pUserData, PBYTE pEndOfUserData, PROPERTY_KEY_VALUE* pExtract)
+PBYTE extract_property(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, DWORD PointerSize, ULONG i, PBYTE pUserData, PBYTE pEndOfUserData, PROPERTY_KEY_VALUE* pExtract)
 {
     TDHSTATUS status = ERROR_SUCCESS;
     USHORT PropertyLength = 0;
@@ -153,7 +170,7 @@ PBYTE extract_property(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, DWORD Poin
     USHORT ArraySize = 0;
     PEVENT_MAP_INFO pMapInfo = NULL;
     WCHAR formatted_data[MAX_LOG_LINE_LENGTH + 1];
-    DWORD formatted_data_size = sizeof(WCHAR) * MAX_LOG_LINE_LENGTH;
+    const DWORD formatted_data_size = sizeof(formatted_data);
     LPWSTR oversize_formatted_data = NULL;
 
     do
@@ -210,12 +227,12 @@ PBYTE extract_property(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, DWORD Poin
                 LastMember = pInfo->EventPropertyInfoArray[i].structType.StructStartIndex +
                     pInfo->EventPropertyInfoArray[i].structType.NumOfStructMembers;
 
-                for (USHORT j = pInfo->EventPropertyInfoArray[i].structType.StructStartIndex; j < LastMember; j++)
+                for (ULONG j = pInfo->EventPropertyInfoArray[i].structType.StructStartIndex; j < LastMember; j++)
                 {
                     pUserData = extract_property(pEvent, pInfo, PointerSize, j, pUserData, pEndOfUserData, pExtract);
                     if (NULL == pUserData)
                     {
-                        StringCbPrintf(pExtract->value, sizeof(pExtract->value), L"%s: extract_property of member %d failed 0x%x", pExtract->key, j, status);
+                        StringCbPrintf(pExtract->value, sizeof(pExtract->value), L"%s: extract_property of member %lu failed 0x%x", pExtract->key, j, status);
                         break;
                     }
                 }
@@ -239,6 +256,8 @@ PBYTE extract_property(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, DWORD Poin
 
                 /* Get the size of the buffer required for the formatted data. */
 
+                DWORD oversize_formatted_data_size = formatted_data_size;
+
                 status = TdhFormatProperty(
                     pInfo,
                     pMapInfo,
@@ -248,7 +267,7 @@ PBYTE extract_property(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, DWORD Poin
                     PropertyLength,
                     (USHORT)(pEndOfUserData - pUserData),
                     pUserData,
-                    &formatted_data_size,
+                    &oversize_formatted_data_size,
                     formatted_data,
                     &UserDataConsumed);
 
@@ -260,11 +279,11 @@ PBYTE extract_property(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, DWORD Poin
                         oversize_formatted_data = NULL;
                     }
 
-                    oversize_formatted_data = (LPWSTR)g_malloc(formatted_data_size);
+                    oversize_formatted_data = (LPWSTR)g_malloc(oversize_formatted_data_size);
                     if (oversize_formatted_data == NULL)
                     {
                         status = ERROR_OUTOFMEMORY;
-                        StringCbPrintf(pExtract->value, sizeof(pExtract->value), L"%s: Allocate FormattedData memory (size %d) for array item %d failed 0x%x", pExtract->key, formatted_data_size, k, status);
+                        StringCbPrintf(pExtract->value, sizeof(pExtract->value), L"%s: Allocate FormattedData memory (size %lu) for array item %d failed 0x%x", pExtract->key, formatted_data_size, k, status);
                         break;
                     }
 
@@ -278,14 +297,14 @@ PBYTE extract_property(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, DWORD Poin
                         PropertyLength,
                         (USHORT)(pEndOfUserData - pUserData),
                         pUserData,
-                        &formatted_data_size,
+                        &oversize_formatted_data_size,
                         oversize_formatted_data,
                         &UserDataConsumed);
                 }
 
                 if (ERROR_SUCCESS == status)
                 {
-                    if (formatted_data_size > sizeof(formatted_data) && oversize_formatted_data != NULL)
+                    if (oversize_formatted_data_size > formatted_data_size && oversize_formatted_data != NULL)
                     {
                         /* Any oversize FormattedData will be truncated */
                         StringCbCat(pExtract->value, sizeof(pExtract->value), oversize_formatted_data);
@@ -340,7 +359,7 @@ BOOL get_event_information(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO* pInfo)
         *pInfo = (TRACE_EVENT_INFO*)g_malloc(BufferSize);
         if (*pInfo == NULL)
         {
-            ws_debug("Event %d GetEventInformation Failed to allocate memory for event info (size=%lu).", g_num_events, BufferSize);
+            ws_debug("Event %llu GetEventInformation Failed to allocate memory for event info (size=%lu).", g_num_events, BufferSize);
             goto Exit;
         }
         /* Retrieve the event metadata. */

@@ -42,7 +42,7 @@ target_compile_definitions(uiqt_plugin PRIVATE
 set_target_properties(uiqt_plugin PROPERTIES
 	PREFIX "lib"
 	LINK_FLAGS "${WS_LINK_FLAGS}"
-	VERSION "0.0.0" SOVERSION 0
+	VERSION "0.0.${PROJECT_PATCH_VERSION}" SOVERSION 0
 	FOLDER "DLLs"
 	INSTALL_RPATH "${LIBRARY_INSTALL_RPATH}"
 )
@@ -50,7 +50,7 @@ if(MSVC)
 	set_target_properties(uiqt_plugin PROPERTIES LINK_FLAGS_DEBUG "${WS_MSVC_DEBUG_LINK_FLAGS}")
 endif()
 
-target_link_libraries(uiqt_plugin wsutil epan ${GLIB2_LIBRARIES})
+target_link_libraries(uiqt_plugin wsutil epan GLib2::GLib2)
 
 install(TARGETS uiqt_plugin
 	EXPORT WiresharkTargets

@@ -4,7 +4,7 @@
 * This file is auto generated, do not edit!
 * See tools/asterix/README.md for details.
 *
-* Data source: ['https://zoranbosnjak.github.io/asterix-specs', 'git revision: ec9b83df68e2ff9c24b9cb56547f2a1524b172ff']
+* Data source: ['https://zoranbosnjak.github.io/asterix-specs', 'git revision: 5cf64b635424891b9f7e5d8fc51f6531e5790f89']
 *
 * Generated definitions for ASTERIX dissector
 *
@@ -23774,8 +23774,8 @@ static int dissect_cat_21_ed_major_1_ed_minor_5_datafield_1381_re(tvbuff_t *tvb,
   offset+=1;
   proto_tree_add_bits_item(datablock_tree, expand_var_2136, tvb, (offset * 8) + 0, 1, ENC_BIG_ENDIAN);
   proto_tree_add_bits_item(datablock_tree, expand_var_2137, tvb, (offset * 8) + 1, 5, ENC_BIG_ENDIAN);
-  proto_item *spare_item_6 = proto_tree_add_bits_item(datablock_tree, hf_asterix_spare, tvb, (offset * 8) + 6, 1, ENC_NA);
-  check_spare_bits (tvb, (offset * 8) + 6, 1, spare_item_6);
+  proto_item *spare_item_5_6 = proto_tree_add_bits_item(datablock_tree, hf_asterix_spare, tvb, (offset * 8) + 6, 1, ENC_NA);
+  check_spare_bits (tvb, (offset * 8) + 6, 1, spare_item_5_6);
   proto_tree_add_bits_item(datablock_tree, expand_var_2138, tvb, (offset * 8) + 7, 1, ENC_BIG_ENDIAN);
   if (!asterix_extended_end(tvb, offset + 1 - 1))
   {

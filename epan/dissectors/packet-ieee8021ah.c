@@ -77,7 +77,7 @@ capture_ieee8021ah(const unsigned char *pd, int offset, int len, capture_packet_
 {
     uint16_t encap_proto;
 
-    if (!BYTES_ARE_IN_FRAME(offset, len, IEEE8021AH_LEN + 1))
+    if (!BYTES_ARE_IN_FRAME(offset, len, IEEE8021AH_LEN + 2))
         return false;
 
     encap_proto = pntohu16( &pd[offset + IEEE8021AH_LEN - 2] );
@@ -270,7 +270,7 @@ dissect_ieee8021ah_common(tvbuff_t *tvb, packet_info *pinfo,
 
     encap_proto = tvb_get_ntohs(tvb, IEEE8021AH_LEN - 2);
     proto_tree_add_uint(tree, hf_ieee8021ah_etype, tvb,
-                        IEEE8021AD_LEN - 2, 2, encap_proto);
+                        IEEE8021AH_LEN - 2, 2, encap_proto);
 
     /* 802.1ah I-tags are always followed by an ethertype; call next
        dissector based on ethertype */

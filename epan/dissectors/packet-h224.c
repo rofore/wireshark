@@ -225,8 +225,7 @@ dissect_h224_cme_client_data(tvbuff_t* tvb, proto_tree* tree, unsigned offset)
             offset++;
             proto_tree_add_item(ext_tree, hf_h224_response_code, tvb, offset, 1, ENC_BIG_ENDIAN);
             offset++;
-            proto_tree_add_item(ext_tree, hf_h224_number_of_clients, tvb, offset, 1, ENC_BIG_ENDIAN);
-            num = tvb_get_uint8(tvb, offset);
+            proto_tree_add_item_ret_uint8(ext_tree, hf_h224_number_of_clients, tvb, offset, 1, ENC_BIG_ENDIAN, &num);
             offset++;
             proto_tree_add_item(ext_tree, hf_h224_ex_caps_bit, tvb, offset, 1, ENC_BIG_ENDIAN);
             for (int i = 0; i < num; i++) {
@@ -247,7 +246,7 @@ dissect_h224_cme_client_data(tvbuff_t* tvb, proto_tree* tree, unsigned offset)
             offset++;
             proto_tree_add_item(ext_tree, hf_h224_ex_caps_bit, tvb, offset, 1, ENC_BIG_ENDIAN);
             oct = tvb_get_uint8(tvb, offset);
-            offset = dissect_h224_standard_clients_ids(tvb, ext_tree, offset, oct);
+            offset = dissect_h224_standard_clients_ids(tvb, ext_tree, offset, (oct & 0x7f));
             if ((oct & 0x7f) == 0x01) {
                 static int* const fecc_number_of_presets[] = {
                         &hf_h224_caps_reserved,
@@ -270,8 +269,7 @@ dissect_h224_cme_client_data(tvbuff_t* tvb, proto_tree* tree, unsigned offset)
                 offset++;
                 source_id = (oct & 0xf0) >> 4;
                 if (source_id > 5) {
-                    tvb_find_uint8_length(tvb, offset, FECC_MAX_LENGTH_ASCII_STR, 0, &zero_offset);
-                    if (zero_offset > offset) {
+                    if (tvb_find_uint8_length(tvb, offset, FECC_MAX_LENGTH_ASCII_STR, 0, &zero_offset) && zero_offset > offset) {
                         proto_tree_add_item(ext_tree, hf_h224_encoded_characters, tvb, offset, zero_offset - offset, ENC_ASCII);
                         offset = zero_offset;
                         proto_tree_add_item(ext_tree, hf_h224_end_octet, tvb, offset, 1, ENC_NA);
@@ -297,7 +295,7 @@ dissect_h224_cme_client_data(tvbuff_t* tvb, proto_tree* tree, unsigned offset)
             offset++;
             proto_tree_add_item(ext_tree, hf_h224_ex_caps_bit, tvb, offset, 1, ENC_BIG_ENDIAN);
             oct = tvb_get_uint8(tvb, offset);
-            offset = dissect_h224_standard_clients_ids(tvb, ext_tree, offset, oct);
+            offset = dissect_h224_standard_clients_ids(tvb, ext_tree, offset, (oct & 0x7f));
             break;
         default:
             break;
@@ -335,7 +333,7 @@ dissect_h224_fecc_client_data(tvbuff_t* tvb, proto_tree* tree, unsigned offset)
             offset++;
             proto_tree_add_item(ext_tree, hf_h224_message_reserved_b7b4, tvb, offset, 1, ENC_BIG_ENDIAN);
             oct = tvb_get_uint8(tvb, offset);
-            timeout = (oct & 0x0f) ? (oct * TIMEOUT_INTERVALS) : MAX_TIMEOUT_VALUE;
+            timeout = (oct & 0x0f) ? ((oct & 0x0f) * TIMEOUT_INTERVALS) : MAX_TIMEOUT_VALUE;
             proto_tree_add_uint_format(ext_tree, hf_h224_message_timeout, tvb, offset, 1, oct,"%u (%u milliseconds)", oct, timeout);
             offset++;
             break;
@@ -436,7 +434,7 @@ dissect_h224(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree, void* data _U_
     * - Extended Client ID - Two octets (0x7E, extended Client ID).
     * - Non-standard Client ID - Six octets (0x7F, country, manufacturer code, ID)
     */
-    oct = tvb_get_uint8(tvb, offset);
+    oct = tvb_get_uint8(tvb, offset) & 0x7f; /* bit 7 is reserved */
     offset = dissect_h224_standard_clients_ids(tvb, h224_tree, offset, oct);
 
     static int* const h224_flags[] = {

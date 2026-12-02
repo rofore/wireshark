@@ -314,7 +314,7 @@ static expert_field ei_mal_svalidator_timeout_multiplier;
 static expert_field ei_mal_svalidator_coordination_conn_inst;
 static expert_field ei_mal_svalidator_prod_cons_fault_count;
 
-static dissector_handle_t cipsafety_handle;
+//static dissector_handle_t cipsafety_handle;
 static dissector_handle_t cipsafety_base_data_handle;
 static dissector_handle_t cipsafety_extended_data_handle;
 static dissector_handle_t cipsafety_base_time_coord_handle;
@@ -688,7 +688,7 @@ dissect_cip_s_supervisor_data( proto_tree *item_tree,
                          ett_ssupervisor_configure_request_tunid_snn);
             pi = proto_tree_add_item(cmd_data_tree, hf_cip_ssupervisor_configure_request_ounid,
                                      tvb, offset+2+req_path_size+26, 10, ENC_NA);
-            dissect_unid(tvb, pinfo, offset+2+req_path_size+16, pi, "OUNID SNN",
+            dissect_unid(tvb, pinfo, offset+2+req_path_size+26, pi, "OUNID SNN",
                          hf_cip_ssupervisor_configure_request_ounid_snn_timestamp,
                          hf_cip_ssupervisor_configure_request_ounid_snn_date,
                          hf_cip_ssupervisor_configure_request_ounid_snn_time,
@@ -798,6 +798,10 @@ static int dissect_s_supervisor_exception_detail(proto_tree *tree, proto_item *i
 {
    uint32_t size;
    proto_tree_add_item_ret_uint(tree, hf_size, tvb, offset, 1, ENC_LITTLE_ENDIAN, &size);
+
+   /* The detail data does not fit in the packet: report it as malformed */
+   if (tvb_reported_length_remaining(tvb, offset+1) < size)
+      return 0;
 
    proto_tree_add_item(tree, hf_data, tvb, offset+1, size, ENC_NA );
    proto_item_set_len(item, size+1);
@@ -1109,7 +1113,7 @@ static int dissect_s_validator_app_data_path(packet_info *pinfo, proto_tree *tre
                                              proto_item *item _U_, tvbuff_t *tvb, int offset, int total_len)
 {
    proto_item* pi;
-   proto_tree* epath_tree = proto_tree_add_subtree(tree, tvb, 0, 0, ett_path, &pi, "Application Data Path: ");
+   proto_tree* epath_tree = proto_tree_add_subtree(tree, tvb, offset, total_len, ett_path, &pi, "Application Data Path: ");
    dissect_epath(tvb, pinfo, epath_tree, pi, offset, total_len, false, false, NULL, NULL, NO_DISPLAY, NULL, false);
    return total_len;
 }
@@ -1313,13 +1317,42 @@ dissect_class_svalidator_heur(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tre
  *
  * CRC handling
  *
+ * The CRCs are calculated over the values as they are
+ * sent, least significant octet first.
+ *
  ************************************************/
+static void triad_to_le_bytes(const cip_connection_triad_t* triad, uint8_t *buf)
+{
+    phtoleu16(buf, triad->VendorID);
+    phtoleu32(&buf[2], triad->DeviceSerialNumber);
+    phtoleu16(&buf[6], triad->ConnSerialNumber);
+}
+
+static uint8_t crc8_0x37_le16(uint16_t value, uint8_t crc)
+{
+    uint8_t buf[2];
+    phtoleu16(buf, value);
+    return crc8_0x37(buf, 2, crc);
+}
+
+static uint16_t crc16_0x080F_le16(uint16_t value, uint16_t crc)
+{
+    uint8_t buf[2];
+    phtoleu16(buf, value);
+    return crc16_0x080F_seed(buf, 2, crc);
+}
+
+static uint32_t crc32_0x5D6DCB_le16(uint16_t value, uint32_t crc)
+{
+    uint8_t buf[2];
+    phtoleu16(buf, value);
+    return crc32_0x5D6DCB_seed(buf, 2, crc);
+}
+
 static uint8_t compute_crc_s1_pid(const cip_connection_triad_t* triad)
 {
     uint8_t temp_buf[8];
-    memcpy(temp_buf, &triad->VendorID, 2);
-    memcpy(&temp_buf[2], &triad->DeviceSerialNumber, 4);
-    memcpy(&temp_buf[6], &triad->ConnSerialNumber, 2);
+    triad_to_le_bytes(triad, temp_buf);
 
     return crc8_0x37(temp_buf, 8, 0);
 }
@@ -1327,7 +1360,7 @@ static uint8_t compute_crc_s1_pid(const cip_connection_triad_t* triad)
 static uint8_t compute_crc_s1_timestamp(uint8_t pid_seed, uint8_t mode_byte_mask, uint16_t timestamp)
 {
     uint8_t mode_byte_crc = crc8_0x37(&mode_byte_mask, 1, pid_seed);
-    uint8_t timestamp_crc = crc8_0x37((uint8_t*)&timestamp, 2, mode_byte_crc);
+    uint8_t timestamp_crc = crc8_0x37_le16(timestamp, mode_byte_crc);
 
     return timestamp_crc;
 }
@@ -1353,9 +1386,7 @@ static uint8_t compute_crc_s2_data(uint8_t pid_seed, uint8_t mode_byte_mask, uin
 static uint16_t compute_crc_s3_pid(const cip_connection_triad_t* triad)
 {
     uint8_t temp_buf[8];
-    memcpy(temp_buf, &triad->VendorID, 2);
-    memcpy(&temp_buf[2], &triad->DeviceSerialNumber, 4);
-    memcpy(&temp_buf[6], &triad->ConnSerialNumber, 2);
+    triad_to_le_bytes(triad, temp_buf);
 
     return crc16_0x080F_seed(temp_buf, 8, 0);
 }
@@ -1369,7 +1400,7 @@ static uint16_t compute_crc_s3_base_data(uint16_t pid_seed, uint8_t mode_byte_ma
 
 static uint16_t compute_crc_s3_extended_data(uint16_t pid_seed, uint16_t rollover_value, uint8_t mode_byte_mask, const uint8_t *buf, int len)
 {
-    uint16_t rollover_crc = crc16_0x080F_seed((uint8_t*)&rollover_value, 2, pid_seed);
+    uint16_t rollover_crc = crc16_0x080F_le16(rollover_value, pid_seed);
     uint16_t mode_byte_crc = crc16_0x080F_seed(&mode_byte_mask, 1, rollover_crc);
 
     return crc16_0x080F_seed(buf, len, mode_byte_crc);
@@ -1380,7 +1411,7 @@ static uint16_t compute_crc_s3_time(uint16_t pid_seed, uint8_t ack_mcast_byte, u
     uint16_t mode_byte_crc = crc16_0x080F_seed(&ack_mcast_byte, 1, pid_seed);
     uint16_t timestamp_crc;
 
-    timestamp_crc = crc16_0x080F_seed((uint8_t*)&timestamp_value, 2, mode_byte_crc);
+    timestamp_crc = crc16_0x080F_le16(timestamp_value, mode_byte_crc);
 
     return timestamp_crc;
 }
@@ -1388,33 +1419,31 @@ static uint16_t compute_crc_s3_time(uint16_t pid_seed, uint8_t ack_mcast_byte, u
 static uint32_t compute_crc_s5_pid(const cip_connection_triad_t* triad)
 {
     uint8_t temp_buf[8];
-    memcpy(temp_buf, &triad->VendorID, 2);
-    memcpy(&temp_buf[2], &triad->DeviceSerialNumber, 4);
-    memcpy(&temp_buf[6], &triad->ConnSerialNumber, 2);
+    triad_to_le_bytes(triad, temp_buf);
 
     return crc32_0x5D6DCB_seed(temp_buf, 8, 0);
 }
 
 static uint32_t compute_crc_s5_short_data(uint32_t pid_seed, uint16_t rollover_value, uint8_t mode_byte_mask, uint16_t timestamp_value, const uint8_t *buf, int len)
 {
-    uint32_t rollover_crc = crc32_0x5D6DCB_seed((uint8_t*)&rollover_value, 2, pid_seed);
+    uint32_t rollover_crc = crc32_0x5D6DCB_le16(rollover_value, pid_seed);
     uint32_t mode_byte_crc = crc32_0x5D6DCB_seed(&mode_byte_mask, 1, rollover_crc);
     uint32_t data_crc, timestamp_crc;
 
     data_crc = crc32_0x5D6DCB_seed(buf, len, mode_byte_crc);
-    timestamp_crc = crc32_0x5D6DCB_seed((uint8_t*)&timestamp_value, 2, data_crc);
+    timestamp_crc = crc32_0x5D6DCB_le16(timestamp_value, data_crc);
 
     return timestamp_crc;
 }
 
 static uint32_t compute_crc_s5_long_data(uint32_t pid_seed, uint16_t rollover_value, uint8_t mode_byte_mask, uint16_t timestamp_value, const uint8_t *comp_buf, int len)
 {
-    uint32_t rollover_crc = crc32_0x5D6DCB_seed((uint8_t*)&rollover_value, 2, pid_seed);
+    uint32_t rollover_crc = crc32_0x5D6DCB_le16(rollover_value, pid_seed);
     uint32_t mode_byte_crc = crc32_0x5D6DCB_seed(&mode_byte_mask, 1, rollover_crc);
     uint32_t comp_data_crc, timestamp_crc;
 
     comp_data_crc = crc32_0x5D6DCB_seed(comp_buf, len, mode_byte_crc);
-    timestamp_crc = crc32_0x5D6DCB_seed((uint8_t*)&timestamp_value, 2, comp_data_crc);
+    timestamp_crc = crc32_0x5D6DCB_le16(timestamp_value, comp_data_crc);
 
     return timestamp_crc;
 }
@@ -1424,7 +1453,7 @@ static uint32_t compute_crc_s5_time(uint32_t pid_seed, uint8_t ack_mcast_byte, u
     uint32_t mode_byte_crc = crc32_0x5D6DCB_seed(&ack_mcast_byte, 1, pid_seed);
     uint32_t timestamp_crc;
 
-    timestamp_crc = crc32_0x5D6DCB_seed((uint8_t*)&timestamp_value, 2, mode_byte_crc);
+    timestamp_crc = crc32_0x5D6DCB_le16(timestamp_value, mode_byte_crc);
 
     return timestamp_crc;
 }
@@ -1920,7 +1949,7 @@ void add_safety_data_type_to_info_column(packet_info *pinfo, enum enip_connid_ty
 static void
 dissect_cip_safety_data( proto_tree *tree, proto_item *item, tvbuff_t *tvb, int item_length, packet_info *pinfo, cip_safety_info_t* safety_info)
 {
-   bool multicast = in4_addr_is_multicast(pntohu32(pinfo->dst.data));
+   bool multicast = (pinfo->dst.type == AT_IPv4) && in4_addr_is_multicast(pntohu32(pinfo->dst.data));
    bool server_dir = false;
    enum enip_connid_type conn_type = ECIDT_UNKNOWN;
    enum cip_safety_format_type format = CIP_SAFETY_BASE_FORMAT;
@@ -2041,6 +2070,13 @@ dissect_cip_safety_data( proto_tree *tree, proto_item *item, tvbuff_t *tvb, int 
          int io_data_size;
          uint16_t timestamp;
 
+         if (!short_format && (item_length%2 == 1))
+         {
+            /* Malformed packet, checked before the rollover state is updated */
+            expert_add_info(pinfo, item, &ei_mal_io);
+            return;
+         }
+
          if (short_format)
          {
             io_data_size = item_length-base_length;
@@ -2070,13 +2106,6 @@ dissect_cip_safety_data( proto_tree *tree, proto_item *item, tvbuff_t *tvb, int 
          else
          {
             /* 3 to 250 Byte Data section, Extended Format */
-            if (item_length%2 == 1)
-            {
-               /* Malformed packet */
-               expert_add_info(pinfo, item, &ei_mal_io);
-               return;
-            }
-
             dissect_extended_format_3_to_250_byte_data(pinfo, tree, tvb, io_data_size, compute_crc, &connection_triad, packet_data);
 
             if (multicast)
@@ -3120,7 +3149,7 @@ proto_register_cipsafety(void)
    expert_cip_safety = expert_register_protocol(proto_cipsafety);
    expert_register_field_array(expert_cip_safety, ei, array_length(ei));
 
-   cipsafety_handle = register_dissector( "cipsafety", dissect_cipsafety, proto_cipsafety);
+   /* cipsafety_handle = */ register_dissector( "cipsafety", dissect_cipsafety, proto_cipsafety);
 
    // Register different protocols for "Decode As".
    proto_cipsafety_base_data = proto_register_protocol_in_name_only("Common Industrial Protocol, Safety - Base - Data",

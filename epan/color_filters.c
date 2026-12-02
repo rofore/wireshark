@@ -27,6 +27,8 @@
 #include <wsutil/wslog.h>
 #include <wsutil/ws_assert.h>
 #include <wsutil/wmem/wmem_list.h>
+#include <wsutil/wsjson.h>
+#include <wsutil/json_dumper.h>
 
 #include <epan/packet.h>
 #include "color_filters.h"
@@ -36,7 +38,20 @@
 #include <epan/epan_dissect.h>
 
 /*
- * Each line in the colorfilters file has the following format:
+ * The coloring_rules.jsonc file is formatted as JSONC (jsonc.org). It
+ * must contain an array of named objects with the following key:value
+ * pairs:
+ * [
+ *   { "Filter name": {
+ *       "filter": "<display filter string>",
+ *       "foreground": "#rrggbb or rrggbb",
+ *       "background": "#rrggbb or rrggbb",
+ *       "enabled": "<boolean value>",
+ *     }
+ *   }
+ * ]
+ *
+ * Each line in the legacy colorfilters file has the following format:
  *
  * @<filter name>@<filter string>@[<background>][<foreground>]
  * Background and foreground colors are 16-bit comma-separated RGB
@@ -45,7 +60,11 @@
  * such as #RRGGBB instead.
  */
 
-static int read_filters_file(const char *path, FILE *f, void *user_data, color_filter_add_cb_func add_cb);
+static int read_filters_file(const char *path, FILE *f, void *user_data, color_filter_add_cb_func add_cb, bool require_json, bool keep_compiled);
+static int read_legacy_filters_file(const char *path, FILE *f, void *user_data, color_filter_add_cb_func add_cb, bool keep_compiled);
+static struct epan_dfilter *color_filter_compile_read(const char *name, const char *text, bool *enabled,
+                                                      bool compile_disabled, const char *path,
+                                                      const char *file_kind);
 
 /* the currently active filters */
 static GSList *color_filter_list;
@@ -58,9 +77,6 @@ static GSList *color_filter_valid_list;
 /* Color Filters can en-/disabled. */
 static bool filters_enabled = true;
 
-/* Session-level disabled (paused) filters */
-static GHashTable *session_disabled_filters;
-
 /* Remember if there are temporary coloring filters set to
  * add sensitivity to the "Reset Coloring 1-10" menu item
  */
@@ -72,7 +88,7 @@ color_filter_new(const char *name,          /* The name of the filter to create 
                  const char *filter_string, /* The string representing the filter */
                  color_t     *bg_color,      /* The background color */
                  color_t     *fg_color,      /* The foreground color */
-                 bool         disabled)      /* Is the filter disabled? */
+                 bool         enabled)       /* Is the filter enabled? */
 {
     color_filter_t *colorf;
 
@@ -81,7 +97,7 @@ color_filter_new(const char *name,          /* The name of the filter to create 
     colorf->filter_text         = g_strdup(filter_string);
     colorf->bg_color            = *bg_color;
     colorf->fg_color            = *fg_color;
-    colorf->disabled            = disabled;
+    colorf->enabled             = enabled;
     return colorf;
 }
 
@@ -114,7 +130,7 @@ color_filters_add_tmp(GSList **cfl)
         bg_color.red = RED_COMPONENT(cval);
         bg_color.green = GREEN_COMPONENT(cval);
         bg_color.blue = BLUE_COMPONENT(cval);
-        colorf = color_filter_new(name, NULL, &bg_color, &fg_color, true);
+        colorf = color_filter_new(name, NULL, &bg_color, &fg_color, false);
         colorf->filter_text = g_strdup("frame");
         *cfl = g_slist_append(*cfl, colorf);
 
@@ -150,7 +166,7 @@ color_filters_get_tmp(uint8_t filt_nr)
     cfl = g_slist_find_custom(color_filter_list, name, color_filters_find_by_name_cb);
     colorf = (color_filter_t*)cfl->data;
 
-    if (!colorf->disabled)
+    if (colorf->enabled)
         filter = g_strdup(colorf->filter_text);
 
     g_free(name);
@@ -160,7 +176,7 @@ color_filters_get_tmp(uint8_t filt_nr)
 
 /* Set the filter off a temporary colorfilters and enable it */
 bool
-color_filters_set_tmp(uint8_t filt_nr, const char *filter, bool disabled, char **err_msg)
+color_filters_set_tmp(uint8_t filt_nr, const char *filter, bool enabled, char **err_msg)
 {
     char           *name = NULL;
     const char     *tmpfilter = NULL;
@@ -201,7 +217,7 @@ color_filters_set_tmp(uint8_t filt_nr, const char *filter, bool disabled, char *
                 dfilter_free(colorf->c_colorfilter);
                 colorf->filter_text = g_strdup(tmpfilter);
                 colorf->c_colorfilter = compiled_filter;
-                colorf->disabled = ((i!=filt_nr) ? true : disabled);
+                colorf->enabled = ((i!=filt_nr) ? false : enabled);
                 /* Remember that there are now temporary coloring filters set */
                 if( filter )
                     tmp_colors_set = true;
@@ -235,7 +251,7 @@ color_filters_reset_tmp(char **err_msg)
     uint8_t i;
 
     for ( i=1 ; i<=10 ; i++ ) {
-        if (!color_filters_set_tmp(i, NULL, true, err_msg))
+        if (!color_filters_set_tmp(i, NULL, false, err_msg))
             return false;
     }
     /* Remember that there are now *no* temporary coloring filters set */
@@ -249,6 +265,7 @@ color_filter_delete(color_filter_t *colorf)
 {
     g_free(colorf->filter_name);
     g_free(colorf->filter_text);
+    g_free(colorf->source_profile);
     dfilter_free(colorf->c_colorfilter);
     g_free(colorf);
 }
@@ -281,7 +298,8 @@ color_filter_clone(color_filter_t *colorf)
     new_colorf->filter_text         = g_strdup(colorf->filter_text);
     new_colorf->bg_color            = colorf->bg_color;
     new_colorf->fg_color            = colorf->fg_color;
-    new_colorf->disabled            = colorf->disabled;
+    new_colorf->enabled             = colorf->enabled;
+    new_colorf->source_profile      = g_strdup(colorf->source_profile);
     new_colorf->c_colorfilter       = NULL;
 
     return new_colorf;
@@ -308,52 +326,220 @@ color_filter_list_clone(GSList *cfl)
     return new_list;
 }
 
+/*
+ * Read the personal rules of the current profile into the list used for
+ * matching. Without a personal file, the global rules are read if
+ * fallback_to_globals is set.
+ */
+static bool
+color_filters_get_own(char** err_msg, color_filter_add_cb_func add_cb, const char* app_env_var_prefix,
+                      bool fallback_to_globals)
+{
+    char     *path;
+    char     *legacy_path;
+    FILE     *f;
+    int       ret;
+
+    /*
+     * Resolve both personal paths up front, although at most one file is
+     * read. get_persconffile_path() registers each name as a profile file,
+     * which makes profile copy and the Default profile reset include it.
+     * Resolving the legacy name only when it is read would let a reset
+     * remove coloring_rules.jsonc but keep a stale colorfilters, whose
+     * rules would then come back on the next start.
+     */
+    path = get_persconffile_path(COLORING_RULES_FILE_NAME, true, app_env_var_prefix);
+    legacy_path = get_persconffile_path(COLORFILTERS_FILE_NAME, true, app_env_var_prefix);
+
+    /*
+     * If the personal coloring_rules.jsonc exists, it is the user's rule
+     * list and the only file read. A legacy colorfilters file next to it
+     * is an older copy kept for older versions; reading it as well would
+     * bring back rules the user has since deleted or changed.
+     */
+    if ((f = ws_fopen(path, "r")) != NULL) {
+        ret = read_filters_file(path, f, &color_filter_list, add_cb, true, false);
+        fclose(f);
+        if (ret != 0) {
+            *err_msg = ws_strdup_printf("Error reading coloring rules file\n\"%s\": %s.",
+                                       path, g_strerror(ret));
+            g_free(legacy_path);
+            g_free(path);
+            return false;
+        }
+        g_free(legacy_path);
+        g_free(path);
+        return true;
+    }
+    if (errno != ENOENT) {
+        *err_msg = ws_strdup_printf("Could not open coloring rules file\n\"%s\": %s.", path,
+                                   g_strerror(errno));
+        g_free(legacy_path);
+        g_free(path);
+        return false;
+    }
+    g_free(path);
+
+    /*
+     * No personal coloring_rules.jsonc. A legacy colorfilters file from a
+     * version before the JSONC format is the complete personal rule list,
+     * so the global rules are not added to it. The next save writes it
+     * out as coloring_rules.jsonc.
+     */
+    if ((f = ws_fopen(legacy_path, "r")) != NULL) {
+        ret = read_legacy_filters_file(legacy_path, f, &color_filter_list, add_cb, false);
+        fclose(f);
+        if (ret != 0) {
+            *err_msg = ws_strdup_printf("Error reading filter file\n\"%s\": %s.",
+                                       legacy_path, g_strerror(ret));
+            g_free(legacy_path);
+            return false;
+        }
+        g_free(legacy_path);
+        return true;
+    }
+    if (errno != ENOENT) {
+        *err_msg = ws_strdup_printf("Could not open filter file\n\"%s\": %s.", legacy_path,
+                                   g_strerror(errno));
+        g_free(legacy_path);
+        return false;
+    }
+    g_free(legacy_path);
+
+    if (!fallback_to_globals) {
+        /* Rules are inherited from the parent profiles instead */
+        return true;
+    }
+
+    /* They don't have any personal rules; try to read the global rules */
+    return color_filters_read_globals(&color_filter_list, err_msg, add_cb, app_env_var_prefix);
+}
+
+/* Collect rules read from a parent profile, in file order */
+static void
+color_filters_collect_cb(color_filter_t *colorf, void *user_data)
+{
+    GSList **cfl = (GSList **)user_data;
+
+    *cfl = g_slist_append(*cfl, colorf);
+}
+
+typedef struct {
+    color_filter_add_cb_func add_cb;  /* called for each inherited rule */
+    void                    *user_data;
+    bool                     keep_compiled; /* the rules are used for matching, so they are compiled when read */
+} color_filters_layer_read_t;
+
+/*
+ * Read the rules of one parent profile. A rule is skipped if it is a
+ * conversation rule, if its name or filter was seen in a nearer profile,
+ * or if it is disabled; a disabled rule still hides the same rule from
+ * profiles further up.
+ */
+static bool
+color_filters_read_layer(const profile_inherit_layer_t *layer, const char *path, const char *filename,
+                         profile_inherit_seen_t *seen, void *user_data, char **err)
+{
+    color_filters_layer_read_t *layer_read = (color_filters_layer_read_t *)user_data;
+    GSList *layer_list = NULL;
+    FILE *f;
+    int ret;
+
+    if ((f = ws_fopen(path, "r")) == NULL) {
+        *err = ws_strdup_printf("Could not open coloring rules file\n\"%s\": %s.", path, g_strerror(errno));
+        return false;
+    }
+    if (strcmp(filename, COLORFILTERS_FILE_NAME) == 0) {
+        ret = read_legacy_filters_file(path, f, &layer_list, color_filters_collect_cb, layer_read->keep_compiled);
+    } else {
+        ret = read_filters_file(path, f, &layer_list, color_filters_collect_cb, true, layer_read->keep_compiled);
+    }
+    fclose(f);
+    if (ret != 0) {
+        *err = ws_strdup_printf("Error reading coloring rules file\n\"%s\": %s.", path, g_strerror(ret));
+        color_filter_list_delete(&layer_list);
+        return false;
+    }
+
+    for (GSList *item = layer_list; item; item = g_slist_next(item)) {
+        color_filter_t *colorf = (color_filter_t *)item->data;
+        bool keep = !color_filter_is_tmp(colorf) &&
+                    !profile_inherit_seen_check(seen, colorf->filter_name, colorf->filter_text) &&
+                    colorf->enabled;
+
+        if (!keep) {
+            color_filter_delete(colorf);
+            continue;
+        }
+        g_free(colorf->source_profile);
+        colorf->source_profile = g_strdup(layer->source);
+        layer_read->add_cb(colorf, layer_read->user_data);
+    }
+    g_slist_free(layer_list);
+    return true;
+}
+
+/* Add an inherited rule, compiled when read, to the list used for matching */
+static void
+color_filters_add_inherited_cb(color_filter_t *colorf, void *user_data _U_)
+{
+    color_filter_list = g_slist_append(color_filter_list, colorf);
+}
+
+/*
+ * Read the inherited rules. Rules duplicating a rule in own_list, which may
+ * be NULL, are not inherited.
+ */
+static bool
+color_filters_add_inherited(GSList *own_list, void *user_data, char **err_msg,
+                            color_filter_add_cb_func add_cb, const char *app_env_var_prefix)
+{
+    profile_inherit_seen_t *seen = profile_inherit_seen_new();
+    /* The rules read for matching are compiled once, when read */
+    color_filters_layer_read_t layer_read = { add_cb, user_data, add_cb == color_filters_add_inherited_cb };
+
+    /* The profile's own rules come first, and win over duplicates from parents */
+    for (GSList *item = own_list; item; item = g_slist_next(item)) {
+        color_filter_t *colorf = (color_filter_t *)item->data;
+        if (!color_filter_is_tmp(colorf))
+            profile_inherit_seen_check(seen, colorf->filter_name, colorf->filter_text);
+    }
+    profile_inherit_seen_next(seen);
+
+    bool ret = profile_inherit_read_layers(app_env_var_prefix, COLORING_RULES_FILE_NAME, COLORFILTERS_FILE_NAME, true,
+                                           true, seen, color_filters_read_layer, &layer_read, err_msg);
+
+    profile_inherit_seen_free(seen);
+    return ret;
+}
+
+bool
+color_filters_read_inherited(void *user_data, char** err_msg,
+                             color_filter_add_cb_func add_cb, const char* app_env_var_prefix)
+{
+    return color_filters_add_inherited(NULL, user_data, err_msg, add_cb, app_env_var_prefix);
+}
+
 static bool
 color_filters_get(char** err_msg, color_filter_add_cb_func add_cb, const char* app_env_var_prefix)
 {
-    char     *path;
-    FILE     *f;
-    int       ret;
+    bool include_parent = profile_get_include_parent(app_env_var_prefix, NULL, COLORING_RULES_FILE_NAME);
 
     /* start the list with the temporary colorizing rules */
     color_filters_add_tmp(&color_filter_list);
 
-    /*
-     * Try to get the user's filters.
-     *
-     * Get the path for the file that would have their filters, and
-     * try to open it.
-     */
-    path = get_persconffile_path(COLORFILTERS_FILE_NAME, true, app_env_var_prefix);
-    if ((f = ws_fopen(path, "r")) == NULL) {
-        if (errno != ENOENT) {
-            /* Error trying to open the file; give up. */
-            *err_msg = ws_strdup_printf("Could not open filter file\n\"%s\": %s.", path,
-                                       g_strerror(errno));
-            g_free(path);
-            return false;
-	}
-        /* They don't have any filters; try to read the global filters */
-        g_free(path);
-        return color_filters_read_globals(&color_filter_list, err_msg, add_cb, app_env_var_prefix);
+    bool ok = color_filters_get_own(err_msg, add_cb, app_env_var_prefix, !include_parent);
+    if (!include_parent) {
+        return ok;
     }
 
-    /*
-     * We've opened it; try to read it.
-     */
-    ret = read_filters_file(path, f, &color_filter_list, add_cb);
-    if (ret != 0) {
-        *err_msg = ws_strdup_printf("Error reading filter file\n\"%s\": %s.",
-                                   path, g_strerror(errno));
-        fclose(f);
-        g_free(path);
-        return false;
-    }
-
-    /* Success. */
-    fclose(f);
-    g_free(path);
-    return true;
+    /* The rules of the parent profiles are used also if the own file can't
+     * be read, whose error is the one reported */
+    char *inherit_err = NULL;
+    bool inherit_ok = color_filters_add_inherited(color_filter_list, NULL, ok ? err_msg : &inherit_err,
+                                                  color_filters_add_inherited_cb, app_env_var_prefix);
+    g_free(inherit_err);
+    return ok && inherit_ok;
 }
 
 /* Initialize the filter structures (reading from file) for general running, including app startup */
@@ -364,14 +550,7 @@ color_filters_init(char** err_msg, color_filter_add_cb_func add_cb, const char* 
     color_filter_list_delete(&color_filter_list);
 
     /* now try to construct the filters list */
-    bool result = color_filters_get(err_msg, add_cb, app_env_var_prefix);
-
-    /* Load paused filters from profile after loading color filters */
-    if (result) {
-        color_filter_read_paused(app_env_var_prefix);
-    }
-
-    return result;
+    return color_filters_get(err_msg, add_cb, app_env_var_prefix);
 }
 
 bool
@@ -391,11 +570,6 @@ color_filters_cleanup(void)
 {
     /* delete the previously deleted filters */
     color_filter_list_delete(&color_filter_deleted_list);
-
-    if (session_disabled_filters) {
-        g_hash_table_destroy(session_disabled_filters);
-        session_disabled_filters = NULL;
-    }
 }
 
 typedef struct _color_clone
@@ -423,6 +597,58 @@ color_filters_clone(void *user_data, color_filter_add_cb_func add_cb)
     g_slist_foreach(color_filter_list, color_filters_clone_cb, &clone_data);
 }
 
+/* A rule takes part in matching if it compiled and is enabled. A disabled
+ * rule takes part only when asked to, and never a disabled conversation
+ * rule: unused conversation slots are compiled as "frame" and would match
+ * every packet. */
+static bool
+color_filter_in_play(const color_filter_t *colorf, bool include_disabled)
+{
+    if (colorf->c_colorfilter == NULL)
+        return false;
+    if (colorf->enabled)
+        return true;
+    return include_disabled && !color_filter_is_tmp(colorf);
+}
+
+/* Compiles a filter without reporting errors. Disabled rules are compiled
+ * this way so that they can be matched while disabled rules are shown; one
+ * that does not compile simply never matches. */
+static dfilter_t *
+color_filter_compile_quiet(const char *text)
+{
+    dfilter_t *df = NULL;
+    df_error_t *df_err = NULL;
+
+    if (!dfilter_compile(text, &df, &df_err)) {
+        df_error_free(&df_err);
+    }
+    return df;
+}
+
+/* Compiles the filter of a rule read from a file. An enabled rule that does
+ * not compile is reported and disabled. A disabled rule is compiled quietly
+ * when compile_disabled is set (rules read into the list used for matching)
+ * and not at all otherwise (rules read for editing). */
+static dfilter_t *
+color_filter_compile_read(const char *name, const char *text, bool *enabled,
+                          bool compile_disabled, const char *path,
+                          const char *file_kind)
+{
+    dfilter_t *df = NULL;
+    df_error_t *df_err = NULL;
+
+    if (!*enabled) {
+        return compile_disabled ? color_filter_compile_quiet(text) : NULL;
+    }
+    if (!dfilter_compile(text, &df, &df_err)) {
+        report_warning("Disabling color filter: Could not compile \"%s\" in %s \"%s\".\n%s",
+                       name, file_kind, path, df_err->msg);
+        df_error_free(&df_err);
+        *enabled = false;
+    }
+    return df;
+}
 
 static void
 color_filter_compile_cb(void *filter_arg, void *err)
@@ -433,8 +659,13 @@ color_filter_compile_cb(void *filter_arg, void *err)
 
     ws_assert(colorf->c_colorfilter == NULL);
 
-    /* If the filter is disabled it doesn't matter if it compiles or not. */
-    if (colorf->disabled) return;
+    /* Disabled conversation rules are never used. */
+    if (!colorf->enabled) {
+        if (!color_filter_is_tmp(colorf)) {
+            colorf->c_colorfilter = color_filter_compile_quiet(colorf->filter_text);
+        }
+        return;
+    }
 
     if (!dfilter_compile(colorf->filter_text, &colorf->c_colorfilter, &df_err)) {
         *err_msg = ws_strdup_printf("Could not compile color filter name: \"%s\" text: \"%s\".\n%s",
@@ -456,7 +687,7 @@ color_filter_validate_cb(void *filter_arg, void *err)
     ws_assert(colorf->c_colorfilter == NULL);
 
     /* If the filter is disabled it doesn't matter if it compiles or not. */
-    if (colorf->disabled) return;
+    if (!colorf->enabled) return;
 
     if (!dfilter_compile(colorf->filter_text, &colorf->c_colorfilter, &df_err)) {
         *err_msg = ws_strdup_printf("Disabling color filter name: \"%s\" filter: \"%s\".\n%s",
@@ -464,7 +695,7 @@ color_filter_validate_cb(void *filter_arg, void *err)
         df_error_free(&df_err);
 
         /* Disable the color filter in the list of color filters. */
-        colorf->disabled = true;
+        colorf->enabled = false;
     }
 
     /* XXX: What if the color filter tests "frame.coloring_rule.name" or
@@ -528,7 +759,7 @@ prime_edt(void *data, void *user_data)
     color_filter_t *colorf = (color_filter_t *)data;
     epan_dissect_t *edt    = (epan_dissect_t *)user_data;
 
-    if (colorf->c_colorfilter != NULL)
+    if (color_filter_in_play(colorf, prefs.gui_coloring_rules_include_disabled))
         epan_dissect_prime_with_dfilter(edt, colorf->c_colorfilter);
 }
 
@@ -547,7 +778,7 @@ find_hfid(const void *data, const void *user_data)
     color_filter_t *colorf = (color_filter_t *)data;
     int hfid = GPOINTER_TO_INT(user_data);
 
-    if ((!colorf->disabled) && colorf->c_colorfilter != NULL) {
+    if (color_filter_in_play(colorf, prefs.gui_coloring_rules_include_disabled)) {
         if (dfilter_interested_in_field(colorf->c_colorfilter, hfid)) {
             return 0;
         }
@@ -570,7 +801,7 @@ find_proto(const void *data, const void *user_data)
     color_filter_t *colorf = (color_filter_t *)data;
     int proto_id = GPOINTER_TO_INT(user_data);
 
-    if ((!colorf->disabled) && colorf->c_colorfilter != NULL) {
+    if (color_filter_in_play(colorf, prefs.gui_coloring_rules_include_disabled)) {
         if (dfilter_interested_in_proto(colorf->c_colorfilter, proto_id)) {
             return 0;
         }
@@ -587,35 +818,9 @@ color_filters_use_proto(int proto_id)
     return (item != NULL);
 }
 
-/* * Return the color_t for later use */
-const color_filter_t *
-color_filters_colorize_packet(epan_dissect_t *edt)
-{
-    GSList         *curr;
-    color_filter_t *colorf;
-
-    /* If we have color filters, "search" for the matching one. */
-    if ((edt->tree != NULL) && (color_filters_used())) {
-        curr = color_filter_list;
-
-        while(curr != NULL) {
-            colorf = (color_filter_t *)curr->data;
-            if ( (!colorf->disabled) &&
-                 (colorf->c_colorfilter != NULL) &&
-                 dfilter_apply_edt(colorf->c_colorfilter, edt) &&
-                 !color_filter_is_session_disabled(colorf->filter_name)) {
-                return colorf;
-            }
-            curr = g_slist_next(curr);
-        }
-    }
-
-    return NULL;
-}
-
 const color_filter_t *
 color_filters_colorize_packet_all(epan_dissect_t *edt,
-        wmem_allocator_t *scope, wmem_list_t **matches)
+        wmem_allocator_t *scope, wmem_list_t **matches, bool include_disabled)
 {
     const color_filter_t *first_match = NULL;
 
@@ -627,13 +832,9 @@ color_filters_colorize_packet_all(epan_dissect_t *edt,
     if ((edt->tree != NULL) && (color_filters_used())) {
         for (GSList *curr = color_filter_list; curr != NULL; curr = g_slist_next(curr)) {
             color_filter_t *colorf = (color_filter_t *)curr->data;
-            if ((!colorf->disabled) &&
-                (colorf->c_colorfilter != NULL) &&
+            if (color_filter_in_play(colorf, include_disabled) &&
                 dfilter_apply_edt(colorf->c_colorfilter, edt)) {
 
-                bool is_session_disabled = color_filter_is_session_disabled(colorf->filter_name);
-
-                /* Add to matches list even if paused (for Frame tree display) */
                 if (matches) {
                     if (*matches == NULL) {
                         *matches = wmem_list_new(scope);
@@ -641,8 +842,8 @@ color_filters_colorize_packet_all(epan_dissect_t *edt,
                     wmem_list_append(*matches, colorf);
                 }
 
-                /* Only use non-paused filters for first_match */
-                if (!first_match && !is_session_disabled) {
+                /* A disabled rule never colors the packet */
+                if (!first_match && colorf->enabled) {
                     first_match = colorf;  /* Backward compatibility */
                 }
             }
@@ -652,137 +853,174 @@ color_filters_colorize_packet_all(epan_dissect_t *edt,
     return first_match;
 }
 
-void
-color_filter_set_session_disabled(const char *filter_name, bool disabled)
+/* Parse a "#rrggbb" or "rrggbb" string into a color_t. Returns false (and
+ * leaves *color untouched) if str is NULL or not a valid hex triplet. */
+static bool
+hex_str_to_color(const char *str, color_t *color)
 {
-    if (!filter_name) return;
+    unsigned long cval;
 
-    if (!session_disabled_filters) {
-        session_disabled_filters = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-    }
-
-    if (disabled) {
-        g_hash_table_insert(session_disabled_filters, g_strdup(filter_name), GINT_TO_POINTER(1));
-    } else {
-        g_hash_table_remove(session_disabled_filters, filter_name);
-    }
-
-    /* Auto-save to profile directory after every change */
-    color_filter_write_paused(NULL);  /* NULL uses default env prefix */
-}
-
-bool
-color_filter_is_session_disabled(const char *filter_name)
-{
-    if (!filter_name || !session_disabled_filters) {
+    if (str == NULL) {
         return false;
     }
-    return g_hash_table_contains(session_disabled_filters, filter_name);
-}
-
-void
-color_filter_clear_session_disabled(void)
-{
-    if (session_disabled_filters) {
-        g_hash_table_remove_all(session_disabled_filters);
+    if (str[0] == '#') {
+        str++;
     }
-    /* Restore from profile directory after clearing (workaround for rescan) */
-    color_filter_read_paused(NULL);
-}
-
-#define PAUSED_FILTERS_FILE "paused_filters"
-
-/* Get profile-specific paused filters file path */
-static char *
-get_paused_filters_path(const char *app_env_var_prefix)
-{
-    /* Use profile-specific path (true = use profile directory) */
-    return get_persconffile_path(PAUSED_FILTERS_FILE, true, app_env_var_prefix);
-}
-
-/* Save paused filters to profile directory */
-void
-color_filter_write_paused(const char *app_env_var_prefix)
-{
-    if (!session_disabled_filters) return;
-
-    char *path = get_paused_filters_path(app_env_var_prefix);
-    if (!path) return;
-
-    FILE *f = ws_fopen(path, "w");
-    if (!f) {
-        g_free(path);
-        return;
+    if (strlen(str) != 6 || strspn(str, "0123456789abcdefABCDEF") != 6) {
+        return false;
     }
 
-    /* Write each paused filter name, one per line */
-    GHashTableIter iter;
-    gpointer key, value;
-    g_hash_table_iter_init(&iter, session_disabled_filters);
-    while (g_hash_table_iter_next(&iter, &key, &value)) {
-        fprintf(f, "%s\n", (const char*)key);
-    }
-
-    fclose(f);
-    g_free(path);
+    cval = strtoul(str, NULL, 16);
+    color->red   = RED_COMPONENT(cval);
+    color->green = GREEN_COMPONENT(cval);
+    color->blue  = BLUE_COMPONENT(cval);
+    return true;
 }
 
-/* Read paused filters from profile directory */
-void
-color_filter_read_paused(const char *app_env_var_prefix)
+static int
+read_filters_file(const char *path, FILE *f, void *user_data, color_filter_add_cb_func add_cb, bool require_json, bool keep_compiled)
 {
-    char *path = get_paused_filters_path(app_env_var_prefix);
-    if (!path) return;
+    long        size;
+    char       *buf;
+    size_t      nread;
+    int         num_tokens;
+    jsmntok_t  *tokens;
+    int         array_len;
+    jsmntok_t  *element;
 
-    FILE *f = ws_fopen(path, "r");
-    g_free(path);
+    if (fseek(f, 0, SEEK_END) == -1) {
+        return errno;
+    }
+    size = ftell(f);
+    if (size < 0) {
+        return errno;
+    }
+    if (fseek(f, 0, SEEK_SET) == -1) {
+        return errno;
+    }
+    if (size == 0) {
+        return 0;
+    }
 
-    if (!f) return;  /* File doesn't exist yet - that's OK */
+    buf = (char *)g_malloc(size + 1);
+    nread = fread(buf, 1, size, f);
+    if (ferror(f)) {
+        int ret = errno;
+        g_free(buf);
+        return ret;
+    }
+    buf[nread] = '\0';
 
-    char line[1024];
-    while (fgets(line, sizeof(line), f)) {
-        /* Remove trailing newline/whitespace */
-        line[strcspn(line, "\r\n")] = 0;
-        g_strstrip(line);  /* GLib function to trim whitespace */
+    if (!json_strip_jsonc_comments(buf)) {
+        report_warning("Error parsing coloring rules file\n\"%s\": unterminated block comment.", path);
+        g_free(buf);
+        return 0;
+    }
 
-        if (line[0] && line[0] != '#') {  /* Skip empty lines and comments */
-            /* Add to session_disabled_filters without triggering auto-save */
-            if (!session_disabled_filters) {
-                session_disabled_filters = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    num_tokens = json_parse(buf, NULL, 0);
+    if (num_tokens == 0) {
+        /* Only comments and whitespace: a valid, empty rule list. */
+        g_free(buf);
+        return 0;
+    }
+    if (num_tokens < 0) {
+        /*
+         * Not JSON at all. For the personal and global rule files that is
+         * an error the user must see, since none of the file's rules are
+         * used. An imported file may be in the legacy format, which never
+         * parses as JSON, so it just yields no rules here.
+         */
+        if (require_json) {
+            report_warning("Error parsing coloring rules file\n\"%s\": invalid JSON.", path);
+        }
+        g_free(buf);
+        return 0;
+    }
+
+    tokens = g_new(jsmntok_t, num_tokens);
+    if (json_parse(buf, tokens, num_tokens) <= 0 || tokens[0].type != JSMN_ARRAY) {
+        report_warning("Error parsing coloring rules file\n\"%s\": invalid JSON.", path);
+        g_free(tokens);
+        g_free(buf);
+        return 0;
+    }
+
+    array_len = json_get_array_len(&tokens[0]);
+    element = json_get_array_index(&tokens[0], 0);
+
+    for (int i = 0; i < array_len; i++, element = json_get_next_object(element)) {
+        char       *name, *filter_str, *fg_str, *bg_str;
+        bool        enabled = true;
+        color_t     fg_color = { 0, 0, 0 }, bg_color = { 0, 0, 0 };
+        dfilter_t  *temp_dfilter = NULL;
+        const char *filter_exp;
+        color_filter_t *colorf;
+        jsmntok_t  *name_tok, *properties_tok;
+
+        if (element->type != JSMN_OBJECT || element->size != 1) {
+            continue;
+        }
+
+        /* "<filter name>": { ... } */
+        name_tok = element + 1;
+        properties_tok = name_tok + 1;
+        if (name_tok->type != JSMN_STRING || properties_tok->type != JSMN_OBJECT) {
+            continue;
+        }
+
+        name = g_strndup(&buf[name_tok->start], (gsize)(name_tok->end - name_tok->start));
+        if (!json_decode_string_inplace(name)) {
+            g_free(name);
+            continue;
+        }
+
+        filter_str = json_get_string(buf, properties_tok, "filter");
+        fg_str = json_get_string(buf, properties_tok, "foreground");
+        bg_str = json_get_string(buf, properties_tok, "background");
+        json_get_boolean(buf, properties_tok, "enabled", &enabled);
+
+        hex_str_to_color(fg_str, &fg_color);
+        hex_str_to_color(bg_str, &bg_color);
+
+        filter_exp = filter_str ? filter_str : "";
+
+        temp_dfilter = color_filter_compile_read(name, filter_exp, &enabled,
+                                                 user_data == &color_filter_list,
+                                                 path, "coloring rules file");
+
+        colorf = color_filter_new(name, filter_exp, &bg_color, &fg_color, enabled);
+        g_free(name);
+
+        if (user_data == &color_filter_list) {
+            GSList **cfl = (GSList **)user_data;
+
+            /* internal call */
+            colorf->c_colorfilter = temp_dfilter;
+            *cfl = g_slist_append(*cfl, colorf);
+        } else {
+            /* external call */
+            /* just editing, don't need the compiled filter, unless
+             * the caller adds the rule to the list used for matching */
+            if (keep_compiled) {
+                colorf->c_colorfilter = temp_dfilter;
+            } else {
+                dfilter_free(temp_dfilter);
             }
-            g_hash_table_insert(session_disabled_filters, g_strdup(line), GINT_TO_POINTER(1));
+            add_cb(colorf, user_data);
         }
     }
 
-    fclose(f);
+    g_free(tokens);
+    g_free(buf);
+    return 0;
 }
 
-/* Resume all paused filters (clears all and saves empty file) */
-void
-color_filter_resume_all(const char *app_env_var_prefix)
-{
-    /* Clear the hash table */
-    if (session_disabled_filters) {
-        g_hash_table_remove_all(session_disabled_filters);
-    }
-
-    /* Write empty file to profile directory */
-    char *path = get_paused_filters_path(app_env_var_prefix);
-    if (!path) return;
-
-    FILE *f = ws_fopen(path, "w");
-    if (f) {
-        /* Write empty file (or just close it) */
-        fclose(f);
-    }
-    g_free(path);
-}
-
-/* read filters from the given file */
-/* XXX - Would it make more sense to use GStrings here instead of reallocing
+/* Read legacy (@-delimited) filters from the given file */
+/* XXX At what point do we drop support? */
+/* XXX Would it make more sense to use GStrings here instead of reallocing
    our buffers? */
 static int
-read_filters_file(const char *path, FILE *f, void *user_data, color_filter_add_cb_func add_cb)
+read_legacy_filters_file(const char *path, FILE *f, void *user_data, color_filter_add_cb_func add_cb, bool keep_compiled)
 {
 #define INIT_BUF_SIZE 128
     char     *name;
@@ -889,15 +1127,11 @@ read_filters_file(const char *path, FILE *f, void *user_data, color_filter_add_c
             color_t bg_color, fg_color;
             color_filter_t *colorf;
             dfilter_t *temp_dfilter = NULL;
-            df_error_t *df_err = NULL;
+            bool enabled = !disabled;
 
-            if (!disabled && !dfilter_compile(filter_exp, &temp_dfilter, &df_err)) {
-                report_warning("Disabling color filter: Could not compile \"%s\" in colorfilters file \"%s\".\n%s", name, path, df_err->msg);
-                df_error_free(&df_err);
-
-                /* skip_end_of_line = true; */
-                disabled = true;
-            }
+            temp_dfilter = color_filter_compile_read(name, filter_exp, &enabled,
+                                                     user_data == &color_filter_list,
+                                                     path, "colorfilters file");
 
             fg_color.red = fg_r;
             fg_color.green = fg_g;
@@ -908,7 +1142,7 @@ read_filters_file(const char *path, FILE *f, void *user_data, color_filter_add_c
             bg_color.blue = bg_b;
 
             colorf = color_filter_new(name, filter_exp, &bg_color,
-                                      &fg_color, disabled);
+                                      &fg_color, enabled);
             if(user_data == &color_filter_list) {
                 GSList **cfl = (GSList **)user_data;
 
@@ -917,8 +1151,13 @@ read_filters_file(const char *path, FILE *f, void *user_data, color_filter_add_c
                 *cfl = g_slist_append(*cfl, colorf);
             } else {
                 /* external call */
-                /* just editing, don't need the compiled filter */
-                dfilter_free(temp_dfilter);
+                /* just editing, don't need the compiled filter, unless
+                 * the caller adds the rule to the list used for matching */
+                if (keep_compiled) {
+                    colorf->c_colorfilter = temp_dfilter;
+                } else {
+                    dfilter_free(temp_dfilter);
+                }
                 add_cb(colorf, user_data);
             }
         }    /* if sscanf */
@@ -948,34 +1187,35 @@ color_filters_read_globals(void *user_data, char** err_msg, color_filter_add_cb_
      * Get the path for the file that would have the global filters, and
      * try to open it.
      */
-    path = get_datafile_path(COLORFILTERS_FILE_NAME, app_env_var_prefix);
+    path = get_datafile_path(COLORING_RULES_FILE_NAME, app_env_var_prefix);
     if ((f = ws_fopen(path, "r")) == NULL) {
         if (errno != ENOENT) {
             /* Error trying to open the file; give up. */
-            *err_msg = ws_strdup_printf("Could not open global filter file\n\"%s\": %s.", path,
+            *err_msg = ws_strdup_printf("Could not open global coloring rules file\n\"%s\": %s.", path,
                                        g_strerror(errno));
             g_free(path);
             return false;
         }
 
         /*
-         * There is no global filter file; treat that as equivalent to
+         * There is no global rules file; treat that as equivalent to
          * that file existing bug being empty, and say we succeeded.
          */
         g_free(path);
         return true;
     }
 
-    ret = read_filters_file(path, f, user_data, add_cb);
+    /* Don't try to read the legacy colorfilters file, unlike the personal config. */
+
+    ret = read_filters_file(path, f, user_data, add_cb, true, false);
+    fclose(f);
     if (ret != 0) {
-        *err_msg = ws_strdup_printf("Error reading global filter file\n\"%s\": %s.",
+        *err_msg = ws_strdup_printf("Error reading global coloring rules file\n\"%s\": %s.",
                                    path, g_strerror(errno));
-        fclose(f);
         g_free(path);
         return false;
     }
 
-    fclose(f);
     g_free(path);
     return true;
 }
@@ -993,7 +1233,13 @@ color_filters_import(const char *path, void *user_data, char **err_msg, color_fi
         return false;
     }
 
-    ret = read_filters_file(path, f, user_data, add_cb);
+    /*
+     * The file being imported might be in the legacy @-delimited
+     * format or the newer JSONC format. Try the legacy format first,
+     * then the JSONC format. Each parser simply finds no filters if
+     * the file isn't in the expected format.
+     */
+    ret = read_legacy_filters_file(path, f, user_data, add_cb, false);
     if (ret != 0) {
         *err_msg = ws_strdup_printf("Error reading filter file\n\"%s\": %s.",
                                    path, g_strerror(errno));
@@ -1001,7 +1247,15 @@ color_filters_import(const char *path, void *user_data, char **err_msg, color_fi
         return false;
     }
 
+    /* read_filters_file() seeks to the start of the file. */
+    ret = read_filters_file(path, f, user_data, add_cb, false, false);
     fclose(f);
+    if (ret != 0) {
+        *err_msg = ws_strdup_printf("Error reading filter file\n\"%s\": %s.",
+                                   path, g_strerror(errno));
+        return false;
+    }
+
     return true;
 }
 
@@ -1011,9 +1265,9 @@ struct write_filter_data
     bool      only_selected;
 };
 
-/* save a single filter */
+/* save a single filter, in the legacy @-delimited format */
 static void
-write_filter(void *filter_arg, void *data_arg)
+write_legacy_filter(void *filter_arg, void *data_arg)
 {
     struct write_filter_data *data = (struct write_filter_data *)data_arg;
     color_filter_t *colorf = (color_filter_t *)filter_arg;
@@ -1022,7 +1276,7 @@ write_filter(void *filter_arg, void *data_arg)
     if ( (!data->only_selected) &&
          (strstr(colorf->filter_name,CONVERSATION_COLOR_PREFIX)==NULL) ) {
         fprintf(f,"%s@%s@%s@[%u,%u,%u][%u,%u,%u]\n",
-                colorf->disabled ? "!" : "",
+                colorf->enabled ? "" : "!",
                 colorf->filter_name,
                 colorf->filter_text,
                 colorf->bg_color.red,
@@ -1034,9 +1288,9 @@ write_filter(void *filter_arg, void *data_arg)
     }
 }
 
-/* save filters in a filter file */
+/* save filters in a filter file, in the legacy @-delimited format */
 static bool
-write_filters_file(GSList *cfl, FILE *f, bool only_selected, const char* app_name)
+write_legacy_filters_file(GSList *cfl, FILE *f, bool only_selected, const char* app_name)
 {
     struct write_filter_data data;
 
@@ -1044,41 +1298,132 @@ write_filters_file(GSList *cfl, FILE *f, bool only_selected, const char* app_nam
     data.only_selected = only_selected;
 
     fprintf(f,"# This file was created by %s. Edit with care.\n", app_name);
-    g_slist_foreach(cfl, write_filter, &data);
+    g_slist_foreach(cfl, write_legacy_filter, &data);
     return true;
 }
 
-/* save filters in users filter file */
+struct write_filter_jsonc_data
+{
+    json_dumper *dumper;
+    bool         only_selected;
+};
+
+/* save a single filter, in JSONC format */
+static void
+write_jsonc_filter(void *filter_arg, void *data_arg)
+{
+    struct write_filter_jsonc_data *data = (struct write_filter_jsonc_data *)data_arg;
+    color_filter_t *colorf = (color_filter_t *)filter_arg;
+    json_dumper *dumper = data->dumper;
+    char *fg_str, *bg_str;
+
+    if ( (!data->only_selected) &&
+         (strstr(colorf->filter_name,CONVERSATION_COLOR_PREFIX)==NULL) ) {
+        fg_str = ws_strdup_printf("#%06x", color_t_to_rgb(&colorf->fg_color));
+        bg_str = ws_strdup_printf("#%06x", color_t_to_rgb(&colorf->bg_color));
+
+        json_dumper_begin_object(dumper);
+        json_dumper_set_member_name(dumper, colorf->filter_name);
+        json_dumper_begin_object(dumper);
+        json_dumper_set_member_name_const(dumper, "filter");
+        json_dumper_value_string(dumper, colorf->filter_text);
+        json_dumper_set_member_name_const(dumper, "foreground");
+        json_dumper_value_string(dumper, fg_str);
+        json_dumper_set_member_name_const(dumper, "background");
+        json_dumper_value_string(dumper, bg_str);
+        json_dumper_set_member_name_const(dumper, "enabled");
+        json_dumper_value_anyf(dumper, "%s", colorf->enabled ? "true" : "false");
+        json_dumper_end_object(dumper);
+        json_dumper_end_object(dumper);
+
+        g_free(fg_str);
+        g_free(bg_str);
+    }
+}
+
+/* save filters in a coloring rules file, in JSONC format */
+static bool
+write_filters_file(GSList *cfl, FILE *f, bool only_selected, const char* app_name)
+{
+    struct write_filter_jsonc_data data;
+    json_dumper dumper = {
+        .output_file = f,
+        .flags = JSON_DUMPER_FLAGS_PRETTY_PRINT,
+    };
+
+    data.dumper = &dumper;
+    data.only_selected = only_selected;
+
+    fprintf(f, "// This file was created by %s. Edit with care.\n", app_name);
+
+    json_dumper_begin_array(&dumper);
+    g_slist_foreach(cfl, write_jsonc_filter, &data);
+    json_dumper_end_array(&dumper);
+
+    return json_dumper_finish(&dumper);
+}
+
+/* save filters in users filter file(s) */
 bool
-color_filters_write(GSList *cfl, const char* app_name, const char* app_env_var_prefix, char** err_msg)
+color_filters_write(GSList *cfl_all, const char* app_name, const char* app_env_var_prefix, char** err_msg)
 {
     char *pf_dir_path;
     char *path;
     FILE  *f;
+    GSList *cfl = NULL;
+
+    /* Rules inherited from parent profiles are not written to this profile */
+    for (GSList *item = cfl_all; item; item = g_slist_next(item)) {
+        color_filter_t *colorf = (color_filter_t *)item->data;
+        if (colorf->source_profile == NULL)
+            cfl = g_slist_prepend(cfl, colorf);
+    }
+    cfl = g_slist_reverse(cfl);
 
     /* Create the directory that holds personal configuration files,
-       if necessary.  */
+       if necessary. */
     if (create_persconffile_dir(app_env_var_prefix, &pf_dir_path) == -1) {
         *err_msg = ws_strdup_printf("Can't create directory\n\"%s\"\nfor color files: %s.",
                       pf_dir_path, g_strerror(errno));
         g_free(pf_dir_path);
+        g_slist_free(cfl);
         return false;
     }
 
+    /*
+     * Keep an existing legacy colorfilters file current for older versions,
+     * which read only that file. Never create it.
+     */
     path = get_persconffile_path(COLORFILTERS_FILE_NAME, true, app_env_var_prefix);
+    if (g_file_test(path, G_FILE_TEST_EXISTS)) {
+        if ((f = ws_fopen(path, "w+")) == NULL) {
+            *err_msg = ws_strdup_printf("Could not open\n%s\nfor writing: %s.",
+                          path, g_strerror(errno));
+            g_free(path);
+            g_slist_free(cfl);
+            return false;
+        }
+        write_legacy_filters_file(cfl, f, false, app_name);
+        fclose(f);
+    }
+    g_free(path);
+
+    path = get_persconffile_path(COLORING_RULES_FILE_NAME, true, app_env_var_prefix);
     if ((f = ws_fopen(path, "w+")) == NULL) {
         *err_msg = ws_strdup_printf("Could not open\n%s\nfor writing: %s.",
                       path, g_strerror(errno));
         g_free(path);
+        g_slist_free(cfl);
         return false;
     }
-    g_free(path);
     write_filters_file(cfl, f, false, app_name);
     fclose(f);
+    g_free(path);
+    g_slist_free(cfl);
     return true;
 }
 
-/* save filters in some other filter file (export) */
+/* Save filters in the specified file (export) */
 bool
 color_filters_export(const char *path, GSList *cfl, bool only_marked, const char* app_name, char** err_msg)
 {

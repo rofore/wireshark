@@ -36,7 +36,7 @@ It uses the same dissection engine as *Wireshark* and *TShark*, enabling program
 
 *Sharkd* can operate in two modes: *console mode* and *daemon mode*.
 
-In console mode, *sharkd* reads reads JSON-RPC requests from standard input and
+In console mode, *sharkd* reads JSON-RPC requests from standard input and
 writes responses to standard output.  This mode is activated by passing *-* as
 the argument or by running *sharkd* without the *-a* option.
 
@@ -74,7 +74,7 @@ later, including Windows Server 2019.
 
 *tcp:__address__:__port__*::
 Listen on a TCP socket bound to __address__ on __port__.  For example,
-*tcp:127.0.0.1:4446*.  For IPv6 addreses, enclose the address in square
+*tcp:127.0.0.1:4446*.  For IPv6 addresses, enclose the address in square
 brackets, e.g. *tcp:[[::1]:5678*.  For security reasons, TCP sockets are
 only available on Windows builds by default and only loopback addresses
 are supported, i.e. an IPv4 address in the *127.0.0.0/8* address space

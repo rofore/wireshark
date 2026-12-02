@@ -23,47 +23,20 @@ If you or your organization would like to contribute or become a sponsor, please
 // Add a summary of **major** changes here.
 // Add other changes to "New and Updated Features" below.
 
-The following changes have been made since version 4.7.1:
+The following changes have been made since version 5.0.0:
 
-* Nothing of note.
-
-The following changes have been made since version 4.7.0:
-
-The following issues have been fixed:
-* Wireshark appears in German where Systemlanguage is Dutch. wsbuglink:20347[].
-* If you double-click an interface in the welcome screen interface list, and have typed nothing in the capture filter box, the system reports an invalid capture filter. wsbuglink:21303[].
-* Qt: Appearance mode is stored per-profile while theme name is global — theme flips on profile switch. wsbuglink:21311[].
-* Qt: 'Recent filters' arrow button gives no hover/pressed feedback. wsbuglink:21322[].
-* Qt: Hidden interfaces (Welcome page right-click) not persisted across profile switch or restart. wsbuglink:21325[].
-* Qt: Preferences dialog left category tree cannot be resized (labels truncated, only horizontal scrollbar) wsbuglink:21327[].
-* Qt: Make theme preview resemble a real Wireshark window (mini packet-list mockup) wsbuglink:21329[].
-* stratoshark -D lists a bunch of *network* capture devices. wsbuglink:21332[].
-
-The following changes have been made since version 4.6.0:
-
-* Welcome Page Overhaul
-  The welcome page has been redesigned to be more informative and easier to navigate. It now highlights the learning sections better and includes a new sidebar with tips and tricks for using Wireshark effectively. The welcome page is now also more accessible, with improved keyboard navigation and screen reader support.
-
-* Lua Debugger
-  A built-in Lua script debugger has been added. It supports breakpoints, single-stepping, variable inspection, expression evaluation, and stack traces. The debugger can be opened from the menu:Tools[Lua Debugger] menu.
-
-* Themes
-  Wireshark now drives the colors used throughout the GUI from a single theme instead of many individual color preferences. The renamed menu:Appearance[Theme and Font] preferences page lets you pick a theme, switch between Light, Dark, and System appearance, set the packet pane font, and preview the result on a mockup of a capture window. A built-in default theme ships with Wireshark, and additional themes can be installed as JSONC (JSON with Comments) files. The previous per-color settings (marked and ignored packets, "Follow Stream" client and server text, display filter validity, and the selected packet) are now provided by the active theme.
-  Personal themes can now be dropped as single `.jsonc` files into _$HOME/.local/lib/wireshark/themes_ (Unix) or _%APPDATA%\Wireshark\themes_ (Windows); the filename becomes the theme's name in the dropdown. The exact path is shown in the About dialog's _Folders_ tab.
-  On first launch after the upgrade, Wireshark checks the Default profile's preferences for customized values of the removed per-color settings. If any are found, a personal theme named _Personal (Migrated)_ is created automatically in the personal themes directory, the legacy keys are removed from the Default profile's preferences file, and the theme is activated so the original visual customizations are preserved. The migration runs once: the generated _personal.jsonc_ can be edited, renamed, or deleted by hand at any time.
-  The welcome page section headers ("Open", "Capture", "Learn") and the filter validity tints have been restored to the historical Classic look (Tango sky_blue brand, saturated GTK-era dark green / dark red filter backgrounds).
-
-* The Default profile now has additional column "Delta", showing the delta time from the previous displayed packet.
-
-* Name Resolution
-  SMI paths are now searched recursively. This makes it easier to use MIBs provided by libsmi.
+* EAPOL-MKA (MACsec Key Agreement) gained a Connectivity Associations
+  analysis view, available from menu:Statistics[EAPOL-MKA > Connectivity
+  Associations] and from TShark with *-z mka,ca*. It groups traffic by
+  Connectivity Association (CKN), lists the detected peers and key servers,
+  and reconstructs each peer group formation (startup, rekey, new peer, and
+  key server change) with per-peer installation, formation, and retirement
+  times.
 
 Many other improvements have been made.
 See the “New and Updated Features” section below for more details.
 
 //=== Bug Fixes
-
-* wsbuglink:21115[Wireshark Profile Import RCE via Zip-Slip Vulnerability ] - A critical issue that caused Wireshark to crash when importing malformed zip files has been fixed. This bug was reported by Joohyun Park, Hyuk Kwon, Yonghwa Lee, Taisic Yun, Sangjun Song (Theori), with Xint and has been resolved in this release.
 
 //The following bugs have been fixed:
 //* wsbuglink:5000[]
@@ -73,13 +46,20 @@ See the “New and Updated Features” section below for more details.
 
 === New and Updated Features
 
-The following features are either new or have been significantly updated since version 4.6.0:
+The following features are either new or have been significantly updated since version 5.0.0:
 
-* The Windows installers now ship with Npcap 1.88.
-  They previously shipped with Npcap 1.83.
+* UDX conversations and endpoints are now listed per stream, in
+  menu:Statistics[Conversations] and menu:Statistics[Endpoints] as well as
+  `tshark -z conv,udx` and `tshark -z endpoints,udx`.
+  Several UDX streams can share one UDP socket pair, which the UDP tables count
+  as a single conversation.
+  A new "udx" tap is registered by the UDX dissector.
 
-* The Windows and macOS installers now ship with Qt 6.10.3.
-  They previously shipped with Qt 6.9.3.
+//* The Windows installers now ship with Npcap 1.89.
+//  They previously shipped with Npcap 1.89.
+
+//* The Windows and macOS installers now ship with Qt 6.12.1.
+//  They previously shipped with Qt 6.12.1.
 
 // XXX This should just describe what changed.
 // * The capture and display filter fields have a refreshed, consistent look and
@@ -94,104 +74,99 @@ The following features are either new or have been significantly updated since v
 //   the Light and Dark appearances. (When a capture filter names a host, the field
 //   may pause briefly while the name is resolved.)
 
-* Zooming (menu:View[Zoom In] / menu:View[Zoom Out]) now scales the whole window, including the capture and display filter fields and other window elements.
-  Previously only the text size in the three main window panes (packet list, details, and bytes) changed.
-  The new behavior should be much more useful for demos and presentations.
+* The AJP13 dissector reassembles request and response bodies spanning
+  multiple AJP13 packets, controlled by the new `ajp13.reassemble_body`
+  preference, and supports Export Objects (menu:File[Export Objects,AJP13]
+  and `tshark --export-objects ajp13,<destdir>`). Like with HTTP,
+  content-encoded bodies are uncompressed, controlled by the new
+  `ajp13.decompress_body` preference.
 
-* The keyboard shortcuts dialog (menu:About Wireshark[Keyboard Shortcuts]) has been moved out of of the About dialog to the menu:View[Internals,Keyboard Shortcuts] menu and now has a button to print the list of keyboard shortcuts to an HTML file.
+* The AX.25 dissector tracks links. Each link (station pair, KISS port and
+  capture interface) is a conversation, with a new stream (`ax25.stream`) at
+  each connection attempt; connectionless UI frames have no stream. The modulo of I and S frames comes from SABM/SABME
+  and UA, or is inferred from S frames when a capture starts mid-session
+  (`ax25.modulo`, `ax25.modulo.source`). Pre-2.0 C/R encodings are recognized
+  (`ax25.version`, `ax25.cr`). The link state (`ax25.link.state`) is followed,
+  with expert infos for frames after DISC/UA, DM or FRMR, while disconnecting
+  or after an idle timeout, and for digipeated copies (`ax25.link.dup_of`).
+  XID information fields are decoded (`ax25.xid.*`), with what each command
+  offers and each response selects (`ax25.xid.neg.*`), and the link parameters
+  in effect (`ax25.param.*`) are resolved from XID, a new station table
+  (`ax25_stations` UAT) and the new `ax25.t1`, `ax25.t3`, `ax25.n2`,
+  `ax25.n1`, `ax25.k`, `ax25.k_mod8_default` and `ax25.tr210` preferences.
+  The reject mode in effect (`ax25.param.reject`) comes from XID, an FRMR
+  answering XID or the version, and SREJ frames are checked against it;
+  the further N(R)s of a multi-SREJ are decoded (`ax25.srej.*`).
+  Segments (PID 0x08) are decoded (`ax25.seg.*`) and checked, without
+  reassembly. UI frames with the P/F bit set now carry their PID and payload.
 
-* The application icons have been updated and refreshed.
-  The macOS icon now supports Liquid Glass and is sized according to Apple's specifications on older macOS versions.
-  wsbuglink:18131[]
+* The AX.25 dissector analyzes the sequence numbers of connected-mode streams,
+  like TCP does (`ax25.analysis.*`): retransmissions and what caused them
+  (REJ, SREJ, a poll answer, T1), spurious retransmissions, out-of-order I
+  frames and I frames not captured, keep-alives (T3 polls and T1 enquiries)
+  and their answers, duplicate acknowledgements, and busy conditions (RNR)
+  and how they end. Captures in which only one station is heard are taken
+  into account. A frame repeated as is, as a T1 retry or the local echo of a
+  KISS modem, is shown as a retransmission and changes nothing. The new `ax25.analyze_sequence_numbers`,
+  `ax25.flag_anomalous_resume` and `ax25.flag_unpolled_busy` preferences
+  control it. With the new `ax25.no_subdissector_on_error` preference, the
+  I field of retransmitted and out-of-order I frames isn't handed to the
+  dissector of its PID, as with `tcp.no_subdissector_on_error`.
 
-* The RTP Player now supports AMR-WB and 24-bit linear encoded audio.
+* Kerberos long-term keys can be embedded in a pcapng Decryption Secrets Block.
+  `editcap --inject-secrets krb5,<file>` inserts a key log. Each line is an
+  encryption type and a hex key, for example `18` or `aes256-cts-hmac-sha1-96`
+  followed by the key. The keys are used without the Kerberos decrypt preference
+  and without a keytab file.
 
-* The protocol dissection API has been updated to more safely handle packet data offsets and lengths.
-  See the <<Major API Changes>> section below for details.
+* SRTCP packets can be decrypted with SRTP master keys and salts entered in
+  the new "SRTP/SRTCP master keys" table of the SRTCP protocol preferences
+  (menu:Edit[Preferences,Protocols,SRTCP]). Each key can be bound to a sender
+  SSRC and an MKI. AES-CM-128/192/256 with HMAC-SHA1-80, HMAC-SHA1-32 or no
+  authentication, AES-GCM-128/256 and NULL encryption are supported, with a key
+  derivation rate of 0. The authentication tag is verified, and the decrypted
+  RTCP packets, such as MCPTT floor control messages, are dissected. SRTCP
+  packets found by the RTCP heuristic are decrypted too.
+  A second table, "CSK/SPK keys (3GPP TS 33.180)", takes the MCX Client-Server
+  Key (CSK) or Signalling Protection Key (SPK) with its key ID and RAND
+  instead: the SRTCP master key is derived from it as in 3GPP TS 33.180, and
+  floor, transmission and media control protected with AES-GCM-128 is
+  decrypted. The key of each packet is found from its MKI (the key ID), and
+  packets without an MKI are tried with every key. With the SSRC left empty, a
+  key decrypts every flow it protects.
 
-* The welcome screen's interface activity sparklines now keep their history for the whole session.
-  Previously the sparklines, and the activity-first ordering of the interface list, were reset whenever you
-  started or stopped a capture or returned to the welcome screen, so the list re-shuffled each time.
-  Now the history persists, the ordering stays stable, and a break in a sparkline marks the interval during
-  which a capture was running (interface statistics are not sampled while capturing).
-  When an interface is dropping packets, the drops are shown as a separate line.
-  The Capture Options dialog's interface list now shares the same statistics, so its sparklines match the
-  welcome screen exactly, including the capture-interval gap and the dropped-packet line.
-  wsbuglink:21318[]
-
-* Interfaces hidden from the welcome screen's right-click menu are now remembered
-  across profile switches and application restarts. wsbuglink:21325[]
-
-* Editcap has a new `--sctp-split` option that splits SCTP packets containing
-  multiple bundled DATA chunks into individual packets, one per DATA chunk.
-  Each split packet includes a comment indicating its original frame number.
-
-* Sharkd supports Unix domain sockets where supported on Windows, which includes
-  all Windows versions supported by Wireshark 4.6 and later. (Windows 10 versions
-  1803 and later, including Windows Server 2019 and later, all support Unix domain
-  sockets.)
+* `reordercap` prints its informative status messages to standard error, not
+  standard output (wsbuglink:21725[]), and those messages can be suppressed
+  entirely with a `-q` option, similar to the other CLI tools.
 
 === Removed Features and Support
 
-Dumpcap's TCP@host:port interface has been removed.
-
-Sharkd only supports binding to a loopback IPv4 or IPv6 address when listening
-on a TCP socket. (TCP sockets are only available by default on Windows systems,
-and are deprecated, since UNIX domain sockets are now supported. IPv6 support
-is new.) Sharkd now rejects connecting to a Linux abstract domain socket from
-peer processes with effective UID other than that of the sharkd process.
-
-The individual color preferences under menu:Appearance[] (marked and ignored packets, "Follow Stream" client and server text, display filter validity, and the selected packet) have been removed. These colors are now provided by the selected theme; see the "What's New" section above.
-
-Building with Qt 5 is no longer supported.
+The AX.25 `ax25.extended` preference has been removed: the modulo is now
+determined per link.
 
 // === Removed Dissectors
 
 
-=== New File Format Decoding Support
+// === New File Format Decoding Support
 
-[commaize]
---
-Bachmann M-Module
---
+// [commaize]
+// --
+// --
 
 === New Protocol Support
 
 // Add one protocol per line between the -- delimiters in the format
 // “Full protocol name (Abbreviation)”
-// git log --oneline --diff-filter=A --stat v4.7.2rc0.. epan/dissectors plugins
+// git log --oneline --diff-filter=A --stat v4.7.4rc0.. epan/dissectors plugins
 [commaize]
 --
-Apple Darwin Metadata
-Axia Livewire
-Controller Interface Transport Protocol (CITP)
-DCERPC SCARD_PACK
-DECT NR+
-ESUN
-JSON Dictionary
-Linux mac80211_hwsim Netlink
-Linux Open vSwitch Netlink (OVS)
-MCData
-MCTP over SMBus/I2C
-MIDI System Exclusive DigiTech
-Mikrotik RoMON
-Multicast Router Discovery (MRD)
-MySQL X Protocol (MySQLX)
-NATS
-NMEA 2000
-Object Transform Protocol (OTP)
-Perforce P4RPC
-PosiStageNet (PSN)
-PROFINET SXP (PN-SXP)
-Qualcomm Diagnostic (QCDIAG)
-TrueConf Protocol (TrueConf)
-RDP Conctrl virtual channel Protocol (CONCTRL)
-RDP Video Capture Virtual Channel Extension (RDPECAM)
-Real-Time Tracking Protocol (RTTrP)
-TrueConf
-Ultra Ethernet Transport (UET)
-XGT
-ZigBee ZCL Generic Tunnel
+3GPP TS 33.128 LI_XER Identity Association (LI_XER)
+Authentication Service Based on EAP for Use with CoAP (CoAP-EAP)
+Celestron AUX bus (Celestron AUX)
+ETSI TS 102 232-1 LI-PS-PDU (LI-PS-PDU)
+IEEE 1609.3 WAVE Service Advertisement (WSA)
+Network MIDI 2.0
+UrBackup
 --
 
 === Updated Protocol Support
@@ -204,13 +179,35 @@ including fields primarily associated with RFC 2408, Internet Security
 Association and Key Management Protocol (ISAKMP) though "isakmp" remains as
 an alias for the protocol and all its fields.
 
+The TCAP field "tcap.msgtype" has been renamed "tcap.tag". It never held the
+TCAP message type (use "tcap.begin_element", "tcap.end_element" and so on for
+that) but the tag of a parameter that TCAP dissects itself; the class of such
+a parameter is now "tcap.class".
+
 == New and Updated Capture File Support
+
+* pcapng: Process information blocks are now read from and written to
+  Wireshark custom blocks (PEN 32622, block entry type 3) as well as
+  Apple's Darwin process information blocks, and both are preserved when
+  a file is rewritten.
 
 [commaize]
 --
 --
 
 === New and Updated Capture Interface support
+
+* `etwdump` now supports new capture providers, among which:
+  * un-encrypted LDAP messages
+  * un-encrypted SMB client/server messages
+  * un-encrypted HTTPS messages (from both WinInet and WinHTTP)
+  * raw HCI events (similar to Microsoft's btvs.exe)
+
+* `etwdump` now supports capture options and has a much better support of
+  undecipherable messages.
+
+* `etwdump` can now be compiled with the MinGW-w64 headers, and MinGW-w64
+  builds include it by default.
 
 // [commaize]
 // --
@@ -241,6 +238,21 @@ but without string copying or otherwise ensuring NUL termination.
 Linking with the Heimdal Kerberos library is now deprecated, and support will likely be removed in a future release.
 Linking with the MIT Kerberos library is still supported.
 
+libwiretap's per-file table of Darwin process information blocks has been
+generalised into a table of WTAP_BLOCK_PROCESS_INFORMATION blocks, with a
+32-bit process ID and the options OPT_PIB_NAME, OPT_PIB_PATH,
+OPT_PIB_CMDLINE, OPT_PIB_PPID, OPT_PIB_UID, OPT_PIB_USER, OPT_PIB_UUID and
+OPT_PIB_STARTTIME. wtap_file_get_dpib_lookup_info() has been replaced by
+wtap_file_get_num_pibs() and wtap_file_get_pib(), the dpibs_growing member
+of wtap_dump_params has been renamed pibs_growing, and the OPT_DPIB_NAME
+and OPT_DPIB_UUID option codes have been removed.
+
+libwsutil has a new API, wsutil/process_lookup.h, that finds the processes
+that have a network socket open, from the operating system's socket tables,
+and describes them (name and start time or, if asked to, path, command line,
+parent and user as well). It is implemented for Windows, Linux and macOS; on
+other platforms it reports that it is not supported.
+
 === Plugin Development Changes
 
 The list of installed dissector header files has been reduced and is now restricted to ones that contain the following:
@@ -261,6 +273,19 @@ explicitly noted in the release notes previously. Note that some distributions
 do not use a libexec directory, such as Alpine Linux, which does not have
 multilib support. On such systems extcap binaries should be in the same
 location as before.
+
+QUIT messages can now be sent over the optional control pipe to extcaps,
+which can be used to gracefully shutdown on all operating systems, not just
+those that support SIGTERM. This uses the existing optional control pipe
+interface, with the message type "Q" (as also supported by dumpcap.)
+Previously extcaps only used this pipe for "T" control messages. Extcaps
+signal support for the control pipe via adding a `{control=N}` entry to the
+interface description returned from `--extcap-interfaces`; `N` is a bitfield
+where `1` indicates support for the "T" toolbar messages and `2` indicates
+support for the "Q" quit message (and `3` indicates support for both.)
+For backwards compatibility, if an extcap describe toolbar controls in
+its interface configuration it will be assumed to have "T" support.
+More information is available in the Developer's Guide.
 
 == Getting Wireshark
 
@@ -287,7 +312,7 @@ The User’s Guide, manual pages and various other documentation can be found at
 https://www.wireshark.org/docs/
 
 Community support is available on
-https://ask.wireshark.org/[Wireshark’s Q&A site]
+https://discord.gg/fT2jvkawGj[Discord]
 and on the wireshark-users mailing list.
 Subscription information and archives for all of Wireshark’s mailing lists can be found on https://lists.wireshark.org/lists/[the mailing list site].
 

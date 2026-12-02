@@ -993,7 +993,9 @@ typedef struct l2tpv3_tunnel {
     char    *shared_key_secret;
     uint8_t  shared_key[HASH_MD5_LENGTH];
 
-    GSList  *sessions;
+    /* Sessions by local (lcce1) and remote (lcce2) session ID */
+    wmem_map_t *sessions1;
+    wmem_map_t *sessions2;
 } l2tpv3_tunnel_t;
 
 typedef struct lcce_settings {
@@ -1010,8 +1012,6 @@ typedef struct l2tpv3_session {
 } l2tpv3_session_t;
 
 static const char* shared_secret = "";
-
-static GSList *list_heads;
 
 static void update_shared_key(l2tpv3_tunnel_t *tunnel)
 {
@@ -1222,21 +1222,14 @@ static l2tpv3_session_t *find_session(l2tpv3_tunnel_t *tunnel,
                                       uint32_t lcce2_id)
 {
     l2tpv3_session_t *session = NULL;
-    GSList *iterator;
 
-    iterator = tunnel->sessions;
-    while (iterator) {
-        session = (l2tpv3_session_t *)iterator->data;
+    /* ID 0 means "not known", it never identifies a session */
+    if (lcce1_id != 0 && tunnel->sessions1 != NULL)
+        session = (l2tpv3_session_t *)wmem_map_lookup(tunnel->sessions1, GUINT_TO_POINTER(lcce1_id));
+    if (session == NULL && lcce2_id != 0 && tunnel->sessions2 != NULL)
+        session = (l2tpv3_session_t *)wmem_map_lookup(tunnel->sessions2, GUINT_TO_POINTER(lcce2_id));
 
-        if ((session->lcce1.id == lcce1_id) ||
-            (session->lcce2.id == lcce2_id)) {
-                return session;
-        }
-
-        iterator = g_slist_next(iterator);
-    }
-
-    return NULL;
+    return session;
 }
 
 static void init_session(l2tpv3_session_t *session)
@@ -1424,6 +1417,7 @@ static l2tpv3_session_t *store_l2_sublayer(wmem_allocator_t* scope, l2tpv3_sessi
 static void update_session(l2tpv3_tunnel_t *tunnel, l2tpv3_session_t *session)
 {
     l2tpv3_session_t *existing = NULL;
+    bool is_new = false;
 
     if (tunnel == NULL || session == NULL)
         return;
@@ -1435,6 +1429,7 @@ static void update_session(l2tpv3_tunnel_t *tunnel, l2tpv3_session_t *session)
     if (!existing) {
         existing = wmem_new0(wmem_file_scope(), l2tpv3_session_t);
         init_session(existing);
+        is_new = true;
     }
 
     if (session->lcce1.id != 0)
@@ -1458,11 +1453,18 @@ static void update_session(l2tpv3_tunnel_t *tunnel, l2tpv3_session_t *session)
     if (session->pw_type != L2TPv3_PW_DEFAULT)
         existing->pw_type = session->pw_type;
 
-    if (tunnel->sessions == NULL) {
-        tunnel->sessions = g_slist_append(tunnel->sessions, existing);
-        list_heads = g_slist_append(list_heads, tunnel->sessions);
-    } else {
-        tunnel->sessions = g_slist_append(tunnel->sessions, existing);
+    /* Index the session by the IDs it now has */
+    if (existing->lcce1.id != 0) {
+        if (tunnel->sessions1 == NULL)
+            tunnel->sessions1 = wmem_map_new(wmem_file_scope(), g_direct_hash, g_direct_equal);
+        if (is_new || session->lcce1.id != 0)
+            wmem_map_insert(tunnel->sessions1, GUINT_TO_POINTER(existing->lcce1.id), existing);
+    }
+    if (existing->lcce2.id != 0) {
+        if (tunnel->sessions2 == NULL)
+            tunnel->sessions2 = wmem_map_new(wmem_file_scope(), g_direct_hash, g_direct_equal);
+        if (is_new || session->lcce2.id != 0)
+            wmem_map_insert(tunnel->sessions2, GUINT_TO_POINTER(existing->lcce2.id), existing);
     }
 }
 
@@ -1836,6 +1838,10 @@ static int dissect_l2tp_ericsson_avps(tvbuff_t *tvb, packet_info *pinfo _U_, pro
         proto_tree_add_item(l2tp_avp_tree, hf_l2tp_ericsson_abis_lower_mode, tvb, offset, 1, ENC_NA);
         break;
     case ERICSSON_TRANSPORT_CONFIG:
+        if (avp_len < 3) {
+            proto_tree_add_expert(l2tp_avp_tree, pinfo, &ei_l2tp_avp_length, tvb, offset, avp_len);
+            break;
+        }
         proto_tree_add_item(l2tp_avp_tree, hf_l2tp_ericsson_tc_overl_thresh, tvb, offset, 2, ENC_BIG_ENDIAN);
         proto_tree_add_item(l2tp_avp_tree, hf_l2tp_ericsson_tc_num_groups, tvb, offset+2, 1, ENC_NA);
         /* FIXME: iterate over multiple groups */
@@ -1843,8 +1849,12 @@ static int dissect_l2tp_ericsson_avps(tvbuff_t *tvb, packet_info *pinfo _U_, pro
         dissect_l2tp_ericsson_transp_cfg(tcg_tvb, l2tp_avp_tree);
         break;
     case ERICSSON_TEI_TO_SC_MAP:
+        if (avp_len < 1) {
+            proto_tree_add_expert(l2tp_avp_tree, pinfo, &ei_l2tp_avp_length, tvb, offset, avp_len);
+            break;
+        }
         proto_tree_add_item(l2tp_avp_tree, hf_l2tp_ericsson_tc_num_maps, tvb, offset++, 1, ENC_NA);
-        tcg_tvb = tvb_new_subset_length(tvb, offset, avp_len);
+        tcg_tvb = tvb_new_subset_length(tvb, offset, avp_len - 1);
         offset += dissect_l2tp_ericsson_tei_sc_map(tcg_tvb, l2tp_avp_tree);
         break;
 
@@ -2053,12 +2063,21 @@ static void process_control_avps(tvbuff_t *tvb,
 
         /* Special Case for handling Extended Vendor Id */
         if (avp_type == EXTENDED_VENDOR_ID) {
+            /* avp_len is what remains after the 2 byte header */
+            if (avp_len < 6) {
+                proto_tree_add_expert_format(l2tp_avp_tree, pinfo, &ei_l2tp_avp_length, tvb, idx - 2, 2,
+                                             "Extended Vendor ID AVP length must be >= 8, got %u", avp_len + 2);
+                idx += avp_len;
+                continue;
+            }
             idx += 2;
             proto_tree_add_item(l2tp_avp_tree, hf_l2tp_avp_vendor_id,
                                 tvb, idx, 4, ENC_BIG_ENDIAN);
 
 
             idx += 4;
+            /* Skip whatever follows, as the AVP length says */
+            idx += avp_len - 6;
             continue;
         }
         else {
@@ -2495,7 +2514,8 @@ static void process_control_avps(tvbuff_t *tvb,
             expert_add_info(pinfo, digest_item, &ei_l2tp_incorrect_digest);
     }
 
-    update_session(tunnel, session);
+    if (!PINFO_FD_VISITED(pinfo))
+        update_session(tunnel, session);
 }
 
 /*
@@ -2605,6 +2625,11 @@ process_l2tpv3_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
         idx += 4;
         break;
     case L2TPv3_L2_SPECIFIC_ATM:
+        /*
+         * As per RFC 4454, the T bit specifies whether
+         * we're transporting an OAM cell or an AAL5 frame.
+         */
+        oam_cell = tvb_get_uint8(tvb, idx) & 0x08;
         if (tree) {
             ti = proto_tree_add_item(l2tp_tree, hf_l2tp_l2_spec_atm,
                                      tvb, idx, 4, ENC_NA);
@@ -2614,11 +2639,6 @@ process_l2tpv3_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
                                 1, ENC_BIG_ENDIAN);
             proto_tree_add_item(l2_specific, hf_l2tp_l2_spec_t, tvb, idx,
                                 1, ENC_BIG_ENDIAN);
-            /*
-             * As per RFC 4454, the T bit specifies whether
-             * we're transporting an OAM cell or an AAL5 frame.
-             */
-            oam_cell = tvb_get_uint8(tvb, idx) & 0x08;
             proto_tree_add_item(l2_specific, hf_l2tp_l2_spec_g, tvb, idx,
                                 1, ENC_BIG_ENDIAN);
             proto_tree_add_item(l2_specific, hf_l2tp_l2_spec_c, tvb, idx,
@@ -3150,21 +3170,6 @@ static int dissect_atm_oam_llc(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tr
     }
 
     return tvb_captured_length(tvb);
-}
-
-static void l2tp_cleanup(void)
-{
-    GSList *iterator = list_heads;
-
-    while (iterator) {
-        g_slist_free((GSList *)iterator->data);
-        iterator = g_slist_next(iterator);
-    }
-
-    if (list_heads != NULL) {
-        g_slist_free(list_heads);
-        list_heads = NULL;
-    }
 }
 
 /* registration with the filtering engine */
@@ -3749,7 +3754,6 @@ proto_register_l2tp(void)
                                    "Shared secret used for control message digest authentication",
                                    &shared_secret);
 
-    register_cleanup_routine(l2tp_cleanup);
     register_decode_as(&l2tp_da);
 }
 

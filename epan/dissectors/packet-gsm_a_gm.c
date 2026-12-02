@@ -1160,36 +1160,29 @@ static uint16_t
 de_gmm_rec_npdu_lst(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t offset, unsigned len, char *add_string _U_, int string_len _U_)
 {
 	uint32_t	curr_offset;
-	unsigned	curr_len;
-
-	curr_len    = len;
-	curr_offset = offset;
+	uint32_t	bit_offset, end_bit;
 
 	if (len == 0) return 0;
+	if (len < 2) {
+		proto_tree_add_expert(tree, pinfo, &ei_gsm_a_gm_not_enough_data, tvb, offset, len);
+		return len;
+	}
 
-	do
+	/* Each entry is a 4 bit NSAPI followed by an 8 bit receive N-PDU
+	 * number, the entries are packed back to back. */
+	bit_offset = offset << 3;
+	end_bit = (offset + len) << 3;
+	while (bit_offset + 12 <= end_bit)
 	{
-		uint32_t	oct;
-		oct = tvb_get_uint8(tvb, curr_offset);
-		oct <<= 8;
-		oct |= tvb_get_uint8(tvb, curr_offset+1);
-		curr_len -= 2;
-		oct <<= 8;
+		uint8_t nsapi = tvb_get_bits8(tvb, bit_offset, 4);
+		uint8_t npdu = tvb_get_bits8(tvb, bit_offset + 4, 8);
 
-		proto_tree_add_uint_format(tree, hf_gsm_a_gm_nsapi, tvb, curr_offset, 2, (oct>>12)&0xff, "NSAPI %d: 0x%02x (%u)", oct>>20, (oct>>12)&0xff, (oct>>12)&0xff);
-		curr_offset +=  2;
-
-		if (curr_len > 2)
-		{
-			oct |= tvb_get_uint8(tvb, curr_offset+2);
-			curr_len--;
-			oct <<= 12;
-
-			proto_tree_add_uint_format(tree, hf_gsm_a_gm_nsapi, tvb, curr_offset-1, 2, (oct>>12)&0xff, "NSAPI %d: 0x%02x (%u)", oct>>20, (oct>>12)&0xff, (oct>>12)&0xff);
-			curr_offset++;
-		}
-
-	} while (curr_len > 1);
+		proto_tree_add_uint_format(tree, hf_gsm_a_gm_nsapi, tvb, bit_offset >> 3,
+			((bit_offset + 12 + 7) >> 3) - (bit_offset >> 3), npdu,
+			"NSAPI %d: 0x%02x (%u)", nsapi, npdu, npdu);
+		bit_offset += 12;
+	}
+	curr_offset = (bit_offset + 7) >> 3;
 
 	EXTRANEOUS_DATA_CHECK(len, curr_offset - offset, pinfo, &ei_gsm_a_gm_extraneous_data);
 
@@ -1429,6 +1422,7 @@ de_gmm_ms_net_cap(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t 
 		if (curr_len == 0) \
 		{ \
 			proto_tree_add_expert(tf_tree, pinfo, &ei_gsm_a_gm_not_enough_data, tvb, curr_offset, 1); \
+			goto ms_ra_cap_end; \
 		} \
 		tmp_oct = tvb_get_uint8(tvb, curr_offset); \
 		oct |= tmp_oct<<(32-8-bits_in_oct); \
@@ -3438,11 +3432,13 @@ de_gmm_ms_radio_acc_cap(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uin
 			curr_bits_length  -= bits_needed;
 			oct		 <<= bits_needed;
 			bits_in_oct	  -= bits_needed;
+			bit_offset	  += bits_needed;
 		}
 
 
 	} while (1);
 
+ms_ra_cap_end:
 	curr_offset += curr_len;
 
 	EXTRANEOUS_DATA_CHECK(len, curr_offset - offset, pinfo, &ei_gsm_a_gm_extraneous_data);
@@ -5135,12 +5131,12 @@ de_sm_pco(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t offset, 
 					proto_tree_add_bitmask_list_ret_uint64(pco_tree, tvb, ie_offset, 1, ind, ENC_BIG_ENDIAN, &flags);
 					ie_offset++;
 					if (flags & 0x01) {
-						proto_tree_add_item_ret_uint(tree, hf_gsm_a_gm_sm_pco_pvs_dnn_len, tvb, ie_offset, 1, ENC_BIG_ENDIAN, &field_len);
+						proto_tree_add_item_ret_uint(pco_tree, hf_gsm_a_gm_sm_pco_pvs_dnn_len, tvb, ie_offset, 1, ENC_BIG_ENDIAN, &field_len);
 						ie_offset++;
 						ie_offset += de_nas_5gs_cmn_dnn(tvb, pco_tree, pinfo, ie_offset, field_len, NULL, 0);
 					}
 					if (flags & 0x02) {
-						proto_tree_add_item_ret_uint(tree, hf_gsm_a_gm_sm_pco_pvs_s_nssai_len, tvb, ie_offset, 1, ENC_BIG_ENDIAN, &field_len);
+						proto_tree_add_item_ret_uint(pco_tree, hf_gsm_a_gm_sm_pco_pvs_s_nssai_len, tvb, ie_offset, 1, ENC_BIG_ENDIAN, &field_len);
 						ie_offset++;
 						de_nas_5gs_cmn_s_nssai(tvb, pco_tree, pinfo, ie_offset, field_len, NULL, 0);
 					}
@@ -5207,7 +5203,7 @@ de_sm_pco(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t offset, 
 				if (link_dir == P2P_DIR_UL && e_len >= 2) {
 					uint8_t field_len;
 
-					proto_tree_add_item_ret_uint8(tree, hf_gsm_a_gm_sm_pco_pvs_s_nssai_len, tvb, curr_offset, 1, ENC_BIG_ENDIAN, &field_len);
+					proto_tree_add_item_ret_uint8(pco_tree, hf_gsm_a_gm_sm_pco_pvs_s_nssai_len, tvb, curr_offset, 1, ENC_BIG_ENDIAN, &field_len);
 					de_nas_5gs_cmn_s_nssai(tvb, pco_tree, pinfo, curr_offset + 1, field_len, NULL, 0);
 				}
 				break;
@@ -5215,8 +5211,10 @@ de_sm_pco(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t offset, 
 			{
 				if (e_len > 0) {
 					if (prot >= 0xff00) {
-						dissect_e212_mcc_mnc(tvb, pinfo, pco_tree, curr_offset, E212_NONE, true);
-						if ((e_len - 3) > 0) {
+						if (e_len >= 3) {
+							dissect_e212_mcc_mnc(tvb, pinfo, pco_tree, curr_offset, E212_NONE, true);
+						}
+						if (e_len > 3) {
 							proto_tree_add_item(pco_tree, hf_gsm_a_gm_pco_app_spec_info, tvb, curr_offset+3, e_len-3, ENC_NA);
 						}
 					} else {
@@ -6226,7 +6224,7 @@ de_sm_tflow_temp(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t o
 
 		tf_tree = proto_item_add_subtree(tf_pf, ett_sm_tft);
 
-		if ((curr_offset-offset)<1) {
+		if ((curr_offset - offset) >= len) {
 			proto_tree_add_expert(tf_tree, pinfo, &ei_gsm_a_gm_not_enough_data, tvb, curr_offset, 1);
 			return (len);
 		}
@@ -6249,7 +6247,7 @@ de_sm_tflow_temp(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t o
 			curr_offset++;
 			curr_len--;
 
-			if ((curr_offset-offset) < 1) {
+			if ((curr_offset - offset) >= len) {
 				proto_tree_add_expert(tf_tree, pinfo, &ei_gsm_a_gm_not_enough_data, tvb, curr_offset, 1);
 				return (len);
 			}
@@ -6257,7 +6255,7 @@ de_sm_tflow_temp(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t o
 			curr_offset++;
 			curr_len--;
 
-			if ((curr_offset-offset)<1) {
+			if ((curr_offset - offset) >= len) {
 				proto_tree_add_expert(tf_tree, pinfo, &ei_gsm_a_gm_not_enough_data, tvb, curr_offset, 1);
 				return (len);
 			}
@@ -6275,7 +6273,7 @@ de_sm_tflow_temp(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t o
 			while (pf_length > 0) {
 				proto_item *tf;
 				proto_tree *comp_tree;
-				if ((curr_offset-offset) < 1) {
+				if ((curr_offset - offset) >= len) {
 					proto_tree_add_expert(tf_tree, pinfo, &ei_gsm_a_gm_not_enough_data, tvb, curr_offset, 1);
 					return (len);
 				}
@@ -6446,6 +6444,11 @@ de_sm_tflow_temp(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t o
 		proto_item_set_len(tf_pf, curr_offset - prev_offset);
 	}
 
+	if ((curr_offset - offset) > len) {
+		proto_tree_add_expert(tree, pinfo, &ei_gsm_a_gm_not_enough_data, tvb, offset, len);
+		return (len);
+	}
+
 	/* The parameters list contains a variable number of parameters that might need to be
 	 * transferred in addition to the packet filters. If the parameters list is included, the E
 	 * bit is set to 1; otherwise, the E bit is set to 0.
@@ -6454,7 +6457,15 @@ de_sm_tflow_temp(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t o
 		count = 0;
 		while (curr_len) {
 			proto_tree *tf_tree;
+			if ((curr_offset - offset) + 2 > len) {
+				proto_tree_add_expert(tree, pinfo, &ei_gsm_a_gm_not_enough_data, tvb, curr_offset, len - (curr_offset - offset));
+				return (len);
+			}
 			pf_length = tvb_get_uint8(tvb, curr_offset+1);
+			if ((unsigned)pf_length > len - (curr_offset - offset) - 2) {
+				proto_tree_add_expert(tree, pinfo, &ei_gsm_a_gm_not_enough_data, tvb, curr_offset, len - (curr_offset - offset));
+				return (len);
+			}
 			tf_tree   = proto_tree_add_subtree_format(tree, tvb, curr_offset, pf_length+2, ett_sm_tft, NULL, "Parameter %d", count);
 			param     = tvb_get_uint8(tvb, curr_offset);
 			proto_tree_add_item(tf_tree, hf_gsm_a_sm_tft_param_id, tvb, curr_offset, 1, ENC_BIG_ENDIAN);

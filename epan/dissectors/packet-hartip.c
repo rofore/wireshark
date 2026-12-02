@@ -868,7 +868,7 @@ dissect_cmd48(proto_tree *body_tree, tvbuff_t *tvb, int offset, int bodylen)
         offset += dissect_byte(body_tree, hf_hartip_pt_rsp_analog_channel_fixed,   tvb, offset);
     }
 
-    if (bodylen >= 24) {
+    if (bodylen >= 25) {
       proto_tree_add_item(body_tree,    hf_hartip_pt_rsp_device_sp_status,         tvb, offset, 11, ENC_NA);
       /*offset += 11;*/
     }
@@ -951,13 +951,11 @@ dissect_cmd178(proto_tree *body_tree, tvbuff_t *tvb, int offset, int bodylen)
      {
        if (length >= 4)
        {
-         cmd = tvb_get_ntohs(tvb, offset);
-         proto_tree_add_item(body_tree, hf_hartip_pt_rsp_command_number, tvb, offset, 2, ENC_BIG_ENDIAN);
+         proto_tree_add_item_ret_uint16(body_tree, hf_hartip_pt_rsp_command_number, tvb, offset, 2, ENC_BIG_ENDIAN, &cmd);
          offset += 2;
          length -= 2;
 
-         cmd_byte_count = tvb_get_uint8(tvb, offset);
-         proto_tree_add_item(body_tree, hf_hartip_pt_rsp_command_byte_count, tvb, offset, 1, ENC_BIG_ENDIAN);
+         proto_tree_add_item_ret_uint8(body_tree, hf_hartip_pt_rsp_command_byte_count, tvb, offset, 1, ENC_BIG_ENDIAN, &cmd_byte_count);
          offset += 1;
          length -= 1;
 
@@ -1063,8 +1061,7 @@ dissect_cmd31(proto_tree *body_tree, tvbuff_t *tvb, int offset, int bodylen)
   uint16_t cmd;
 
   if (length >= 2) {
-    cmd = tvb_get_ntohs(tvb, offset);
-    proto_tree_add_item(body_tree, hf_hartip_pt_rsp_command_number, tvb, offset, 2, ENC_BIG_ENDIAN);
+    proto_tree_add_item_ret_uint16(body_tree, hf_hartip_pt_rsp_command_number, tvb, offset, 2, ENC_BIG_ENDIAN, &cmd);
     offset += 2;
     length -= 2;
 
@@ -1232,6 +1229,8 @@ dissect_pass_through(proto_tree *body_tree, packet_info* pinfo, tvbuff_t *tvb, i
     }
   }
 
+  if (bytes > length)
+    bytes = (uint8_t)(length > 0 ? length : 0);
   if (bytes > 0) {
     proto_tree_add_item(body_tree, hf_hartip_pt_expansion_bytes, tvb, offset, bytes, ENC_NA);
     offset += bytes;
@@ -1239,8 +1238,7 @@ dissect_pass_through(proto_tree *body_tree, packet_info* pinfo, tvbuff_t *tvb, i
   }
 
   if (length > 0) {
-    cmd = tvb_get_uint8(tvb, offset);
-    proto_tree_add_item(body_tree, hf_hartip_pt_command, tvb, offset, 1, ENC_BIG_ENDIAN);
+    proto_tree_add_item_ret_uint8(body_tree, hf_hartip_pt_command, tvb, offset, 1, ENC_BIG_ENDIAN, &cmd);
     offset += 1;
     length -= 1;
   }
@@ -1330,7 +1328,7 @@ dissect_hartip_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 
   length  = tvb_get_ntohs(tvb, offset+6);
 
-  hart_item = proto_tree_add_item(tree, proto_hartip, tvb, 0, length, ENC_NA);
+  hart_item = proto_tree_add_item(tree, proto_hartip, tvb, offset, length, ENC_NA);
   hartip_tree = proto_item_add_subtree(hart_item, ett_hartip);
 
   hdr_tree = proto_tree_add_subtree(hartip_tree, tvb, offset, HARTIP_HEADER_LENGTH,
@@ -1464,7 +1462,7 @@ dissect_hartip_udp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
   }
 
   while (tvb_reported_length_remaining(tvb, offset) >= HARTIP_HEADER_LENGTH)
-    offset += dissect_hartip_common(tvb, pinfo, tree, offset);
+    offset = dissect_hartip_common(tvb, pinfo, tree, offset);
 
   return offset;
 }

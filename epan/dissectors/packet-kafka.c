@@ -18,6 +18,7 @@
 #include <epan/packet.h>
 #include <epan/expert.h>
 #include <epan/prefs.h>
+#include <epan/proto_data.h>
 
 #include <wsutil/array.h>
 #include <wsutil/str_util.h>
@@ -202,6 +203,22 @@ static int hf_kafka_group_authorized_ops;
 static int hf_kafka_election_type;
 static int hf_kafka_tagged_field_tag;
 static int hf_kafka_tagged_field_data;
+static int hf_kafka_replica_directory_id;
+static int hf_kafka_replica_high_watermark;
+static int hf_kafka_voter_id;
+static int hf_kafka_voter_directory_id;
+static int hf_kafka_partition_epoch;
+static int hf_kafka_current_metadata_offset;
+static int hf_kafka_want_fence;
+static int hf_kafka_want_shut_down;
+static int hf_kafka_offline_log_dir;
+static int hf_kafka_cordoned_log_dir;
+static int hf_kafka_is_caught_up;
+static int hf_kafka_is_fenced;
+static int hf_kafka_should_shut_down;
+static int hf_kafka_subscribed_topic_regex;
+static int hf_kafka_server_assignor;
+static int hf_kafka_heartbeat_interval;
 static int hf_kafka_client_software_name;
 static int hf_kafka_client_software_version;
 static int hf_kafka_is_kraft_controller;
@@ -376,12 +393,14 @@ typedef struct _kafka_api_info_t {
 #define KAFKA_ALTER_CLIENT_QUOTAS                49
 #define KAFKA_DESCRIBE_USER_SCRAM_CREDENTIALS    50
 #define KAFKA_ALTER_USER_SCRAM_CREDENTIALS       51
+#define KAFKA_BEGIN_QUORUM_EPOCH                 53
 #define KAFKA_DESCRIBE_QUORUM                    55
 #define KAFKA_ALTER_PARTITION                    56
 #define KAFKA_UPDATE_FEATURES                    57
 #define KAFKA_ENVELOPE                           58
 #define KAFKA_DESCRIBE_CLUSTER                   60
 #define KAFKA_DESCRIBE_PRODUCERS                 61
+#define KAFKA_BROKER_HEARTBEAT                   63
 #define KAFKA_UNREGISTER_BROKER                  64
 #define KAFKA_DESCRIBE_TRANSACTIONS              65
 #define KAFKA_LIST_TRANSACTIONS                  66
@@ -406,13 +425,13 @@ typedef struct _kafka_api_info_t {
  */
 static const kafka_api_info_t kafka_apis[] = {
     { KAFKA_PRODUCE,                       "Produce",
-      0, 12, 9 },
+      0, 13, 9 },
     { KAFKA_FETCH,                         "Fetch",
-      0, 17, 12 },
+      0, 18, 12 },
     { KAFKA_OFFSETS,                       "Offsets",
       0, 9, 6 },
     { KAFKA_METADATA,                      "Metadata",
-      0, 12, 9 },
+      0, 13, 9 },
     { KAFKA_LEADER_AND_ISR,                "LeaderAndIsr",
       0, 7, 4 },
     { KAFKA_STOP_REPLICA,                  "StopReplica",
@@ -442,7 +461,7 @@ static const kafka_api_info_t kafka_apis[] = {
     { KAFKA_SASL_HANDSHAKE,                "SaslHandshake",
       0, 1, -1 },
     { KAFKA_API_VERSIONS,                  "ApiVersions",
-      0, 4, 3 },
+      0, 5, 3 },
     { KAFKA_CREATE_TOPICS,                 "CreateTopics",
       0, 7, 5 },
     { KAFKA_DELETE_TOPICS,                 "DeleteTopics",
@@ -505,10 +524,18 @@ static const kafka_api_info_t kafka_apis[] = {
       0, 1, 1 },
     { KAFKA_ALTER_CLIENT_QUOTAS,           "AlterClientQuotas",
       0, 1, 1 },
+    { KAFKA_BEGIN_QUORUM_EPOCH,            "BeginQuorumEpoch",
+      0, 1, 1 },
+    { KAFKA_ALTER_PARTITION,               "AlterPartition",
+      0, 3, 0 },
     { KAFKA_DESCRIBE_CLUSTER,              "DescribeCluster",
       0, 1, 0 },
+    { KAFKA_BROKER_HEARTBEAT,              "BrokerHeartbeat",
+      0, 2, 0 },
     { KAFKA_ALLOCATE_PRODUCER_IDS,         "AllocateProducerIds",
       0, 0, 0 },
+    { KAFKA_CONSUMER_GROUP_HEARTBEAT,      "ConsumerGroupHeartbeat",
+      0, 1, 0 },
 };
 
 /*
@@ -641,6 +668,15 @@ static const value_string kafka_errors[] = {
     { 118, "Client sent a push telemetry request larger than the maximum size the broker will accept." },
     { 119, "The controller has considered the broker registration to be invalid." },
     { 120, "The server encountered an error with the transaction. The client can abort the transaction to continue using this transactional ID." },
+    { 121, "The record state is invalid. The acknowledgement of delivery could not be completed." },
+    { 122, "The share session was not found." },
+    { 123, "The share session epoch is invalid." },
+    { 124, "The coordinator rejected the request because the state epoch did not match." },
+    { 125, "The voter key doesn't match the receiving replica's key." },
+    { 126, "The voter is already part of the set of voters." },
+    { 127, "The voter is not part of the set of voters." },
+    { 128, "The regular expression is not valid." },
+    { 129, "Client metadata is stale. The client should rebootstrap to obtain new metadata." },
     { 0, NULL }
 };
 
@@ -1250,7 +1286,7 @@ dissect_kafka_regular_string(proto_tree *tree, int hf_item, tvbuff_t *tvb, packe
         pi = proto_tree_add_item(tree, hf_item, tvb, offset, 0, ENC_NA);
         expert_add_info(pinfo, pi, &ei_kafka_bad_string_length);
         if (p_offset) {
-            *p_offset = 2;
+            *p_offset = offset + 2;
         }
         if (p_length) {
             *p_length = 0;
@@ -1607,6 +1643,10 @@ dissect_kafka_string_new(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, in
         pi = proto_tree_add_string_format_value(tree, hf_item, tvb, offset+len, 0, NULL, "<INVALID>");
         expert_add_info(pinfo, pi, &ei_kafka_bad_varint);
         return tvb_captured_length(tvb);
+    } else if (val > INT_MAX) {
+        pi = proto_tree_add_string_format_value(tree, hf_item, tvb, offset+len, 0, NULL, "<INVALID>");
+        expert_add_info(pinfo, pi, &ei_kafka_bad_string_length);
+        val = 0;
     } else if (val > 0) {
         // there is payload available, possibly with 0 octets
         if (p_display_string != NULL)
@@ -1665,6 +1705,11 @@ dissect_kafka_bytes_new(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree,
         pi = proto_tree_add_bytes_format_value(tree, hf_item, tvb, offset+len, 0, NULL, "<INVALID>");
         expert_add_info(pinfo, pi, &ei_kafka_bad_varint);
         return tvb_captured_length(tvb);
+    } else if (val > INT_MAX) {
+        pi = proto_tree_add_bytes_format_value(tree, hf_item, tvb, offset+len, 0, NULL, "<INVALID>");
+        expert_add_info(pinfo, pi, &ei_kafka_bad_bytes_length);
+        val = 0;
+        *p_invalid = true;
     } else if (val > 0) {
         // there is payload available, possibly with 0 octets
         proto_tree_add_item(tree, hf_item, tvb, offset+len, (int)val, ENC_NA);
@@ -1773,7 +1818,7 @@ dissect_kafka_record(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, in
     if (len == 0) {
         expert_add_info(pinfo, record_ti, &ei_kafka_bad_varint);
         return tvb_captured_length(tvb);
-    } else if (size < 6) {
+    } else if (size < 6 || size > (int64_t)tvb_captured_length_remaining(tvb, offset + len)) {
         expert_add_info(pinfo, record_ti, &ei_kafka_bad_record_length);
         return offset + len;
     }
@@ -1806,10 +1851,16 @@ dissect_kafka_record(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, in
 }
 
 static bool
-decompress_none(tvbuff_t *tvb, packet_info *pinfo _U_, int offset, uint32_t length _U_, tvbuff_t **decompressed_tvb, int *decompressed_offset)
+decompress_none(tvbuff_t *tvb, packet_info *pinfo _U_, int offset, uint32_t length, tvbuff_t **decompressed_tvb, int *decompressed_offset)
 {
-    *decompressed_tvb = tvb;
-    *decompressed_offset = offset;
+    /* the records end with the batch, not with the message set */
+    int remaining = tvb_reported_length_remaining(tvb, offset);
+
+    if (remaining < 0 || length > (unsigned)remaining) {
+        length = remaining < 0 ? 0 : (unsigned)remaining;
+    }
+    *decompressed_tvb = tvb_new_subset_length(tvb, offset, length);
+    *decompressed_offset = 0;
     return true;
 }
 
@@ -1918,7 +1969,10 @@ decompress_lz4(tvbuff_t *tvb, packet_info *pinfo, int offset, uint32_t length, t
         tvb_composite_append(composite_tvb,
                              tvb_new_child_real_data(tvb, (uint8_t*)decompressed_buffer, (unsigned)out_size, (unsigned)out_size));
         src_offset += src_size; // bump up the offset for the next iteration
-        DISSECTOR_ASSERT_HINT(count < MAX_LOOP_ITERATIONS, "MAX_LOOP_ITERATIONS exceeded");
+        if (rc > 0 && count + 1 >= MAX_LOOP_ITERATIONS) {
+            // Too many iterations, treat as a decompression failure.
+            goto end;
+        }
     } while (rc > 0 && count++ < MAX_LOOP_ITERATIONS);
 
     ret = true;
@@ -1991,7 +2045,10 @@ decompress_snappy(tvbuff_t *tvb, packet_info *pinfo, int offset, uint32_t length
             tvb_composite_append(composite_tvb, decompressed_chunk_tvb);
             pos += chunk_size;
             count++;
-            DISSECTOR_ASSERT_HINT(count < MAX_LOOP_ITERATIONS, "MAX_LOOP_ITERATIONS exceeded");
+            if (count >= MAX_LOOP_ITERATIONS && pos < length) {
+                // Too many chunks, treat as a decompression failure.
+                goto end;
+            }
         }
         ret = composite_tvb != NULL;
 
@@ -2053,17 +2110,12 @@ decompress_zstd(tvbuff_t *tvb _U_, packet_info *pinfo, int offset _U_, uint32_t 
 // Max is currently 2^22 in
 // https://github.com/apache/kafka/blob/trunk/clients/src/main/java/org/apache/kafka/common/compress/KafkaLZ4BlockOutputStream.java
 #define MAX_DECOMPRESSION_SIZE (1 << 22)
+#define KAFKA_DECOMP_KEY 0
+#define MAX_TOTAL_DECOMPRESSION_SIZE (4 * MAX_DECOMPRESSION_SIZE)
+
 static bool
-decompress(tvbuff_t *tvb, packet_info *pinfo, int offset, uint32_t length, int codec, tvbuff_t **decompressed_tvb, int *decompressed_offset)
+decompress_codec(tvbuff_t *tvb, packet_info *pinfo, int offset, uint32_t length, int codec, tvbuff_t **decompressed_tvb, int *decompressed_offset)
 {
-    if (length > MAX_DECOMPRESSION_SIZE) {
-        expert_add_info(pinfo, NULL, &ei_kafka_bad_decompression_length);
-        return false;
-    }
-    if (length == 0) {
-        expert_add_info(pinfo, NULL, &ei_kafka_zero_decompression_length);
-        return false;
-    }
     switch (codec) {
         case KAFKA_MESSAGE_CODEC_SNAPPY:
             return decompress_snappy(tvb, pinfo, offset, length, decompressed_tvb, decompressed_offset);
@@ -2079,6 +2131,40 @@ decompress(tvbuff_t *tvb, packet_info *pinfo, int offset, uint32_t length, int c
             col_append_str(pinfo->cinfo, COL_INFO, " [unsupported compression type]");
             return false;
     }
+}
+
+static bool
+decompress(tvbuff_t *tvb, packet_info *pinfo, int offset, uint32_t length, int codec, tvbuff_t **decompressed_tvb, int *decompressed_offset)
+{
+    uint64_t *total;
+
+    if (length > MAX_DECOMPRESSION_SIZE) {
+        expert_add_info(pinfo, NULL, &ei_kafka_bad_decompression_length);
+        return false;
+    }
+    if (length == 0) {
+        expert_add_info(pinfo, NULL, &ei_kafka_zero_decompression_length);
+        return false;
+    }
+    if (codec == KAFKA_MESSAGE_CODEC_NONE) {
+        return decompress_codec(tvb, pinfo, offset, length, codec, decompressed_tvb, decompressed_offset);
+    }
+
+    /* Bound the total decompressed size per packet (nested messages). */
+    total = (uint64_t *)p_get_proto_data(pinfo->pool, pinfo, proto_kafka, KAFKA_DECOMP_KEY);
+    if (total == NULL) {
+        total = wmem_new0(pinfo->pool, uint64_t);
+        p_add_proto_data(pinfo->pool, pinfo, proto_kafka, KAFKA_DECOMP_KEY, total);
+    }
+    if (*total > MAX_TOTAL_DECOMPRESSION_SIZE) {
+        expert_add_info(pinfo, NULL, &ei_kafka_bad_decompression_length);
+        return false;
+    }
+    if (!decompress_codec(tvb, pinfo, offset, length, codec, decompressed_tvb, decompressed_offset)) {
+        return false;
+    }
+    *total += tvb_captured_length(*decompressed_tvb);
+    return true;
 }
 
 /*
@@ -2101,7 +2187,7 @@ decompress(tvbuff_t *tvb, packet_info *pinfo, int offset, uint32_t length, int c
  */
 static int
 // NOLINTNEXTLINE(misc-no-recursion)
-dissect_kafka_message_old(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, int end_offset _U_)
+dissect_kafka_message_old(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset)
 {
     proto_item  *message_ti;
     proto_tree  *subtree;
@@ -2197,7 +2283,7 @@ dissect_kafka_message_old(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, i
  */
 static int
 // NOLINTNEXTLINE(misc-no-recursion)
-dissect_kafka_message_new(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, int end_offset _U_)
+dissect_kafka_message_new(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset)
 {
     proto_item *batch_ti;
     proto_tree *subtree;
@@ -2260,7 +2346,11 @@ dissect_kafka_message_new(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, i
             show_compression_reduction(tvb, subtree, length, tvb_captured_length(decompressed_tvb));
         }
         for (i=0;i<count;i++) {
-            decompressed_offset = dissect_kafka_record(decompressed_tvb, pinfo, subtree, decompressed_offset, base_offset, first_timestamp);
+            int record_end = dissect_kafka_record(decompressed_tvb, pinfo, subtree, decompressed_offset, base_offset, first_timestamp);
+            if (record_end <= decompressed_offset) {
+                break;
+            }
+            decompressed_offset = record_end;
         }
     } else {
         proto_item_append_text(subtree, " [Cannot decompress records]");
@@ -2271,34 +2361,38 @@ dissect_kafka_message_new(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, i
 
 static int
 // NOLINTNEXTLINE(misc-no-recursion)
-dissect_kafka_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, int end_offset)
+dissect_kafka_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset)
 {
     int8_t      magic_byte;
     uint32_t    message_size;
 
-    if (offset + 12 > end_offset) {
+    if (tvb_reported_length_remaining(tvb, offset) < 12) {
         // in this case we deal with truncated message, where the size part may be also truncated
         // actually we may add truncated info
-        proto_tree_add_item(tree, hf_kafka_truncated_content, tvb, offset, end_offset-offset, ENC_NA);
-        return end_offset;
+        proto_tree_add_item(tree, hf_kafka_truncated_content, tvb, offset, tvb_reported_length_remaining(tvb, offset), ENC_NA);
+        return tvb_reported_length(tvb);
     }
     message_size = tvb_get_uint32(tvb, offset + 8, ENC_BIG_ENDIAN);
-    if (offset + 12 + message_size > (uint32_t)end_offset) {
+    if (tvb_reported_length_remaining(tvb, offset + 12) < message_size) {
         // in this case we deal with truncated message, where the truncation point falls somewhere
         // in the message body
-        proto_tree_add_item(tree, hf_kafka_truncated_content, tvb, offset, end_offset-offset, ENC_NA);
-        return end_offset;
+        proto_tree_add_item(tree, hf_kafka_truncated_content, tvb, offset, tvb_reported_length_remaining(tvb, offset), ENC_NA);
+        return tvb_reported_length(tvb);
     }
 
     magic_byte = tvb_get_uint8(tvb, offset + 16);
     int message_offset = 0;
     increment_dissection_depth(pinfo);
     if (magic_byte < 2) {
-        message_offset = dissect_kafka_message_old(tvb, pinfo, tree, offset, end_offset);
+        message_offset = dissect_kafka_message_old(tvb, pinfo, tree, offset);
     } else {
-        message_offset = dissect_kafka_message_new(tvb, pinfo, tree, offset, end_offset);
+        message_offset = dissect_kafka_message_new(tvb, pinfo, tree, offset);
     }
     decrement_dissection_depth(pinfo);
+    if (message_offset <= offset) {
+        expert_add_info(pinfo, tree, &ei_kafka_bad_message_set_length);
+        return tvb_reported_length(tvb);
+    }
     return message_offset;
 }
 
@@ -2308,25 +2402,26 @@ dissect_kafka_regular_message_set(tvbuff_t *tvb, packet_info *pinfo, proto_tree 
 {
     proto_item *ti;
     proto_tree *subtree;
-    int         end_offset = offset + len;
+    tvbuff_t   *message_set_tvb = tvb_new_subset_length(tvb, offset, len);
+    int message_offset = 0;
 
-    subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_message_set, &ti, "Message Set");
+    subtree = proto_tree_add_subtree(tree, message_set_tvb, 0, -1, ett_kafka_message_set, &ti, "Message Set");
     /* If set came from a compressed message, make it obvious in tree root */
     if (codec != KAFKA_MESSAGE_CODEC_NONE) {
         proto_item_append_text(subtree, " [from compressed %s message]", val_to_str_const(codec, kafka_message_codecs, "Unknown"));
     }
 
-    while (offset < end_offset) {
-        offset = dissect_kafka_message(tvb, pinfo, subtree, offset, end_offset);
+    while (tvb_reported_length_remaining(message_set_tvb, message_offset)) {
+        message_offset = dissect_kafka_message(message_set_tvb, pinfo, subtree, message_offset);
     }
 
-    if (offset != end_offset) {
+    if (tvb_reported_length_remaining(message_set_tvb, message_offset)) {
         expert_add_info(pinfo, ti, &ei_kafka_bad_message_set_length);
     }
 
-    proto_item_set_end(ti, tvb, offset);
+    proto_item_set_end(ti, message_set_tvb, message_offset);
 
-    return offset;
+    return offset + message_offset;
 }
 
 static int
@@ -2350,7 +2445,11 @@ dissect_kafka_message_set(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, u
         offset = offset + len;
 
         if (length > 0) {
-            offset = dissect_kafka_regular_message_set(tvb, pinfo, tree, offset, (int)length - 1, codec);
+            if (length - 1 > (uint64_t)tvb_reported_length_remaining(tvb, offset)) {
+                expert_add_info(pinfo, tree, &ei_kafka_bad_message_set_length);
+                return tvb_captured_length(tvb);
+            }
+            offset = dissect_kafka_regular_message_set(tvb, pinfo, tree, offset, (unsigned)(length - 1), codec);
         }
     }
     else {
@@ -2358,6 +2457,10 @@ dissect_kafka_message_set(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, u
         offset += 4;
 
         if (len > 0) {
+            if (len > (unsigned)tvb_reported_length_remaining(tvb, offset)) {
+                expert_add_info(pinfo, tree, &ei_kafka_bad_message_set_length);
+                return tvb_captured_length(tvb);
+            }
             offset = dissect_kafka_regular_message_set(tvb, pinfo, tree, offset, len, codec);
         }
     }
@@ -2422,9 +2525,14 @@ dissect_kafka_tagged_field(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, 
 
 }
 
+/*
+ * Tagged fields, each dissected by 'func': dissect_kafka_tagged_field shows the raw data,
+ * a message's own function decodes the tags that message defines.
+ */
 static int
-dissect_kafka_tagged_fields(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
-                               kafka_api_version_t api_version _U_)
+dissect_kafka_tagged_fields_with(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                 kafka_api_version_t api_version,
+                                 int(*func)(tvbuff_t*, packet_info*, proto_tree*, int, kafka_api_version_t))
 {
     uint64_t count;
     unsigned len;
@@ -2446,11 +2554,86 @@ dissect_kafka_tagged_fields(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
      * Contrary to compact arrays, tagged fields store just count
      * https://cwiki.apache.org/confluence/display/KAFKA/KIP-482%3A+The+Kafka+Protocol+should+Support+Optional+Tagged+Fields
      */
-    offset = dissect_kafka_array_elements(subtree, tvb, pinfo, offset, api_version, &dissect_kafka_tagged_field, (int32_t)count);
+    offset = dissect_kafka_array_elements(subtree, tvb, pinfo, offset, api_version, func, (int32_t)count);
 
     proto_item_set_end(subti, tvb, offset);
 
     return offset;
+}
+
+static int
+dissect_kafka_tagged_fields(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                               kafka_api_version_t api_version)
+{
+    return dissect_kafka_tagged_fields_with(tvb, pinfo, tree, offset, api_version, &dissect_kafka_tagged_field);
+}
+
+/*
+ * Peek at a tagged field: its tag, and the offsets where its data starts and where it ends.
+ * Returns false if the header is malformed.
+ */
+static bool
+kafka_peek_tagged_field(tvbuff_t *tvb, int offset, uint64_t *p_tag, int *p_data, int *p_end)
+{
+    uint64_t length;
+    unsigned tag_len, length_len;
+
+    tag_len = tvb_get_varint(tvb, offset, FT_VARINT_MAX_LEN, p_tag, ENC_VARINT_PROTOBUF);
+    if (tag_len == 0) {
+        return false;
+    }
+    length_len = tvb_get_varint(tvb, offset + tag_len, FT_VARINT_MAX_LEN, &length, ENC_VARINT_PROTOBUF);
+    if (length_len == 0 || length > INT_MAX) {
+        return false;
+    }
+    *p_data = offset + tag_len + length_len;
+    return !ckd_add(p_end, *p_data, (int)length);
+}
+
+/*
+ * Add a tagged field the message defines, from 'offset' to 'end': the subtree, named 'name',
+ * and the tag. The caller decodes the data into the returned subtree.
+ */
+static proto_tree *
+kafka_add_known_tagged_field(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, int end,
+                             const char *name)
+{
+    proto_tree *subtree;
+
+    subtree = proto_tree_add_subtree_format(tree, tvb, offset, end - offset,
+                                            ett_kafka_tagged_field, NULL, "Field: %s", name);
+    dissect_kafka_varuint(subtree, hf_kafka_tagged_field_tag, tvb, pinfo, offset, NULL);
+
+    return subtree;
+}
+
+/*
+ * The data of a tagged field, as a tvb of its own, so that what is dissected
+ * in it cannot read past the field.
+ */
+static tvbuff_t *
+kafka_tagged_field_tvb(tvbuff_t *tvb, int data, int end)
+{
+    int remaining = tvb_reported_length_remaining(tvb, data);
+    int length = end - data;
+
+    if (length < 0) length = 0;
+    if (length > remaining) length = remaining;
+    return tvb_new_subset_length(tvb, data, length);
+}
+
+/*
+ * A port the newer KRaft messages carry as uint16, shown in the int32 field the others use.
+ */
+static int
+dissect_kafka_uint16_port(proto_tree *tree, tvbuff_t *tvb, int offset, uint16_t *p_port)
+{
+    uint16_t port = tvb_get_ntohs(tvb, offset);
+
+    proto_tree_add_int(tree, hf_kafka_broker_port, tvb, offset, 2, port);
+    if (p_port != NULL) *p_port = port;
+
+    return offset + 2;
 }
 
 /* OFFSET FETCH REQUEST/RESPONSE */
@@ -2553,7 +2736,7 @@ dissect_kafka_offset_fetch_request_topic(tvbuff_t *tvb, packet_info *pinfo, prot
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Topic: %s, Partitions: %u)",
-                           tvb_get_string_enc(pinfo->pool, tvb, topic_start, topic_len, ENC_UTF_8),
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len),
                            count);
 
     return offset;
@@ -2753,7 +2936,7 @@ dissect_kafka_offset_fetch_response_topic(tvbuff_t *tvb, packet_info *pinfo, pro
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Topic: %s, Partitions: %u)",
-                           tvb_get_string_enc(pinfo->pool, tvb, topic_start, topic_len, ENC_UTF_8),
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len),
                            count);
 
     return offset;
@@ -2916,8 +3099,7 @@ dissect_kafka_metadata_broker(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tre
 
     proto_item_append_text(ti, " (node %d: %s:%d)",
                            nodeid,
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                           host_start, host_len, ENC_UTF_8),
+                           kafka_tvb_get_string(pinfo->pool, tvb, host_start, host_len),
                            broker_port);
     proto_item_set_end(ti, tvb, offset);
 
@@ -3009,8 +3191,7 @@ dissect_kafka_metadata_topic(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree
     offset = dissect_kafka_string(subtree, hf_kafka_topic_name, tvb, pinfo, offset, api_version >= 9, &name_start, &name_length);
 
     proto_item_append_text(ti, " (%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                           name_start, name_length, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, name_start, name_length));
 
     if (api_version >= 10) {
         offset = dissect_kafka_uuid(subtree, hf_kafka_topic_id, tvb, pinfo, offset);
@@ -3066,6 +3247,10 @@ dissect_kafka_metadata_response(tvbuff_t *tvb, packet_info *pinfo, proto_tree *t
 
     if (api_version >= 8 && api_version <= 10) {
         offset = dissect_kafka_int32(tree, hf_kafka_cluster_authorized_ops, tvb, pinfo, offset, NULL);
+    }
+
+    if (api_version >= 13) {
+        offset = dissect_kafka_error(tvb, pinfo, tree, offset);
     }
 
     if (api_version >= 9) {
@@ -3191,8 +3376,7 @@ dissect_kafka_leader_and_isr_request_partition_state(tvbuff_t *tvb, packet_info 
 
     if (api_version < 2) {
         proto_item_append_text(subti, " (Topic=%s, Partition-ID=%u)",
-                               tvb_get_string_enc(pinfo->pool, tvb,
-                                                  topic_start, topic_len, ENC_UTF_8),
+                               kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len),
                                partition);
     } else {
         proto_item_append_text(subti, " (Partition-ID=%u)",
@@ -3232,8 +3416,7 @@ dissect_kafka_leader_and_isr_request_topic_state(tvbuff_t *tvb, packet_info *pin
     }
 
     proto_item_append_text(subti, " (Name=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
 
     return offset;
 }
@@ -3268,7 +3451,7 @@ dissect_kafka_leader_and_isr_request_live_leader(tvbuff_t *tvb, packet_info *pin
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (node %d: %s:%d)",
                            nodeid,
-                           tvb_get_string_enc(pinfo->pool, tvb, host_start, host_len, ENC_UTF_8),
+                           kafka_tvb_get_string(pinfo->pool, tvb, host_start, host_len),
                            broker_port);
 
     return offset;
@@ -3363,8 +3546,7 @@ dissect_kafka_leader_and_isr_response_partition(tvbuff_t *tvb, packet_info *pinf
 
     if (api_version >= 0 && api_version <= 4) {
         proto_item_append_text(subti, " (Topic=%s, Partition-ID=%u, Error=%s)",
-                               tvb_get_string_enc(pinfo->pool, tvb,
-                                                  topic_start, topic_len, ENC_UTF_8),
+                               kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len),
                                partition,
                                kafka_error_to_str(pinfo->pool, error));
     }
@@ -3482,8 +3664,7 @@ dissect_kafka_stop_replica_request_topic_state(tvbuff_t *tvb, packet_info *pinfo
 
     if (api_version >= 3) {
         proto_item_append_text(subti, " (Topic=%s)",
-                               tvb_get_string_enc(pinfo->pool, tvb,
-                                                  topic_start, topic_len, ENC_UTF_8));
+                               kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
     }
 
     return offset;
@@ -3522,8 +3703,7 @@ dissect_kafka_stop_replica_request_topic(tvbuff_t *tvb, packet_info *pinfo, prot
 
     if (api_version >= 1 && api_version <= 2) {
         proto_item_append_text(subti, " (Topic=%s)",
-                               tvb_get_string_enc(pinfo->pool, tvb,
-                                                  topic_start, topic_len, ENC_UTF_8));
+                               kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
     }
 
     return offset;
@@ -3552,8 +3732,7 @@ dissect_kafka_stop_replica_request_ungrouped_partition(tvbuff_t *tvb, packet_inf
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Topic=%s, Partition-ID=%u)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8),
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len),
                            partition);
 
     return offset;
@@ -3666,8 +3845,7 @@ dissect_kafka_stop_replica_response_partition(tvbuff_t *tvb, packet_info *pinfo,
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Topic=%s, Partition-ID=%u, Error=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8),
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len),
                            partition,
                            kafka_error_to_str(pinfo->pool, error));
 
@@ -3693,6 +3871,36 @@ dissect_kafka_stop_replica_response(tvbuff_t *tvb, packet_info *pinfo, proto_tre
 }
 
 /* FETCH REQUEST/RESPONSE */
+
+/*
+ * A tagged field of a fetch request partition. Version 17 adds
+ * ReplicaDirectoryId (tag 0, KIP-853) and version 18 HighWatermark
+ * (tag 1, KIP-1166); any other tag is shown as raw data.
+ */
+static int
+dissect_kafka_fetch_request_partition_tagged_field(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                                   kafka_api_version_t api_version)
+{
+    proto_tree *subtree;
+    uint64_t tag;
+    int data, end;
+
+    if (!kafka_peek_tagged_field(tvb, offset, &tag, &data, &end)) {
+        return dissect_kafka_tagged_field(tvb, pinfo, tree, offset, api_version);
+    }
+
+    if (tag == 0 && api_version >= 17 && end - data == 16) {
+        subtree = kafka_add_known_tagged_field(tvb, pinfo, tree, offset, end, "Replica Directory ID");
+        dissect_kafka_uuid(subtree, hf_kafka_replica_directory_id, tvb, pinfo, data);
+    } else if (tag == 1 && api_version >= 18 && end - data == 8) {
+        subtree = kafka_add_known_tagged_field(tvb, pinfo, tree, offset, end, "High Watermark");
+        dissect_kafka_int64(subtree, hf_kafka_replica_high_watermark, tvb, pinfo, data, NULL);
+    } else {
+        return dissect_kafka_tagged_field(tvb, pinfo, tree, offset, api_version);
+    }
+
+    return end;
+}
 
 static int
 dissect_kafka_fetch_request_partition(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
@@ -3727,7 +3935,8 @@ dissect_kafka_fetch_request_partition(tvbuff_t *tvb, packet_info *pinfo, proto_t
     offset += 4;
 
     if (api_version >= 12) {
-        offset = dissect_kafka_tagged_fields(tvb, pinfo, subtree, offset, 0);
+        offset = dissect_kafka_tagged_fields_with(tvb, pinfo, subtree, offset, api_version,
+                                                  &dissect_kafka_fetch_request_partition_tagged_field);
     }
 
     proto_item_append_text(ti, " (ID=%u, Offset=%" PRIi64 ")",
@@ -4062,7 +4271,14 @@ dissect_kafka_produce_request_topic(tvbuff_t *tvb, packet_info *pinfo, proto_tre
 
     subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_topic, &ti, "Topic");
 
-    offset = dissect_kafka_string(subtree, hf_kafka_topic_name, tvb, pinfo, offset, api_version >= 9, &topic_off, &topic_len);
+    /* Version 13 names the topic by its ID (KIP-516) */
+    if (api_version >= 13) {
+        offset = dissect_kafka_uuid(subtree, hf_kafka_topic_id, tvb, pinfo, offset);
+    } else {
+        offset = dissect_kafka_string(subtree, hf_kafka_topic_name, tvb, pinfo, offset, api_version >= 9, &topic_off, &topic_len);
+        proto_item_append_text(ti, " (Name=%s)",
+                               kafka_tvb_get_string(pinfo->pool, tvb, topic_off, topic_len));
+    }
     offset = dissect_kafka_array(subtree, tvb, pinfo, offset, api_version >= 9, api_version,
                                  &dissect_kafka_produce_request_partition, NULL);
 
@@ -4070,11 +4286,41 @@ dissect_kafka_produce_request_topic(tvbuff_t *tvb, packet_info *pinfo, proto_tre
         offset = dissect_kafka_tagged_fields(tvb, pinfo, subtree, offset, 0);
     }
 
-    proto_item_append_text(ti, " (Name=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb, topic_off, topic_len, ENC_UTF_8));
     proto_item_set_end(ti, tvb, offset);
 
     return offset;
+}
+
+/*
+ * RequiredAcks of a produce request: it follows the transactional id (version 3 and
+ * later), a nullable string.
+ */
+static int
+kafka_produce_acks(tvbuff_t *tvb, int offset, kafka_api_version_t api_version)
+{
+    if (api_version >= 9) {
+        uint64_t length;
+        unsigned len = tvb_get_varint(tvb, offset, FT_VARINT_MAX_LEN, &length, ENC_VARINT_PROTOBUF);
+
+        if (len == 0) {
+            return -1;
+        }
+        offset += len;
+        if (length > 1) {
+            if (length - 1 > (uint64_t)INT_MAX - (uint64_t)offset) {
+                return -1;
+            }
+            offset += (int)(length - 1);
+        }
+    } else if (api_version >= 3) {
+        int16_t length = tvb_get_ntohis(tvb, offset);
+
+        offset += 2;
+        if (length > 0) {
+            offset += length;
+        }
+    }
+    return tvb_get_ntohs(tvb, offset);
 }
 
 static int
@@ -4180,8 +4426,12 @@ dissect_kafka_produce_response_topic(tvbuff_t *tvb, packet_info *pinfo, proto_tr
 
     subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_topic, &subti, "Topic");
 
-    /* name */
-    offset = dissect_kafka_string(subtree, hf_kafka_topic_name, tvb, pinfo, offset, api_version >= 9, NULL, NULL);
+    /* name, or from version 13 the topic ID */
+    if (api_version >= 13) {
+        offset = dissect_kafka_uuid(subtree, hf_kafka_topic_id, tvb, pinfo, offset);
+    } else {
+        offset = dissect_kafka_string(subtree, hf_kafka_topic_name, tvb, pinfo, offset, api_version >= 9, NULL, NULL);
+    }
 
     /* [partitions] */
     subsubtree = proto_tree_add_subtree(subtree, tvb, offset, -1, ett_kafka_topic, &subsubti, "Partitions");
@@ -4397,6 +4647,11 @@ dissect_kafka_api_versions_request(tvbuff_t *tvb, packet_info *pinfo, proto_tree
     if (api_version >= 3) {
         offset = dissect_kafka_compact_string(tree, hf_kafka_client_software_name, tvb, pinfo, offset, NULL, NULL);
         offset = dissect_kafka_compact_string(tree, hf_kafka_client_software_version, tvb, pinfo, offset, NULL, NULL);
+        if (api_version >= 5) {
+            /* KIP-1242: the cluster and node the client means to reach, so a broker can tell it to rebootstrap. */
+            offset = dissect_kafka_compact_string(tree, hf_kafka_cluster_id, tvb, pinfo, offset, NULL, NULL);
+            offset = dissect_kafka_int32(tree, hf_kafka_broker_nodeid, tvb, pinfo, offset, NULL);
+        }
         offset = dissect_kafka_tagged_fields(tvb, pinfo, tree, offset, 0);
     }
 
@@ -4483,8 +4738,19 @@ static int
 dissect_kafka_api_versions_response(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
                                     kafka_api_version_t api_version)
 {
+    kafka_error_t error;
+
     /* error_code */
-    offset = dissect_kafka_error(tvb, pinfo, tree, offset);
+    offset = dissect_kafka_error_ret(tvb, pinfo, tree, offset, &error);
+
+    /*
+     * A broker that does not support the request version answers with
+     * UNSUPPORTED_VERSION in a version 0 response, so that the client
+     * can retry with a version from the list.
+     */
+    if (error == 35) {
+        api_version = 0;
+    }
 
     /* [api_version] */
     offset = dissect_kafka_array(tree, tvb, pinfo, offset, api_version >= 3, api_version,
@@ -4579,8 +4845,7 @@ dissect_kafka_update_metadata_request_partition(tvbuff_t *tvb, packet_info *pinf
                                partition);
     } else {
         proto_item_append_text(subti, " (Topic=%s, Partition-ID=%u)",
-                               tvb_get_string_enc(pinfo->pool, tvb,
-                                                  topic_start, topic_len, ENC_UTF_8),
+                               kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len),
                                partition);
     }
     return offset;
@@ -4616,8 +4881,7 @@ dissect_kafka_update_metadata_request_topic(tvbuff_t *tvb, packet_info *pinfo, p
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Topic=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                    topic_start, topic_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
 
     return offset;
 }
@@ -4657,8 +4921,7 @@ dissect_kafka_update_metadata_request_endpoint(tvbuff_t *tvb, packet_info *pinfo
     proto_item_append_text(subti, " (%s://%s:%d)",
                            val_to_str_const(security_protocol_type,
                                             kafka_security_protocol_types, "UNKNOWN"),
-                           tvb_get_string_enc(pinfo->pool, tvb, host_start, host_len,
-                                              ENC_UTF_8),
+                           kafka_tvb_get_string(pinfo->pool, tvb, host_start, host_len),
                            broker_port);
 
     return offset;
@@ -4690,8 +4953,7 @@ dissect_kafka_update_metadata_request_broker(tvbuff_t *tvb, packet_info *pinfo, 
 
         proto_item_append_text(subti, " (node %u: %s:%u)",
                                nodeid,
-                               tvb_get_string_enc(pinfo->pool, tvb, host_start, host_len,
-                                                  ENC_UTF_8),
+                               kafka_tvb_get_string(pinfo->pool, tvb, host_start, host_len),
                                broker_port);
     } else if (api_version >= 1) {
         /* [end_point] */
@@ -4828,8 +5090,7 @@ dissect_kafka_controlled_shutdown_response_partition_remaining(tvbuff_t *tvb, pa
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Topic=%s, Partition-ID=%d)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8),
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len),
                            partition);
 
     return offset;
@@ -4925,8 +5186,7 @@ dissect_kafka_offset_commit_request_topic(tvbuff_t *tvb, packet_info *pinfo, pro
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Topic=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
 
     return offset;
 }
@@ -4973,8 +5233,7 @@ dissect_kafka_offset_commit_request(tvbuff_t *tvb, packet_info *pinfo, proto_tre
 
     col_append_fstr(pinfo->cinfo, COL_INFO,
                     " (Group=%s)",
-                    tvb_get_string_enc(pinfo->pool, tvb,
-                                       group_start, group_len, ENC_UTF_8));
+                    kafka_tvb_get_string(pinfo->pool, tvb, group_start, group_len));
 
     return offset;
 }
@@ -5034,8 +5293,7 @@ dissect_kafka_offset_commit_response_response(tvbuff_t *tvb, packet_info *pinfo,
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Name=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
 
     return offset;
 }
@@ -5087,8 +5345,7 @@ dissect_kafka_find_coordinator_request(tvbuff_t *tvb, packet_info *pinfo, proto_
 
         col_append_fstr(pinfo->cinfo, COL_INFO,
                         " (Group=%s)",
-                        tvb_get_string_enc(pinfo->pool, tvb,
-                                           group_start, group_len, ENC_UTF_8));
+                        kafka_tvb_get_string(pinfo->pool, tvb, group_start, group_len));
     }
 
     if (api_version >= 0 && api_version <= 3) {
@@ -5146,8 +5403,7 @@ dissect_kafka_find_coordinator_response_coordinator_v1(tvbuff_t *tvb, packet_inf
     if (node_id >= 0) {
         proto_item_append_text(subti, " (node %d: %s:%d)",
                                node_id,
-                               tvb_get_string_enc(pinfo->pool, tvb,
-                                                  host_start, host_len, ENC_UTF_8),
+                               kafka_tvb_get_string(pinfo->pool, tvb, host_start, host_len),
                                port);
     } else {
         proto_item_append_text(subti, " (none)");
@@ -5197,8 +5453,7 @@ dissect_kafka_find_coordinator_response_coordinator_v2(tvbuff_t *tvb, packet_inf
     if (node_id >= 0) {
         proto_item_append_text(subti, " (node %d: %s:%d)",
                                node_id,
-                               tvb_get_string_enc(pinfo->pool, tvb,
-                                                  host_start, host_len, ENC_UTF_8),
+                               kafka_tvb_get_string(pinfo->pool, tvb, host_start, host_len),
                                port);
     } else {
         proto_item_append_text(subti, " (none)");
@@ -5279,8 +5534,7 @@ dissect_kafka_join_group_request_group_protocols(tvbuff_t *tvb, packet_info *pin
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Group-ID=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              protocol_start, protocol_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, protocol_start, protocol_len));
 
     return offset;
 }
@@ -5374,8 +5628,7 @@ dissect_kafka_join_group_response_member(tvbuff_t *tvb, packet_info *pinfo, prot
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Member=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              member_start, member_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, member_start, member_len));
 
     return offset;
 }
@@ -5426,8 +5679,7 @@ dissect_kafka_join_group_response(tvbuff_t *tvb, packet_info *pinfo, proto_tree 
 
     col_append_fstr(pinfo->cinfo, COL_INFO,
                     " (Member=%s)",
-                    tvb_get_string_enc(pinfo->pool, tvb,
-                                       member_start, member_len, ENC_UTF_8));
+                    kafka_tvb_get_string(pinfo->pool, tvb, member_start, member_len));
 
     if (api_version >= 6) {
         offset = dissect_kafka_tagged_fields(tvb, pinfo, tree, offset, 0);
@@ -5465,10 +5717,8 @@ dissect_kafka_heartbeat_request(tvbuff_t *tvb, packet_info *pinfo, proto_tree *t
 
     col_append_fstr(pinfo->cinfo, COL_INFO,
                     " (Group=%s, Member=%s)",
-                    tvb_get_string_enc(pinfo->pool, tvb,
-                                       group_start, group_len, ENC_UTF_8),
-                    tvb_get_string_enc(pinfo->pool, tvb,
-                                       member_start, member_len, ENC_UTF_8));
+                    kafka_tvb_get_string(pinfo->pool, tvb, group_start, group_len),
+                    kafka_tvb_get_string(pinfo->pool, tvb, member_start, member_len));
 
     if (api_version >= 4) {
         offset = dissect_kafka_tagged_fields(tvb, pinfo, tree, offset, 0);
@@ -5529,15 +5779,12 @@ dissect_kafka_leave_group_request_member(tvbuff_t *tvb, packet_info *pinfo, prot
 
     if (instance_len >= 0) {
         proto_item_append_text(subti, " (Member=%s, Group-Instance=%s)",
-                               tvb_get_string_enc(pinfo->pool, tvb,
-                                                  member_start, member_len, ENC_UTF_8),
-                               tvb_get_string_enc(pinfo->pool, tvb,
-                                                  instance_start, instance_len, ENC_UTF_8)
+                               kafka_tvb_get_string(pinfo->pool, tvb, member_start, member_len),
+                               kafka_tvb_get_string(pinfo->pool, tvb, instance_start, instance_len)
         );
     } else {
         proto_item_append_text(subti, " (Member=%s)",
-                               tvb_get_string_enc(pinfo->pool, tvb,
-                                                  member_start, member_len, ENC_UTF_8)
+                               kafka_tvb_get_string(pinfo->pool, tvb, member_start, member_len)
         );
     }
 
@@ -5565,10 +5812,8 @@ dissect_kafka_leave_group_request(tvbuff_t *tvb, packet_info *pinfo, proto_tree 
 
         col_append_fstr(pinfo->cinfo, COL_INFO,
                         " (Group=%s, Member=%s)",
-                        tvb_get_string_enc(pinfo->pool, tvb,
-                                           group_start, group_len, ENC_UTF_8),
-                        tvb_get_string_enc(pinfo->pool, tvb,
-                                           member_start, member_len, ENC_UTF_8));
+                        kafka_tvb_get_string(pinfo->pool, tvb, group_start, group_len),
+                        kafka_tvb_get_string(pinfo->pool, tvb, member_start, member_len));
 
     } else if (api_version >= 3) {
 
@@ -5580,8 +5825,7 @@ dissect_kafka_leave_group_request(tvbuff_t *tvb, packet_info *pinfo, proto_tree 
 
         col_append_fstr(pinfo->cinfo, COL_INFO,
                         " (Group=%s)",
-                        tvb_get_string_enc(pinfo->pool, tvb,
-                                           group_start, group_len, ENC_UTF_8));
+                        kafka_tvb_get_string(pinfo->pool, tvb, group_start, group_len));
 
     }
 
@@ -5622,15 +5866,12 @@ dissect_kafka_leave_group_response_member(tvbuff_t *tvb, packet_info *pinfo, pro
 
     if (instance_len >= 0) {
         proto_item_append_text(subti, " (Member=%s, Group-Instance=%s)",
-                               tvb_get_string_enc(pinfo->pool, tvb,
-                                                  member_start, member_len, ENC_UTF_8),
-                               tvb_get_string_enc(pinfo->pool, tvb,
-                                                  instance_start, instance_len, ENC_UTF_8)
+                               kafka_tvb_get_string(pinfo->pool, tvb, member_start, member_len),
+                               kafka_tvb_get_string(pinfo->pool, tvb, instance_start, instance_len)
         );
     } else {
         proto_item_append_text(subti, " (Member=%s)",
-                               tvb_get_string_enc(pinfo->pool, tvb,
-                                                  member_start, member_len, ENC_UTF_8)
+                               kafka_tvb_get_string(pinfo->pool, tvb, member_start, member_len)
         );
     }
 
@@ -5694,8 +5935,7 @@ dissect_kafka_sync_group_request_group_assignment(tvbuff_t *tvb, packet_info *pi
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Member=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              member_start, member_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, member_start, member_len));
 
     return offset;
 }
@@ -5753,10 +5993,8 @@ dissect_kafka_sync_group_request(tvbuff_t *tvb, packet_info *pinfo, proto_tree *
 
     col_append_fstr(pinfo->cinfo, COL_INFO,
                     " (Group=%s, Member=%s)",
-                    tvb_get_string_enc(pinfo->pool, tvb,
-                                       group_start, group_len, ENC_UTF_8),
-                    tvb_get_string_enc(pinfo->pool, tvb,
-                                       member_start, member_len, ENC_UTF_8));
+                    kafka_tvb_get_string(pinfo->pool, tvb, group_start, group_len),
+                    kafka_tvb_get_string(pinfo->pool, tvb, member_start, member_len));
 
     return offset;
 }
@@ -5984,10 +6222,8 @@ dissect_kafka_list_groups_response_group(tvbuff_t *tvb, packet_info *pinfo, prot
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Group-ID=%s, Protocol-Type=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              group_start, group_len, ENC_UTF_8),
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              protocol_type_start, protocol_type_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, group_start, group_len),
+                           kafka_tvb_get_string(pinfo->pool, tvb, protocol_type_start, protocol_type_len));
 
     return offset;
 }
@@ -6130,10 +6366,8 @@ dissect_kafka_create_topics_request_config(tvbuff_t *tvb, packet_info *pinfo, pr
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Key=%s, Value=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              key_start, key_len, ENC_UTF_8),
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              val_start, val_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, key_start, key_len),
+                           kafka_tvb_get_string(pinfo->pool, tvb, val_start, val_len));
 
     return offset;
 }
@@ -6183,8 +6417,7 @@ dissect_kafka_create_topics_request_create_topic_request(tvbuff_t *tvb, packet_i
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Topic=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
 
     return offset;
 }
@@ -6450,8 +6683,7 @@ dissect_kafka_delete_topics_response_topic_error_code(tvbuff_t *tvb, packet_info
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Topic=%s, Error=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8),
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len),
                            kafka_error_to_str(pinfo->pool, error));
 
     return offset;
@@ -6534,8 +6766,7 @@ dissect_kafka_delete_records_request_topic(tvbuff_t *tvb, packet_info *pinfo, pr
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Topic=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
 
     return offset;
 }
@@ -6617,8 +6848,7 @@ dissect_kafka_delete_records_response_topic(tvbuff_t *tvb, packet_info *pinfo, p
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Topic=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
 
     return offset;
 }
@@ -6746,8 +6976,7 @@ dissect_kafka_offset_for_leader_epoch_request_topic(tvbuff_t *tvb, packet_info *
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Name=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
 
     return offset;
 }
@@ -6840,8 +7069,7 @@ dissect_kafka_offset_for_leader_epoch_response_topic(tvbuff_t *tvb, packet_info 
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Name=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
 
     return offset;
 }
@@ -6899,8 +7127,7 @@ dissect_kafka_add_partitions_to_txn_request_topic(tvbuff_t *tvb, packet_info *pi
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Topic=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
 
     return offset;
 }
@@ -6981,8 +7208,7 @@ dissect_kafka_add_partitions_to_txn_response_topic(tvbuff_t *tvb, packet_info *p
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Topic=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
 
     return offset;
 }
@@ -7102,8 +7328,7 @@ dissect_kafka_write_txn_markers_request_topic(tvbuff_t *tvb, packet_info *pinfo,
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Topic=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
 
     return offset;
 }
@@ -7214,8 +7439,7 @@ dissect_kafka_write_txn_markers_response_topic(tvbuff_t *tvb, packet_info *pinfo
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Topic=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
 
     return offset;
 }
@@ -7328,8 +7552,7 @@ dissect_kafka_txn_offset_commit_request_topic(tvbuff_t *tvb, packet_info *pinfo,
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Topic=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
 
     return offset;
 }
@@ -7436,8 +7659,7 @@ dissect_kafka_txn_offset_commit_response_topic(tvbuff_t *tvb, packet_info *pinfo
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Topic=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
 
     return offset;
 }
@@ -7923,8 +8145,7 @@ dissect_kafka_describe_configs_response_synonym(tvbuff_t *tvb, packet_info *pinf
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Key=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              key_start, key_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, key_start, key_len));
 
     return offset;
 }
@@ -7978,8 +8199,7 @@ dissect_kafka_describe_configs_response_entry(tvbuff_t *tvb, packet_info *pinfo,
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Key=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              key_start, key_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, key_start, key_len));
 
     return offset;
 }
@@ -8181,8 +8401,7 @@ dissect_kafka_alter_replica_log_dirs_request_topic(tvbuff_t *tvb, packet_info *p
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Name=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
 
     return offset;
 }
@@ -8268,8 +8487,7 @@ dissect_kafka_alter_replica_log_dirs_response_topic(tvbuff_t *tvb, packet_info *
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Name=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
 
     return offset;
 }
@@ -8325,8 +8543,7 @@ dissect_kafka_describe_log_dirs_request_topic(tvbuff_t *tvb, packet_info *pinfo,
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Name=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
 
     return offset;
 }
@@ -8398,8 +8615,7 @@ dissect_kafka_describe_log_dirs_response_topic(tvbuff_t *tvb, packet_info *pinfo
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Name=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
 
     return offset;
 }
@@ -8425,8 +8641,7 @@ dissect_kafka_describe_log_dirs_response_log_dir(tvbuff_t *tvb, packet_info *pin
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Dir=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              dir_start, dir_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, dir_start, dir_len));
 
     return offset;
 }
@@ -8489,8 +8704,7 @@ dissect_kafka_create_partitions_request_topic(tvbuff_t *tvb, packet_info *pinfo,
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Name=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
 
     return offset;
 }
@@ -8544,8 +8758,7 @@ dissect_kafka_create_partitions_response_topic(tvbuff_t *tvb, packet_info *pinfo
 
     proto_item_set_end(subti, tvb, offset);
     proto_item_append_text(subti, " (Name=%s)",
-                           tvb_get_string_enc(pinfo->pool, tvb,
-                                              topic_start, topic_len, ENC_UTF_8));
+                           kafka_tvb_get_string(pinfo->pool, tvb, topic_start, topic_len));
 
     return offset;
 }
@@ -10026,6 +10239,634 @@ dissect_kafka_allocate_producer_ids_response(tvbuff_t *tvb, packet_info *pinfo, 
     return offset;
 }
 
+/* BEGIN_QUORUM_EPOCH REQUEST/RESPONSE */
+
+static int
+dissect_kafka_begin_quorum_epoch_request_partition(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                                   kafka_api_version_t api_version)
+{
+    proto_item *ti;
+    proto_tree *subtree;
+    int32_t partition, leader_id, leader_epoch;
+
+    subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_partition, &ti, "Partition");
+
+    offset = dissect_kafka_int32(subtree, hf_kafka_partition_id, tvb, pinfo, offset, &partition);
+
+    if (api_version >= 1) {
+        offset = dissect_kafka_uuid(subtree, hf_kafka_voter_directory_id, tvb, pinfo, offset);
+    }
+
+    offset = dissect_kafka_int32(subtree, hf_kafka_leader_id, tvb, pinfo, offset, &leader_id);
+
+    offset = dissect_kafka_int32(subtree, hf_kafka_leader_epoch, tvb, pinfo, offset, &leader_epoch);
+
+    if (api_version >= 1) {
+        offset = dissect_kafka_tagged_fields(tvb, pinfo, subtree, offset, 0);
+    }
+
+    proto_item_append_text(ti, " (ID=%d, Leader=%d, Leader Epoch=%d)", partition, leader_id, leader_epoch);
+    proto_item_set_end(ti, tvb, offset);
+
+    return offset;
+}
+
+static int
+dissect_kafka_begin_quorum_epoch_request_topic(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                               kafka_api_version_t api_version)
+{
+    proto_item *ti;
+    proto_tree *subtree;
+    int name_start, name_length;
+
+    subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_topic, &ti, "Topic");
+
+    offset = dissect_kafka_string(subtree, hf_kafka_topic_name, tvb, pinfo, offset, api_version >= 1,
+                                  &name_start, &name_length);
+
+    offset = dissect_kafka_array(subtree, tvb, pinfo, offset, api_version >= 1, api_version,
+                                 &dissect_kafka_begin_quorum_epoch_request_partition, NULL);
+
+    if (api_version >= 1) {
+        offset = dissect_kafka_tagged_fields(tvb, pinfo, subtree, offset, 0);
+    }
+
+    proto_item_append_text(ti, " (Name=%s)", kafka_tvb_get_string(pinfo->pool, tvb, name_start, name_length));
+    proto_item_set_end(ti, tvb, offset);
+
+    return offset;
+}
+
+static int
+dissect_kafka_begin_quorum_epoch_request_leader_endpoint(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                                         kafka_api_version_t api_version _U_)
+{
+    proto_item *ti;
+    proto_tree *subtree;
+    int name_start, name_length, host_start, host_length;
+    uint16_t port;
+
+    subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_broker_end_point, &ti, "Leader Endpoint");
+
+    offset = dissect_kafka_compact_string(subtree, hf_kafka_listener_name, tvb, pinfo, offset, &name_start, &name_length);
+
+    offset = dissect_kafka_compact_string(subtree, hf_kafka_broker_host, tvb, pinfo, offset, &host_start, &host_length);
+
+    offset = dissect_kafka_uint16_port(subtree, tvb, offset, &port);
+
+    offset = dissect_kafka_tagged_fields(tvb, pinfo, subtree, offset, 0);
+
+    proto_item_append_text(ti, " (%s: %s:%u)",
+                           kafka_tvb_get_string(pinfo->pool, tvb, name_start, name_length),
+                           kafka_tvb_get_string(pinfo->pool, tvb, host_start, host_length), port);
+    proto_item_set_end(ti, tvb, offset);
+
+    return offset;
+}
+
+static int
+dissect_kafka_begin_quorum_epoch_request(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                         kafka_api_version_t api_version)
+{
+    proto_item *ti;
+    proto_tree *subtree;
+
+    offset = dissect_kafka_string(tree, hf_kafka_cluster_id, tvb, pinfo, offset, api_version >= 1, NULL, NULL);
+
+    if (api_version >= 1) {
+        offset = dissect_kafka_int32(tree, hf_kafka_voter_id, tvb, pinfo, offset, NULL);
+    }
+
+    subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_topics, &ti, "Topics");
+    offset = dissect_kafka_array(subtree, tvb, pinfo, offset, api_version >= 1, api_version,
+                                 &dissect_kafka_begin_quorum_epoch_request_topic, NULL);
+    proto_item_set_end(ti, tvb, offset);
+
+    if (api_version >= 1) {
+        subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_brokers, &ti, "Leader Endpoints");
+        offset = dissect_kafka_array(subtree, tvb, pinfo, offset, 1, api_version,
+                                     &dissect_kafka_begin_quorum_epoch_request_leader_endpoint, NULL);
+        proto_item_set_end(ti, tvb, offset);
+
+        offset = dissect_kafka_tagged_fields(tvb, pinfo, tree, offset, 0);
+    }
+
+    return offset;
+}
+
+static int
+dissect_kafka_begin_quorum_epoch_response_partition(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                                    kafka_api_version_t api_version)
+{
+    proto_item *ti;
+    proto_tree *subtree;
+    int32_t partition, leader_id, leader_epoch;
+
+    subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_partition, &ti, "Partition");
+
+    offset = dissect_kafka_int32(subtree, hf_kafka_partition_id, tvb, pinfo, offset, &partition);
+
+    offset = dissect_kafka_error(tvb, pinfo, subtree, offset);
+
+    offset = dissect_kafka_int32(subtree, hf_kafka_leader_id, tvb, pinfo, offset, &leader_id);
+
+    offset = dissect_kafka_int32(subtree, hf_kafka_leader_epoch, tvb, pinfo, offset, &leader_epoch);
+
+    if (api_version >= 1) {
+        offset = dissect_kafka_tagged_fields(tvb, pinfo, subtree, offset, 0);
+    }
+
+    proto_item_append_text(ti, " (ID=%d, Leader=%d, Leader Epoch=%d)", partition, leader_id, leader_epoch);
+    proto_item_set_end(ti, tvb, offset);
+
+    return offset;
+}
+
+static int
+dissect_kafka_begin_quorum_epoch_response_topic(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                                kafka_api_version_t api_version)
+{
+    proto_item *ti;
+    proto_tree *subtree;
+    int name_start, name_length;
+
+    subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_topic, &ti, "Topic");
+
+    offset = dissect_kafka_string(subtree, hf_kafka_topic_name, tvb, pinfo, offset, api_version >= 1,
+                                  &name_start, &name_length);
+
+    offset = dissect_kafka_array(subtree, tvb, pinfo, offset, api_version >= 1, api_version,
+                                 &dissect_kafka_begin_quorum_epoch_response_partition, NULL);
+
+    if (api_version >= 1) {
+        offset = dissect_kafka_tagged_fields(tvb, pinfo, subtree, offset, 0);
+    }
+
+    proto_item_append_text(ti, " (Name=%s)", kafka_tvb_get_string(pinfo->pool, tvb, name_start, name_length));
+    proto_item_set_end(ti, tvb, offset);
+
+    return offset;
+}
+
+static int
+dissect_kafka_begin_quorum_epoch_response_node_endpoint(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                                        kafka_api_version_t api_version _U_)
+{
+    proto_item *ti;
+    proto_tree *subtree;
+    int32_t node_id;
+    int host_start, host_length;
+    uint16_t port;
+
+    subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_broker_end_point, &ti, "Node Endpoint");
+
+    offset = dissect_kafka_int32(subtree, hf_kafka_broker_nodeid, tvb, pinfo, offset, &node_id);
+
+    offset = dissect_kafka_compact_string(subtree, hf_kafka_broker_host, tvb, pinfo, offset, &host_start, &host_length);
+
+    offset = dissect_kafka_uint16_port(subtree, tvb, offset, &port);
+
+    offset = dissect_kafka_tagged_fields(tvb, pinfo, subtree, offset, 0);
+
+    proto_item_append_text(ti, " (Node=%d, %s:%u)", node_id,
+                           kafka_tvb_get_string(pinfo->pool, tvb, host_start, host_length), port);
+    proto_item_set_end(ti, tvb, offset);
+
+    return offset;
+}
+
+/*
+ * Version 1 adds NodeEndpoints (tag 0), the endpoints of the leaders the partitions name.
+ */
+static int
+dissect_kafka_begin_quorum_epoch_response_tagged_field(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                                       kafka_api_version_t api_version)
+{
+    proto_tree *subtree;
+    uint64_t tag;
+    int data, end;
+
+    if (!kafka_peek_tagged_field(tvb, offset, &tag, &data, &end) || tag != 0) {
+        return dissect_kafka_tagged_field(tvb, pinfo, tree, offset, api_version);
+    }
+
+    subtree = kafka_add_known_tagged_field(tvb, pinfo, tree, offset, end, "Node Endpoints");
+    dissect_kafka_array(subtree, kafka_tagged_field_tvb(tvb, data, end), pinfo, 0, 1, api_version,
+                        &dissect_kafka_begin_quorum_epoch_response_node_endpoint, NULL);
+
+    return end;
+}
+
+static int
+dissect_kafka_begin_quorum_epoch_response(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                          kafka_api_version_t api_version)
+{
+    proto_item *ti;
+    proto_tree *subtree;
+
+    offset = dissect_kafka_error(tvb, pinfo, tree, offset);
+
+    subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_topics, &ti, "Topics");
+    offset = dissect_kafka_array(subtree, tvb, pinfo, offset, api_version >= 1, api_version,
+                                 &dissect_kafka_begin_quorum_epoch_response_topic, NULL);
+    proto_item_set_end(ti, tvb, offset);
+
+    if (api_version >= 1) {
+        offset = dissect_kafka_tagged_fields_with(tvb, pinfo, tree, offset, api_version,
+                                                  &dissect_kafka_begin_quorum_epoch_response_tagged_field);
+    }
+
+    return offset;
+}
+
+/* ALTER_PARTITION REQUEST/RESPONSE */
+
+static int
+dissect_kafka_alter_partition_request_isr_broker(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                                 kafka_api_version_t api_version _U_)
+{
+    proto_item *ti;
+    proto_tree *subtree;
+    int32_t broker_id;
+    int64_t broker_epoch;
+
+    subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_broker, &ti, "Broker");
+
+    offset = dissect_kafka_int32(subtree, hf_kafka_broker_nodeid, tvb, pinfo, offset, &broker_id);
+
+    offset = dissect_kafka_int64(subtree, hf_kafka_broker_epoch, tvb, pinfo, offset, &broker_epoch);
+
+    offset = dissect_kafka_tagged_fields(tvb, pinfo, subtree, offset, 0);
+
+    proto_item_append_text(ti, " (ID=%d, Epoch=%" PRIi64 ")", broker_id, broker_epoch);
+    proto_item_set_end(ti, tvb, offset);
+
+    return offset;
+}
+
+static int
+dissect_kafka_alter_partition_request_partition(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                                kafka_api_version_t api_version)
+{
+    proto_item *ti, *subti;
+    proto_tree *subtree, *subsubtree;
+    int32_t partition;
+
+    subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_partition, &ti, "Partition");
+
+    offset = dissect_kafka_int32(subtree, hf_kafka_partition_id, tvb, pinfo, offset, &partition);
+
+    offset = dissect_kafka_int32(subtree, hf_kafka_leader_epoch, tvb, pinfo, offset, NULL);
+
+    /* new_isr, from version 3 with each broker's epoch */
+    subsubtree = proto_tree_add_subtree(subtree, tvb, offset, -1, ett_kafka_isrs, &subti, "ISR");
+    if (api_version >= 3) {
+        offset = dissect_kafka_array(subsubtree, tvb, pinfo, offset, 1, api_version,
+                                     &dissect_kafka_alter_partition_request_isr_broker, NULL);
+    } else {
+        offset = dissect_kafka_array(subsubtree, tvb, pinfo, offset, 1, api_version,
+                                     &dissect_kafka_metadata_isr, NULL);
+    }
+    proto_item_set_end(subti, tvb, offset);
+
+    if (api_version >= 1) {
+        offset = dissect_kafka_int8(subtree, hf_kafka_leader_recovery_state, tvb, pinfo, offset, NULL);
+    }
+
+    offset = dissect_kafka_int32(subtree, hf_kafka_partition_epoch, tvb, pinfo, offset, NULL);
+
+    offset = dissect_kafka_tagged_fields(tvb, pinfo, subtree, offset, 0);
+
+    proto_item_append_text(ti, " (ID=%d)", partition);
+    proto_item_set_end(ti, tvb, offset);
+
+    return offset;
+}
+
+static int
+dissect_kafka_alter_partition_request_topic(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                            kafka_api_version_t api_version)
+{
+    proto_item *ti;
+    proto_tree *subtree;
+
+    subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_topic, &ti, "Topic");
+
+    /* topic_name, from version 2 the topic ID */
+    if (api_version >= 2) {
+        offset = dissect_kafka_uuid(subtree, hf_kafka_topic_id, tvb, pinfo, offset);
+    } else {
+        offset = dissect_kafka_compact_string(subtree, hf_kafka_topic_name, tvb, pinfo, offset, NULL, NULL);
+    }
+
+    offset = dissect_kafka_array(subtree, tvb, pinfo, offset, 1, api_version,
+                                 &dissect_kafka_alter_partition_request_partition, NULL);
+
+    offset = dissect_kafka_tagged_fields(tvb, pinfo, subtree, offset, 0);
+
+    proto_item_set_end(ti, tvb, offset);
+
+    return offset;
+}
+
+static int
+dissect_kafka_alter_partition_request(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                      kafka_api_version_t api_version)
+{
+    proto_item *ti;
+    proto_tree *subtree;
+
+    offset = dissect_kafka_int32(tree, hf_kafka_broker_nodeid, tvb, pinfo, offset, NULL);
+
+    offset = dissect_kafka_int64(tree, hf_kafka_broker_epoch, tvb, pinfo, offset, NULL);
+
+    subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_topics, &ti, "Topics");
+    offset = dissect_kafka_array(subtree, tvb, pinfo, offset, 1, api_version,
+                                 &dissect_kafka_alter_partition_request_topic, NULL);
+    proto_item_set_end(ti, tvb, offset);
+
+    offset = dissect_kafka_tagged_fields(tvb, pinfo, tree, offset, 0);
+
+    return offset;
+}
+
+static int
+dissect_kafka_alter_partition_response_partition(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                                 kafka_api_version_t api_version)
+{
+    proto_item *ti, *subti;
+    proto_tree *subtree, *subsubtree;
+    int32_t partition, leader_id;
+
+    subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_partition, &ti, "Partition");
+
+    offset = dissect_kafka_int32(subtree, hf_kafka_partition_id, tvb, pinfo, offset, &partition);
+
+    offset = dissect_kafka_error(tvb, pinfo, subtree, offset);
+
+    offset = dissect_kafka_int32(subtree, hf_kafka_leader_id, tvb, pinfo, offset, &leader_id);
+
+    offset = dissect_kafka_int32(subtree, hf_kafka_leader_epoch, tvb, pinfo, offset, NULL);
+
+    subsubtree = proto_tree_add_subtree(subtree, tvb, offset, -1, ett_kafka_isrs, &subti, "ISR");
+    offset = dissect_kafka_array(subsubtree, tvb, pinfo, offset, 1, api_version,
+                                 &dissect_kafka_metadata_isr, NULL);
+    proto_item_set_end(subti, tvb, offset);
+
+    if (api_version >= 1) {
+        offset = dissect_kafka_int8(subtree, hf_kafka_leader_recovery_state, tvb, pinfo, offset, NULL);
+    }
+
+    offset = dissect_kafka_int32(subtree, hf_kafka_partition_epoch, tvb, pinfo, offset, NULL);
+
+    offset = dissect_kafka_tagged_fields(tvb, pinfo, subtree, offset, 0);
+
+    proto_item_append_text(ti, " (ID=%d, Leader=%d)", partition, leader_id);
+    proto_item_set_end(ti, tvb, offset);
+
+    return offset;
+}
+
+static int
+dissect_kafka_alter_partition_response_topic(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                             kafka_api_version_t api_version)
+{
+    proto_item *ti;
+    proto_tree *subtree;
+
+    subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_topic, &ti, "Topic");
+
+    if (api_version >= 2) {
+        offset = dissect_kafka_uuid(subtree, hf_kafka_topic_id, tvb, pinfo, offset);
+    } else {
+        offset = dissect_kafka_compact_string(subtree, hf_kafka_topic_name, tvb, pinfo, offset, NULL, NULL);
+    }
+
+    offset = dissect_kafka_array(subtree, tvb, pinfo, offset, 1, api_version,
+                                 &dissect_kafka_alter_partition_response_partition, NULL);
+
+    offset = dissect_kafka_tagged_fields(tvb, pinfo, subtree, offset, 0);
+
+    proto_item_set_end(ti, tvb, offset);
+
+    return offset;
+}
+
+static int
+dissect_kafka_alter_partition_response(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                       kafka_api_version_t api_version)
+{
+    proto_item *ti;
+    proto_tree *subtree;
+
+    offset = dissect_kafka_throttle_time(tvb, pinfo, tree, offset);
+
+    offset = dissect_kafka_error(tvb, pinfo, tree, offset);
+
+    subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_topics, &ti, "Topics");
+    offset = dissect_kafka_array(subtree, tvb, pinfo, offset, 1, api_version,
+                                 &dissect_kafka_alter_partition_response_topic, NULL);
+    proto_item_set_end(ti, tvb, offset);
+
+    offset = dissect_kafka_tagged_fields(tvb, pinfo, tree, offset, 0);
+
+    return offset;
+}
+
+/* BROKER_HEARTBEAT REQUEST/RESPONSE */
+
+static int
+dissect_kafka_broker_heartbeat_request_offline_log_dir(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                                       kafka_api_version_t api_version _U_)
+{
+    return dissect_kafka_uuid(tree, hf_kafka_offline_log_dir, tvb, pinfo, offset);
+}
+
+static int
+dissect_kafka_broker_heartbeat_request_cordoned_log_dir(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                                        kafka_api_version_t api_version _U_)
+{
+    return dissect_kafka_uuid(tree, hf_kafka_cordoned_log_dir, tvb, pinfo, offset);
+}
+
+/*
+ * Version 1 adds OfflineLogDirs (tag 0) and version 2 CordonedLogDirs (tag 1, KIP-1066).
+ */
+static int
+dissect_kafka_broker_heartbeat_request_tagged_field(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                                    kafka_api_version_t api_version)
+{
+    proto_tree *subtree;
+    uint64_t tag;
+    int data, end;
+
+    if (!kafka_peek_tagged_field(tvb, offset, &tag, &data, &end)) {
+        return dissect_kafka_tagged_field(tvb, pinfo, tree, offset, api_version);
+    }
+
+    if (tag == 0 && api_version >= 1) {
+        subtree = kafka_add_known_tagged_field(tvb, pinfo, tree, offset, end, "Offline Log Dirs");
+        dissect_kafka_array(subtree, kafka_tagged_field_tvb(tvb, data, end), pinfo, 0, 1, api_version,
+                            &dissect_kafka_broker_heartbeat_request_offline_log_dir, NULL);
+    } else if (tag == 1 && api_version >= 2) {
+        subtree = kafka_add_known_tagged_field(tvb, pinfo, tree, offset, end, "Cordoned Log Dirs");
+        dissect_kafka_array(subtree, kafka_tagged_field_tvb(tvb, data, end), pinfo, 0, 1, api_version,
+                            &dissect_kafka_broker_heartbeat_request_cordoned_log_dir, NULL);
+    } else {
+        return dissect_kafka_tagged_field(tvb, pinfo, tree, offset, api_version);
+    }
+
+    return end;
+}
+
+static int
+dissect_kafka_broker_heartbeat_request(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                       kafka_api_version_t api_version)
+{
+    offset = dissect_kafka_int32(tree, hf_kafka_broker_nodeid, tvb, pinfo, offset, NULL);
+
+    offset = dissect_kafka_int64(tree, hf_kafka_broker_epoch, tvb, pinfo, offset, NULL);
+
+    offset = dissect_kafka_int64(tree, hf_kafka_current_metadata_offset, tvb, pinfo, offset, NULL);
+
+    offset = dissect_kafka_bool(tree, hf_kafka_want_fence, tvb, pinfo, offset);
+
+    offset = dissect_kafka_bool(tree, hf_kafka_want_shut_down, tvb, pinfo, offset);
+
+    offset = dissect_kafka_tagged_fields_with(tvb, pinfo, tree, offset, api_version,
+                                              &dissect_kafka_broker_heartbeat_request_tagged_field);
+
+    return offset;
+}
+
+static int
+dissect_kafka_broker_heartbeat_response(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                        kafka_api_version_t api_version _U_)
+{
+    offset = dissect_kafka_throttle_time(tvb, pinfo, tree, offset);
+
+    offset = dissect_kafka_error(tvb, pinfo, tree, offset);
+
+    offset = dissect_kafka_bool(tree, hf_kafka_is_caught_up, tvb, pinfo, offset);
+
+    offset = dissect_kafka_bool(tree, hf_kafka_is_fenced, tvb, pinfo, offset);
+
+    offset = dissect_kafka_bool(tree, hf_kafka_should_shut_down, tvb, pinfo, offset);
+
+    offset = dissect_kafka_tagged_fields(tvb, pinfo, tree, offset, 0);
+
+    return offset;
+}
+
+/* CONSUMER_GROUP_HEARTBEAT REQUEST/RESPONSE */
+
+static int
+dissect_kafka_consumer_group_heartbeat_topic_name(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                                  kafka_api_version_t api_version _U_)
+{
+    return dissect_kafka_compact_string(tree, hf_kafka_topic_name, tvb, pinfo, offset, NULL, NULL);
+}
+
+static int
+dissect_kafka_consumer_group_heartbeat_topic_partitions(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                                        kafka_api_version_t api_version)
+{
+    proto_item *ti, *subti;
+    proto_tree *subtree, *subsubtree;
+
+    subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_topic, &ti, "Topic");
+
+    offset = dissect_kafka_uuid(subtree, hf_kafka_topic_id, tvb, pinfo, offset);
+
+    subsubtree = proto_tree_add_subtree(subtree, tvb, offset, -1, ett_kafka_partitions, &subti, "Partitions");
+    offset = dissect_kafka_array(subsubtree, tvb, pinfo, offset, 1, api_version, &dissect_kafka_partition_id, NULL);
+    proto_item_set_end(subti, tvb, offset);
+
+    offset = dissect_kafka_tagged_fields(tvb, pinfo, subtree, offset, 0);
+
+    proto_item_set_end(ti, tvb, offset);
+
+    return offset;
+}
+
+static int
+dissect_kafka_consumer_group_heartbeat_request(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                               kafka_api_version_t api_version)
+{
+    proto_item *ti;
+    proto_tree *subtree;
+
+    offset = dissect_kafka_compact_string(tree, hf_kafka_group_id, tvb, pinfo, offset, NULL, NULL);
+
+    offset = dissect_kafka_compact_string(tree, hf_kafka_member_id, tvb, pinfo, offset, NULL, NULL);
+
+    offset = dissect_kafka_int32(tree, hf_kafka_member_epoch, tvb, pinfo, offset, NULL);
+
+    offset = dissect_kafka_compact_string(tree, hf_kafka_consumer_group_instance, tvb, pinfo, offset, NULL, NULL);
+
+    offset = dissect_kafka_compact_string(tree, hf_kafka_rack, tvb, pinfo, offset, NULL, NULL);
+
+    offset = dissect_kafka_int32(tree, hf_kafka_rebalance_timeout, tvb, pinfo, offset, NULL);
+
+    subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_topics, &ti, "Subscribed Topics");
+    offset = dissect_kafka_array(subtree, tvb, pinfo, offset, 1, api_version,
+                                 &dissect_kafka_consumer_group_heartbeat_topic_name, NULL);
+    proto_item_set_end(ti, tvb, offset);
+
+    /* Version 1 adds a regular expression subscription (KIP-848) */
+    if (api_version >= 1) {
+        offset = dissect_kafka_compact_string(tree, hf_kafka_subscribed_topic_regex, tvb, pinfo, offset, NULL, NULL);
+    }
+
+    offset = dissect_kafka_compact_string(tree, hf_kafka_server_assignor, tvb, pinfo, offset, NULL, NULL);
+
+    subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_topics, &ti, "Owned Partitions");
+    offset = dissect_kafka_array(subtree, tvb, pinfo, offset, 1, api_version,
+                                 &dissect_kafka_consumer_group_heartbeat_topic_partitions, NULL);
+    proto_item_set_end(ti, tvb, offset);
+
+    offset = dissect_kafka_tagged_fields(tvb, pinfo, tree, offset, 0);
+
+    return offset;
+}
+
+static int
+dissect_kafka_consumer_group_heartbeat_response(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
+                                                kafka_api_version_t api_version)
+{
+    proto_item *ti;
+    proto_tree *subtree;
+
+    offset = dissect_kafka_throttle_time(tvb, pinfo, tree, offset);
+
+    offset = dissect_kafka_error(tvb, pinfo, tree, offset);
+
+    offset = dissect_kafka_compact_string(tree, hf_kafka_error_message, tvb, pinfo, offset, NULL, NULL);
+
+    offset = dissect_kafka_compact_string(tree, hf_kafka_member_id, tvb, pinfo, offset, NULL, NULL);
+
+    offset = dissect_kafka_int32(tree, hf_kafka_member_epoch, tvb, pinfo, offset, NULL);
+
+    offset = dissect_kafka_int32(tree, hf_kafka_heartbeat_interval, tvb, pinfo, offset, NULL);
+
+    /* assignment: a nullable struct, so an int8 that is -1 for null comes first */
+    subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_kafka_group_assignment, &ti, "Assignment");
+    if (tvb_get_int8(tvb, offset) < 0) {
+        proto_item_append_text(ti, " (null)");
+        offset += 1;
+    } else {
+        offset += 1;
+        offset = dissect_kafka_array(subtree, tvb, pinfo, offset, 1, api_version,
+                                     &dissect_kafka_consumer_group_heartbeat_topic_partitions, NULL);
+        offset = dissect_kafka_tagged_fields(tvb, pinfo, subtree, offset, 0);
+    }
+    proto_item_set_end(ti, tvb, offset);
+
+    offset = dissect_kafka_tagged_fields(tvb, pinfo, tree, offset, 0);
+
+    return offset;
+}
+
 /* MAIN */
 
 static wmem_multimap_t *
@@ -10152,7 +10993,7 @@ dissect_kafka(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U
                  * simply don't queue produce requests here. If it is a produce
                  * request with a non-zero RequiredAcks field it gets queued later.
                  */
-                if (tvb_get_ntohs(tvb, offset) == KAFKA_ACK_NOT_REQUIRED) {
+                if (kafka_produce_acks(tvb, offset, dissect_api_version) == KAFKA_ACK_NOT_REQUIRED) {
                     has_response = 0;
                 }
                 offset = dissect_kafka_produce_request(tvb, pinfo, kafka_tree, offset, dissect_api_version);
@@ -10309,6 +11150,18 @@ dissect_kafka(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U
                 break;
             case KAFKA_ALLOCATE_PRODUCER_IDS:
                 offset = dissect_kafka_allocate_producer_ids_request(tvb, pinfo, kafka_tree, offset, dissect_api_version);
+                break;
+            case KAFKA_BEGIN_QUORUM_EPOCH:
+                offset = dissect_kafka_begin_quorum_epoch_request(tvb, pinfo, kafka_tree, offset, dissect_api_version);
+                break;
+            case KAFKA_ALTER_PARTITION:
+                offset = dissect_kafka_alter_partition_request(tvb, pinfo, kafka_tree, offset, dissect_api_version);
+                break;
+            case KAFKA_BROKER_HEARTBEAT:
+                offset = dissect_kafka_broker_heartbeat_request(tvb, pinfo, kafka_tree, offset, dissect_api_version);
+                break;
+            case KAFKA_CONSUMER_GROUP_HEARTBEAT:
+                offset = dissect_kafka_consumer_group_heartbeat_request(tvb, pinfo, kafka_tree, offset, dissect_api_version);
                 break;
         }
 
@@ -10531,6 +11384,18 @@ dissect_kafka(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U
                 break;
             case KAFKA_ALLOCATE_PRODUCER_IDS:
                 offset = dissect_kafka_allocate_producer_ids_response(tvb, pinfo, kafka_tree, offset, dissect_api_version);
+                break;
+            case KAFKA_BEGIN_QUORUM_EPOCH:
+                offset = dissect_kafka_begin_quorum_epoch_response(tvb, pinfo, kafka_tree, offset, dissect_api_version);
+                break;
+            case KAFKA_ALTER_PARTITION:
+                offset = dissect_kafka_alter_partition_response(tvb, pinfo, kafka_tree, offset, dissect_api_version);
+                break;
+            case KAFKA_BROKER_HEARTBEAT:
+                offset = dissect_kafka_broker_heartbeat_response(tvb, pinfo, kafka_tree, offset, dissect_api_version);
+                break;
+            case KAFKA_CONSUMER_GROUP_HEARTBEAT:
+                offset = dissect_kafka_consumer_group_heartbeat_response(tvb, pinfo, kafka_tree, offset, dissect_api_version);
                 break;
         }
 
@@ -11140,17 +12005,17 @@ proto_register_kafka_protocol_fields(int protocol)
         },
         { &hf_kafka_forgotten_topic_partition,
             { "Forgotten Topic Partition", "kafka.forgotten_topic_partition",
-                FT_INT64, BASE_DEC, 0, 0,
+                FT_INT32, BASE_DEC, 0, 0,
                 NULL, HFILL }
         },
         { &hf_kafka_fetch_session_id,
             { "Fetch Session ID", "kafka.fetch_session_id",
-                FT_INT64, BASE_DEC, 0, 0,
+                FT_INT32, BASE_DEC, 0, 0,
                 NULL, HFILL }
         },
         { &hf_kafka_fetch_session_epoch,
             { "Fetch Session Epoch", "kafka.fetch_session_epoch",
-                FT_INT64, BASE_DEC, 0, 0,
+                FT_INT32, BASE_DEC, 0, 0,
                 NULL, HFILL }
         },
         { &hf_kafka_require_stable_offset,
@@ -11397,6 +12262,86 @@ proto_register_kafka_protocol_fields(int protocol)
             { "Tag Value", "kafka.tagged_field_tag",
                 FT_UINT64, BASE_HEX, 0, 0,
                 NULL, HFILL }
+        },
+        { &hf_kafka_replica_directory_id,
+            { "Replica Directory ID", "kafka.replica_directory_id",
+               FT_GUID, BASE_NONE, 0, 0,
+               NULL, HFILL }
+        },
+        { &hf_kafka_replica_high_watermark,
+            { "Replica High Watermark", "kafka.replica_high_watermark",
+               FT_INT64, BASE_DEC, 0, 0,
+               NULL, HFILL }
+        },
+        { &hf_kafka_voter_id,
+            { "Voter ID", "kafka.voter_id",
+               FT_INT32, BASE_DEC, 0, 0,
+               NULL, HFILL }
+        },
+        { &hf_kafka_voter_directory_id,
+            { "Voter Directory ID", "kafka.voter_directory_id",
+               FT_GUID, BASE_NONE, 0, 0,
+               NULL, HFILL }
+        },
+        { &hf_kafka_partition_epoch,
+            { "Partition Epoch", "kafka.partition_epoch",
+               FT_INT32, BASE_DEC, 0, 0,
+               NULL, HFILL }
+        },
+        { &hf_kafka_current_metadata_offset,
+            { "Current Metadata Offset", "kafka.current_metadata_offset",
+               FT_INT64, BASE_DEC, 0, 0,
+               NULL, HFILL }
+        },
+        { &hf_kafka_want_fence,
+            { "Want Fence", "kafka.want_fence",
+               FT_BOOLEAN, BASE_NONE, 0, 0,
+               NULL, HFILL }
+        },
+        { &hf_kafka_want_shut_down,
+            { "Want Shut Down", "kafka.want_shut_down",
+               FT_BOOLEAN, BASE_NONE, 0, 0,
+               NULL, HFILL }
+        },
+        { &hf_kafka_offline_log_dir,
+            { "Offline Log Directory", "kafka.offline_log_dir",
+               FT_GUID, BASE_NONE, 0, 0,
+               NULL, HFILL }
+        },
+        { &hf_kafka_cordoned_log_dir,
+            { "Cordoned Log Directory", "kafka.cordoned_log_dir",
+               FT_GUID, BASE_NONE, 0, 0,
+               NULL, HFILL }
+        },
+        { &hf_kafka_is_caught_up,
+            { "Is Caught Up", "kafka.is_caught_up",
+               FT_BOOLEAN, BASE_NONE, 0, 0,
+               NULL, HFILL }
+        },
+        { &hf_kafka_is_fenced,
+            { "Is Fenced", "kafka.is_fenced",
+               FT_BOOLEAN, BASE_NONE, 0, 0,
+               NULL, HFILL }
+        },
+        { &hf_kafka_should_shut_down,
+            { "Should Shut Down", "kafka.should_shut_down",
+               FT_BOOLEAN, BASE_NONE, 0, 0,
+               NULL, HFILL }
+        },
+        { &hf_kafka_subscribed_topic_regex,
+            { "Subscribed Topic Regex", "kafka.subscribed_topic_regex",
+               FT_STRING, BASE_NONE, 0, 0,
+               NULL, HFILL }
+        },
+        { &hf_kafka_server_assignor,
+            { "Server Assignor", "kafka.server_assignor",
+               FT_STRING, BASE_NONE, 0, 0,
+               NULL, HFILL }
+        },
+        { &hf_kafka_heartbeat_interval,
+            { "Heartbeat Interval", "kafka.heartbeat_interval",
+               FT_INT32, BASE_DEC, 0, 0,
+               NULL, HFILL }
         },
         { &hf_kafka_tagged_field_data,
             { "Tag Data", "kafka.tagged_field_data",

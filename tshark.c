@@ -52,7 +52,6 @@
 #include <wsutil/report_message.h>
 #include <app/application_flavor.h>
 #include <wsutil/path_config.h>
-#include <cli_main.h>
 #include <wsutil/version_info.h>
 #include <wiretap/wtap_opttypes.h>
 
@@ -144,6 +143,7 @@
 #define LONGOPT_PRINT_TIMERS            LONGOPT_BASE_APPLICATION+9
 #define LONGOPT_GLOBAL_PROFILE          LONGOPT_BASE_APPLICATION+10
 #define LONGOPT_COMPRESS                LONGOPT_BASE_APPLICATION+11
+#define LONGOPT_JSON_COMPACT            LONGOPT_BASE_APPLICATION+12
 
 capture_file cfile;
 
@@ -195,6 +195,7 @@ static char *output_file_name;
 static output_fields_t* output_fields;
 
 static bool no_duplicate_keys;
+static bool json_compact;
 static proto_node_children_grouper_func node_children_grouper = proto_node_group_children_by_unique;
 
 static json_dumper jdumper;
@@ -204,8 +205,6 @@ static const char *separator = "";
 
 /* Per-file comments to be added to the output file. */
 static GPtrArray *capture_comments;
-
-static bool prefs_loaded;
 
 #ifdef HAVE_LIBPCAP
 /*
@@ -233,6 +232,8 @@ static void capture_input_error(capture_session *cap_session,
         char *error_msg, char *secondary_error_msg);
 static void capture_input_cfilter_error(capture_session *cap_session,
         unsigned i, const char *error_message);
+static void capture_input_warning(capture_session *cap_session,
+        char *error_msg, char *secondary_error_msg);
 static void capture_input_closed(capture_session *cap_session, char *msg);
 
 static void report_counts(void);
@@ -458,6 +459,10 @@ print_usage(FILE *output)
     fprintf(output, "                           print list of link-layer types of iface and exit\n");
     fprintf(output, "  --list-time-stamp-types  print list of timestamp types for iface and exit\n");
     fprintf(output, "  --no-optimize            do not optimize capture filter\n");
+    fprintf(output, "  --process-info[=basic|full]\n");
+    fprintf(output, "                           record the processes that sent or received each packet:\n");
+    fprintf(output, "                           their ID and name (basic, the default), or their path,\n");
+    fprintf(output, "                           command line and user as well (full)\n");
     fprintf(output, "\n");
     fprintf(output, "Capture display:\n");
     fprintf(output, "  --update-interval        interval between updates with new packets, in milliseconds (def: %dms)\n", DEFAULT_UPDATE_INTERVAL);
@@ -591,6 +596,8 @@ print_usage(FILE *output)
     fprintf(output, "  --no-duplicate-keys      If -T json is specified, merge duplicate keys in an object\n");
     fprintf(output, "                           into a single key with as value a json array containing all\n");
     fprintf(output, "                           values\n");
+    fprintf(output, "  --json-compact           If -T json is specified, output compact one-line JSON\n");
+    fprintf(output, "                           without indentation (significantly faster)\n");
     fprintf(output, "  --elastic-mapping-filter <protocols> If -G elastic-mapping is specified, put only the\n");
     fprintf(output, "                           specified protocols within the mapping file\n");
     fprintf(output, "  --temp-dir <directory>   write temporary files to this directory\n");
@@ -873,7 +880,7 @@ about_folders(void)
     /* SMI MIBs/PIBs */
     path = oid_get_default_mib_path(application_configuration_environment_prefix());
 
-    resultArray = g_strsplit(path, G_SEARCHPATH_SEPARATOR_S, 20);
+    resultArray = g_strsplit(path, G_SEARCHPATH_SEPARATOR_S, 0);
 
     for(i = 0; resultArray[i]; i++)
         printf("%-21s\t%s\n", "MIB/PIB path:", g_strstrip(resultArray[i]));
@@ -1057,6 +1064,15 @@ capture_opts_get_interface_list(int *err, char **err_str)
 }
 #endif
 
+/* Coloring rules are needed for --color output, for listing every matching
+ * rule in the packet details, and for listing matching disabled rules. */
+static bool
+coloring_rules_wanted(void)
+{
+    return dissect_color || prefs.gui_packet_list_multi_color_details ||
+           prefs.gui_coloring_rules_include_disabled;
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1081,6 +1097,7 @@ main(int argc, char *argv[])
         {"print-timers", ws_no_argument, NULL, LONGOPT_PRINT_TIMERS},
         {"global-profile", ws_no_argument, NULL, LONGOPT_GLOBAL_PROFILE},
         {"compress", ws_required_argument, NULL, LONGOPT_COMPRESS},
+        {"json-compact", ws_no_argument, NULL, LONGOPT_JSON_COMPACT},
         {0, 0, 0, 0}
     };
     bool                 arg_error = false;
@@ -1253,7 +1270,13 @@ main(int argc, char *argv[])
     while ((opt = ws_getopt_long(argc, argv, optstring, long_options, NULL)) != -1) {
         switch (opt) {
             case 'C':        /* Configuration Profile */
-                profile_name = g_strdup(ws_optarg);
+                g_free(profile_name);
+                profile_name = profile_canonical_name(ws_optarg);
+                if (profile_name == NULL) {
+                    cmdarg_err("Configuration Profile \"%s\" does not exist", ws_optarg);
+                    exit_status = WS_EXIT_INVALID_OPTION;
+                    goto clean_exit;
+                }
                 break;
             case LONGOPT_GLOBAL_PROFILE:
                 use_global_profile = true;
@@ -1344,7 +1367,9 @@ main(int argc, char *argv[])
     capture_session_init(&global_capture_session, &cfile,
             capture_input_new_file, capture_input_new_packets,
             capture_input_drops, capture_input_error,
-            capture_input_cfilter_error, capture_input_closed);
+            capture_input_cfilter_error,
+            capture_input_warning, NULL,
+            capture_input_closed);
 #endif
 
     timestamp_set_type(TS_RELATIVE);
@@ -1398,7 +1423,24 @@ main(int argc, char *argv[])
 
     /* Load libwireshark settings from the current profile. */
     prefs_p = epan_load_settings();
-    prefs_loaded = true;
+
+#ifdef HAVE_LIBPCAP
+    /* Pick up the temporary directory from the preferences. This has to
+       happen before the command line is parsed below, so that --temp-dir
+       overrides the preference rather than the other way round.
+     *
+     * The GUI gets this from prefs_to_capture_opts(), but TShark cannot
+     * link ui/preference_utils.c - it pulls in simple_dialog() and the
+     * rest of the GUI - so the one field TShark cares about is copied
+     * here instead. An empty preference means "no preference": leave the
+     * directory unset so the system default applies.
+     */
+    if (prefs_p->capture_temp_dir != NULL && prefs_p->capture_temp_dir[0] != '\0') {
+        g_free(global_capture_opts.temp_dir);
+        global_capture_opts.temp_dir = g_strdup(prefs_p->capture_temp_dir);
+        global_capture_opts.temp_dir_from_prefs = true;
+    }
+#endif
 
     cap_file_init(&cfile);
 
@@ -1456,6 +1498,7 @@ main(int argc, char *argv[])
             case LONGOPT_COMPRESS_TYPE:        /* compress type */
             case LONGOPT_CAPTURE_TMPDIR:       /* capture temp directory */
             case LONGOPT_UPDATE_INTERVAL:      /* sync pipe update interval */
+            case LONGOPT_PROCESS_INFO:         /* record the processes that sent or received each packet */
                 /* These are options only for packet capture. */
 #ifdef HAVE_LIBPCAP
                 exit_status = capture_opts_add_opt(application_configuration_environment_prefix(), &global_capture_opts, opt, ws_optarg);
@@ -1481,6 +1524,7 @@ main(int argc, char *argv[])
 #endif
                 break;
             case 'w':        /* Write to file x */
+                g_free(output_file_name);
                 output_file_name = g_strdup(ws_optarg);
 #ifdef HAVE_LIBPCAP
                 exit_status = capture_opts_add_opt(application_configuration_environment_prefix(), &global_capture_opts, opt, ws_optarg);
@@ -1944,6 +1988,9 @@ main(int argc, char *argv[])
                     goto clean_exit;
                 }
                 break;
+            case LONGOPT_JSON_COMPACT:
+                json_compact = true;
+                break;
             case '?':        /* Bad flag - print usage message */
             default:
                 /* wslog arguments are okay */
@@ -1993,6 +2040,12 @@ main(int argc, char *argv[])
         goto clean_exit;
     }
 
+    if (json_compact && output_action != WRITE_JSON && output_action != WRITE_JSON_RAW) {
+        cmdarg_err("--json-compact can only be used with \"-T json\" and \"-T jsonraw\"");
+        exit_status = WS_EXIT_INVALID_OPTION;
+        goto clean_exit;
+    }
+
     /* If we specified output fields, but not the output field type... */
     /* XXX: If we specified both output fields with -e *and* protocol filters
      * with -j/-J, only the former are used. Should we warn or abort?
@@ -2012,7 +2065,7 @@ main(int argc, char *argv[])
         goto clean_exit;
     }
 
-    if (dissect_color || prefs.gui_packet_list_multi_color_details) {
+    if (coloring_rules_wanted()) {
         if (!color_filters_init(&err_msg, NULL, application_configuration_environment_prefix())) {
             fprintf(stderr, "%s\n", err_msg);
             g_free(err_msg);
@@ -2538,6 +2591,7 @@ main(int argc, char *argv[])
         exp_pdu_filename = output_file_name;
         output_file_name = NULL;
 #ifdef HAVE_LIBPCAP
+        g_free(global_capture_opts.save_file);
         global_capture_opts.save_file = NULL;
 #endif
         if (exp_pdu_filename == NULL) {
@@ -2981,6 +3035,13 @@ tshark_epan_new(capture_file *cf)
         cap_file_provider_get_process_id,
         cap_file_provider_get_process_name,
         cap_file_provider_get_process_uuid,
+        cap_file_provider_get_process_path,
+        cap_file_provider_get_process_cmdline,
+        cap_file_provider_get_process_parent_id,
+        cap_file_provider_get_process_user_id,
+        cap_file_provider_get_process_user_name,
+        cap_file_provider_get_process_start_time,
+        cap_file_provider_find_process_info,
     };
 
     return epan_new(&cf->provider, &funcs);
@@ -3129,6 +3190,23 @@ capture_input_cfilter_error(capture_session *cap_session, unsigned i, const char
                 "That string isn't a valid capture filter (%s).\n"
                 "See the User's Guide for a description of the capture filter syntax.",
                 interface_opts->cfilter, interface_opts->descr, error_message);
+    }
+}
+
+
+/* capture child detected a warning */
+static void
+capture_input_warning(capture_session *cap_session _U_, char *error_msg, char *secondary_warning_msg)
+{
+    /* The primary message might be an empty string, e.g. when the error was
+     * from extcap. (The extcap stderr is gathered when the session closes
+     * and printed in capture_input_closed below.) */
+    if (*error_msg != '\0') {
+        cmdarg_err("%s", error_msg);
+        if (secondary_warning_msg != NULL && *secondary_warning_msg != '\0') {
+            /* We have both primary and secondary messages. */
+            cmdarg_err_cont("%s", secondary_warning_msg);
+        }
     }
 }
 
@@ -3306,7 +3384,6 @@ capture_input_new_packets(capture_session *cap_session, int to_read)
                     cf->provider.wth = NULL;
                 }
             }
-            wtap_rec_reset(&rec);
         }
 
         epan_dissect_free(edt);
@@ -3539,8 +3616,11 @@ process_packet_first_pass(capture_file *cf, epan_dissect_t *edt,
     }
 
     if (passed) {
+        frame_data *seq_frame;
+
         frame_data_set_after_dissect(&fdlocal, &cum_bytes);
-        cf->provider.prev_cap = cf->provider.prev_dis = frame_data_sequence_add(cf->provider.frames, &fdlocal);
+        seq_frame = frame_data_sequence_add(cf->provider.frames, &fdlocal);
+        cf->provider.prev_cap = cf->provider.prev_dis = seq_frame;
 
         /* If we're not doing dissection then there won't be any dependent frames.
          * More importantly, edt.pi.fd.dependent_frames won't be initialized because
@@ -3550,8 +3630,12 @@ process_packet_first_pass(capture_file *cf, epan_dissect_t *edt,
          */
         if (edt && cf->dfcode) {
             elapsed_start = g_get_monotonic_time();
-            if (dfilter_apply_edt(cf->dfcode, edt) && edt->pi.fd->dependent_frames) {
-                g_hash_table_foreach(edt->pi.fd->dependent_frames, find_and_mark_frame_depended_upon, cf->provider.frames);
+            if (seq_frame->passed_dfilter && dfilter_apply_edt(cf->dfcode, edt)) {
+                if (edt->pi.fd->dependent_frames) {
+                    g_hash_table_foreach(edt->pi.fd->dependent_frames, find_and_mark_frame_depended_upon, cf->provider.frames);
+                }
+            } else {
+                seq_frame->passed_dfilter = 0;
             }
 
             if (selected_frame_number != 0 && selected_frame_number == cf->count + 1) {
@@ -3691,7 +3775,6 @@ process_cap_file_first_pass(capture_file *cf, int max_packet_count,
                 break;
             }
         }
-        wtap_rec_reset(&rec);
     }
     if (*err != 0)
         status = PASS_READ_ERROR;
@@ -3770,7 +3853,7 @@ process_packet_second_pass(capture_file *cf, epan_dissect_t *edt,
             cf->provider.ref = &ref_frame;
         }
 
-        if (dissect_color || prefs.gui_packet_list_multi_color_details) {
+        if (coloring_rules_wanted()) {
             color_filters_prime_edt(edt);
             fdata->need_colorize = 1;
         }
@@ -3951,12 +4034,6 @@ process_cap_file_second_pass(capture_file *cf, wtap_dumper *pdh,
                     status = PASS_WRITE_ERROR;
                     break;
                 }
-                /* Stop reading if we hit a stop condition */
-                if (max_write_packet_count > 0 && write_framenum >= max_write_packet_count) {
-                    ws_debug("tshark: max_write_packet_count (%d) reached", max_write_packet_count);
-                    *err = 0; /* This is not an error */
-                    break;
-                }
             }
             break;
 
@@ -3974,7 +4051,16 @@ process_cap_file_second_pass(capture_file *cf, wtap_dumper *pdh,
             status = PASS_PRINT_ERROR;
             break;
         }
-        wtap_rec_reset(&rec);
+        /* Stop reading if we got an error writing the packet. */
+        if (status == PASS_WRITE_ERROR) {
+            break;
+        }
+        /* Stop reading if we hit a stop condition */
+        if (pdh != NULL && max_write_packet_count > 0 && write_framenum >= max_write_packet_count) {
+            ws_debug("tshark: max_write_packet_count (%d) reached", max_write_packet_count);
+            *err = 0; /* This is not an error */
+            break;
+        }
     }
 
     if (edt)
@@ -4112,6 +4198,10 @@ process_cap_file_single_pass(capture_file *cf, wtap_dumper *pdh,
             got_printing_error = true;
             break;
         }
+        /* Stop reading if we got an error writing the packet. */
+        if (status == PASS_WRITE_ERROR) {
+            break;
+        }
         /* Stop reading if we hit a stop condition */
         if (max_packet_count > 0 && framenum >= max_packet_count) {
             ws_debug("tshark: max_packet_count (%d) reached", max_packet_count);
@@ -4134,7 +4224,6 @@ process_cap_file_single_pass(capture_file *cf, wtap_dumper *pdh,
             *err = 0; /* This is not a read error */
             break;
         }
-        wtap_rec_reset(&rec);
     }
     if (status == PASS_SUCCEEDED) {
         if (*err != 0) {
@@ -4190,6 +4279,7 @@ process_cap_file(capture_file *cf, char *save_file, int out_file_type,
     if (save_file != NULL) {
         /* Set up to write to the capture file. */
         wtap_dump_params_init_no_idbs(&params, cf->provider.wth);
+        params.zstd_compression_level = prefs.capture_zstd_compression_level;
 
         /* If we don't have an application name add TShark */
         if (wtap_block_get_string_option_value(g_array_index(params.shb_hdrs, wtap_block_t, 0), OPT_SHB_USERAPPL, &shb_user_appl) != WTAP_OPTTYPE_SUCCESS) {
@@ -4524,7 +4614,7 @@ process_packet_single_pass(capture_file *cf, epan_dissect_t *edt, int64_t offset
             cf->provider.ref = &ref_frame;
         }
 
-        if (dissect_color || prefs.gui_packet_list_multi_color_details) {
+        if (coloring_rules_wanted()) {
             color_filters_prime_edt(edt);
             fdata.need_colorize = 1;
         }
@@ -4606,7 +4696,7 @@ write_preamble(capture_file *cf)
 
         case WRITE_JSON:
         case WRITE_JSON_RAW:
-            jdumper = write_json_preamble(stdout);
+            jdumper = write_json_preamble(stdout, json_compact);
             return !ferror(stdout);
 
         case WRITE_EK:
@@ -4925,7 +5015,7 @@ print_packet(capture_file *cf, epan_dissect_t *edt)
             if (print_summary && !print_columns(cf, edt))
                 return false;
             if (print_details) {
-                if (!proto_tree_print(print_details ? print_dissections_expanded : print_dissections_none,
+                if (!proto_tree_print(print_dissections_expanded,
                             print_hex, edt, output_only_tables, print_stream))
                     return false;
                 if (!print_hex) {
@@ -4954,7 +5044,8 @@ print_packet(capture_file *cf, epan_dissect_t *edt)
             }
             if (print_details) {
                 write_fields_proto_tree(output_fields, edt, &cf->cinfo, stdout);
-                printf("\n");
+                if (!output_fields_has_split(output_fields))
+                    printf("\n");
                 return !ferror(stdout);
             }
             break;

@@ -7,8 +7,10 @@
 #  ZLIB_LIBRARIES      - List of libraries when using zlib.
 #  ZLIB_FOUND          - True if zlib found.
 #  ZLIB_DLL_DIR        - (Windows) Path to the zlib DLL.
-#  ZLIB_DLL            - (Windows) Name of the zlib DLL.
+#  ZLIB_DLLS_RELEASE   - (Windows) Name of the zlib DLL and its possible proxy/wrapper.
 #  ZLIB_PDB            - (Windows) Name of the zlib PDB.
+#
+# Creates an IMPORTED target ZLIB::ZLIB if found.
 #
 #  ZLIB_VERSION_STRING - The version of zlib found (x.y.z)
 #  ZLIB_VERSION_MAJOR  - The major version of zlib
@@ -36,6 +38,11 @@
 #  License text for the above reference.)
 
 include( FindWSWinLibs )
+# The DLL and PDB variables used to be cache entries. Remove those so that
+# they can't be used if the package isn't found.
+foreach(_var ZLIB_DLL_DIR ZLIB_DLLS_RELEASE ZLIB_PDB)
+    unset(${_var} CACHE)
+endforeach()
 # Zlib is included with GLib2
 FindWSWinLibs( "glib-bundle-*" "ZLIB_HINTS" )
 
@@ -59,20 +66,19 @@ if (NOT ZLIB_INCLUDE_DIR OR NOT ZLIB_LIBRARY)
             ${ZLIB_HINTS}
         PATHS
             "[HKEY_LOCAL_MACHINE\\SOFTWARE\\GnuWin32\\Zlib;InstallPath]/include"
-	${_zlib_sys_env_option}
+        ${_zlib_sys_env_option}
     )
 
-    SET(ZLIB_NAMES z zlib zdll zlib1 zlibd zlibd1)
     FIND_LIBRARY(ZLIB_LIBRARY
         NAMES
-            ${ZLIB_NAMES}
+            z zlib zdll zlib1 zlibd zlibd1
         HINTS
             "${ZLIB_LIBDIR}"
             ${ZLIB_HINTS}/lib
             ${ZLIB_HINTS}
         PATHS
             "[HKEY_LOCAL_MACHINE\\SOFTWARE\\GnuWin32\\Zlib;InstallPath]/lib"
-	${_zlib_sys_env_option}
+        ${_zlib_sys_env_option}
     )
 endif()
 unset(_zlib_sys_env_option)
@@ -140,27 +146,44 @@ if(ZLIB_FOUND)
 
     #AddWSWinDLL(ZLIB ZLIB_HINTS "zlib*")
     # With zlib-ng the hints does not work
-    set ( ZLIB_DLL_DIR "${ZLIB_HINTS}/bin"
-      CACHE PATH "Path to ZLIB DLL"
-    )
-    file( GLOB _ZLIB_dll RELATIVE "${ZLIB_DLL_DIR}"
-      "${ZLIB_DLL_DIR}/zlib1.dll"
-    )
-    set ( ZLIB_DLL ${_ZLIB_dll}
-      CACHE FILEPATH "ZLIB DLL file name"
-    )
-    file( GLOB _ZLIB_pdb RELATIVE "${ZLIB_DLL_DIR}"
-      "${ZLIB_DLL_DIR}/zlib.pdb"
-    )
-    set ( ZLIB_PDB ${_ZLIB_pdb}
-      CACHE FILEPATH "ZLIB PDB file name"
-    )
+    set(ZLIB_DLL_DIR "${ZLIB_HINTS}/bin")
+    # MinGW, older zlib and vcpkg
+    set(ZLIB_DLLS_RELEASE zlib1.dll)
+    # Newer zlib and vcpkg. zlib 1.3.2 renamed its DLL to z.dll, and our
+    # GLib bundle adds a zlib1.dll that forwards to it. Our libssh, which
+    # we get from MSYS2 so that it uses libgcrypt instead of OpenSSL,
+    # imports zlib1.dll for SSH compression.
+    # MSYS2 packages use the release CRT, so the wrapper and z.dll are
+    # the release DLLs in Debug builds too. If Debug builds ever link
+    # zd.lib, keep z.dll alongside zd.dll for the wrapper.
+    if (EXISTS "${ZLIB_DLL_DIR}/z.dll")
+        list(APPEND ZLIB_DLLS_RELEASE z.dll)
+    endif()
+    set(ZLIB_PDB z.pdb)
+    list(TRANSFORM ZLIB_DLLS_RELEASE PREPEND "${ZLIB_DLL_DIR}/" OUTPUT_VARIABLE _zlib_dlls)
+    ws_add_runtime_dlls(${_zlib_dlls})
     SET(ZLIB_INCLUDE_DIRS ${ZLIB_INCLUDE_DIR})
     SET(ZLIB_LIBRARIES ${ZLIB_LIBRARY})
+    # On macOS zlib is part of the SDK, and the compiler finds its headers
+    # through the sysroot. Don't add the SDK's usr/include to the target:
+    # pkg-config (e.g. Homebrew's) can report a different SDK than the one
+    # the compiler uses, which CMake then doesn't recognize as an implicit
+    # include directory, and an SDK's usr/include on the -isystem path
+    # comes before libc++'s headers and breaks C++ compiles.
+    set(_zlib_target_include_dirs ${ZLIB_INCLUDE_DIRS})
+    if(APPLE AND ZLIB_INCLUDE_DIR MATCHES "\\.sdk/usr/include/?$")
+        set(_zlib_target_include_dirs)
+    endif()
+    # The DLLs are registered above, along with the zlib1.dll wrapper for
+    # libraries that use the old name, so the target doesn't need them.
+    ws_add_imported_library(ZLIB::ZLIB ZLIB_LIBRARY
+        INCLUDE_DIRS ${_zlib_target_include_dirs}
+    )
+    unset(_zlib_target_include_dirs)
 ELSE()
     SET(ZLIB_INCLUDE_DIRS )
     SET(ZLIB_LIBRARIES )
     SET(ZLIB_DLL_DIR )
-    SET(ZLIB_DLL )
+    SET(ZLIB_DLLS_RELEASE )
     SET(ZLIB_PDB )
 ENDIF()

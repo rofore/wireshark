@@ -10,20 +10,21 @@
 
 #include "theme_preview_widget.h"
 #include <ui/qt/utils/font_manager.h>
-#include <ui/qt/utils/stock_icon.h>
-#include <ui/qt/utils/themes/color_math.h>
+#include <ui/qt/utils/themes/themed_icon.h>
+#include <ui/qt/utils/themes/contrast_adapt_icon.h>
+#include <ui/qt/utils/themes/native_title_bar.h>
 
 #include <epan/color_filters.h>
 
 #include <QAction>
 #include <QApplication>
 #include <QContextMenuEvent>
-#include <QFileDialog>
+#include <QFontMetrics>
 #include <QFontMetricsF>
 #include <QIcon>
 #include <QList>
 #include <QMenu>
-#include <QMessageBox>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPalette>
@@ -64,25 +65,6 @@ const int kCellPad = 4;
 // "Packets:" figure.  Keep in step with the rows built in drawPacketList().
 const int kPreviewPacketCount = 9;
 
-// Renders an SVG silhouette flattened to a single colour, the same
-// CompositionMode_SourceIn technique ThemedIcon uses — but taking an explicit
-// colour so the preview can tint to its *previewed-theme* token (via c())
-// rather than the live ThemeManager value ThemedIcon would resolve.
-QPixmap tintedSvg(const QString &path, const QColor &color, const QSize &size, qreal dpr)
-{
-    QSvgRenderer renderer(path);
-    QPixmap pm(size * dpr);
-    pm.setDevicePixelRatio(dpr);
-    pm.fill(Qt::transparent);
-    QPainter pp(&pm);
-    pp.setRenderHint(QPainter::Antialiasing, true);
-    renderer.render(&pp, QRectF(QPointF(0, 0), QSizeF(size)));
-    pp.setCompositionMode(QPainter::CompositionMode_SourceIn);
-    pp.fillRect(QRectF(QPointF(0, 0), QSizeF(size)), color);
-    pp.end();
-    return pm;
-}
-
 // color_filters_clone() callback.  It hands us a freshly allocated clone we
 // own, so we copy the rule name and its colours (color_t is 16-bit per channel,
 // hence >> 8) into the QHash passed as user_data, then delete the clone.
@@ -90,7 +72,7 @@ QPixmap tintedSvg(const QString &path, const QColor &color, const QSize &size, q
 // list would actually paint.
 void collectRuleColor(color_filter_t *colorf, void *user_data)
 {
-    if (colorf && !colorf->disabled && colorf->filter_name) {
+    if (colorf && colorf->enabled && colorf->filter_name) {
         auto *map = static_cast<QHash<QString, QPair<QColor, QColor>> *>(user_data);
         const color_t &b = colorf->bg_color;
         const color_t &f = colorf->fg_color;
@@ -121,14 +103,33 @@ void drawGripDots(QPainter &p, const QPointF &center, bool vertical, const QColo
 
 ThemePreviewWidget::ThemePreviewWidget(QWidget *parent)
     : QWidget(parent)
+    , picker_(this, [this]() { return renderPickImage(); }, [this]() { return pickTextHeight(); })
 {
     setAutoFillBackground(true);
     setContentsMargins(0, 0, 0, 0);
 }
 
-void ThemePreviewWidget::setPreviewColors(const QHash<ThemeManager::ThemeToken, QColor> &colors)
+void ThemePreviewWidget::setPreviewColors(const QHash<ThemeManager::ThemeToken, QColor> &colors,
+                                          bool declaresWindow)
 {
     colors_ = colors;
+    if (declaresWindow != declaresWindow_) {
+        // The title bar is a pick target only while it shows the window color.
+        declaresWindow_ = declaresWindow;
+        picker_.invalidate();
+    }
+    update();
+}
+
+void ThemePreviewWidget::setPreviewFonts(const QFont &regular, const QFont &monospace)
+{
+    if (has_preview_fonts_ && preview_regular_font_ == regular && preview_mono_font_ == monospace)
+        return;
+    preview_regular_font_ = regular;
+    preview_mono_font_ = monospace;
+    has_preview_fonts_ = true;
+    picker_.invalidate();
+    updateGeometry();
     update();
 }
 
@@ -137,6 +138,7 @@ void ThemePreviewWidget::setShowColoringRules(bool show)
     if (show_coloring_rules_ == show)
         return;
     show_coloring_rules_ = show;
+    picker_.invalidate();
     if (show)
         rebuildRuleColors();    // snapshot once, on enable
     update();
@@ -156,13 +158,47 @@ QColor ThemePreviewWidget::c(ThemeManager::ThemeToken token, const QColor &fallb
     auto it = colors_.constFind(token);
     if (it != colors_.constEnd() && it.value().isValid())
         return it.value();
+    // A preview map is complete for what the theme defines; a token it
+    // lacks (PacketsIgnored, for example) means "not set", not "as the
+    // live theme".  Without a map the live theme is shown.
+    if (!colors_.isEmpty())
+        return fallback;
     QColor live = ThemeManager::instance()->color(token);
     return live.isValid() ? live : fallback;
+}
+
+QPalette ThemePreviewWidget::previewPalette() const
+{
+    QPalette pal = QApplication::palette();
+    auto set = [&](QPalette::ColorRole role, ThemeManager::ThemeToken token) {
+        const QColor col = c(token);
+        if (col.isValid())
+            pal.setColor(role, col);
+    };
+    set(QPalette::Window,          ThemeManager::PaletteWindow);
+    set(QPalette::WindowText,      ThemeManager::PaletteWindowText);
+    set(QPalette::Base,            ThemeManager::PaletteBase);
+    set(QPalette::AlternateBase,   ThemeManager::PaletteAlternateBase);
+    set(QPalette::Text,            ThemeManager::PaletteText);
+    set(QPalette::Mid,             ThemeManager::PaletteMid);
+    set(QPalette::Midlight,        ThemeManager::PaletteMidlight);
+    set(QPalette::HighlightedText, ThemeManager::PaletteHighlightedText);
+    set(QPalette::Highlight,       ThemeManager::PaletteHighlight);
+    return pal;
 }
 
 QSize ThemePreviewWidget::minimumSizeHint() const
 {
     return QSize(180, 120);
+}
+
+QPair<QFont, QFont> ThemePreviewWidget::resolvedFonts() const
+{
+    QFont labelFont = has_preview_fonts_ ? preview_regular_font_ : FontManager::font();
+    QFont monoFont  = has_preview_fonts_ ? preview_mono_font_ : FontManager::monospaceFont();
+    if (labelFont.family().isEmpty()) labelFont = font();
+    if (monoFont.family().isEmpty())  monoFont  = font();
+    return qMakePair(labelFont, monoFont);
 }
 
 ThemePreviewWidget::Layout ThemePreviewWidget::buildLayout(const QRect &content) const
@@ -172,10 +208,9 @@ ThemePreviewWidget::Layout ThemePreviewWidget::buildLayout(const QRect &content)
     // true size — this is a font preview, so the data font must show the user's
     // actual size, not a scaled-down approximation.  Fall back to the widget
     // font if a family is unset.
-    QFont labelFont = FontManager::font();
-    QFont monoFont  = FontManager::monospaceFont();
-    if (labelFont.family().isEmpty()) labelFont = font();
-    if (monoFont.family().isEmpty())  monoFont  = font();
+    const QPair<QFont, QFont> fonts = resolvedFonts();
+    const QFont labelFont = fonts.first;
+    const QFont monoFont = fonts.second;
 
     const QFontMetricsF labelFm(labelFont);
     const QFontMetricsF monoFm(monoFont);
@@ -217,14 +252,21 @@ ThemePreviewWidget::Layout ThemePreviewWidget::buildLayout(const QRect &content)
 }
 
 ThemePreviewWidget::WindowChrome
-ThemePreviewWidget::paintWindowChrome(QPainter &p, const QRect &outer, const QColor &window)
+ThemePreviewWidget::paintWindowChrome(QPainter &p, const QRect &outer, const QColor &window,
+                                      const NativeTitleBar::Style &titleBar)
 {
     // Hard-coded grey shades imitating the host window manager, chosen light
     // or dark to match the previewed appearance.  None of these are
     // ThemeManager tokens — they are OS furniture; only the light/dark variant
     // tracks the mode.  The traffic-light dots keep their fixed OS colours.
-    const bool   darkChrome   = window.lightness() < 128;
-    const QColor chromeBg      = darkChrome ? QColor("#2c2d30") : QColor("#e4e4e6");
+    // When the theme declares palette.window the title bar fill is instead the
+    // previewed window colour, on every platform (NativeTitleBar::previewStyle);
+    // the light/dark flag then comes from that style.
+    const bool   tinted        = titleBar.background.isValid();
+    const bool   darkChrome    = tinted ? titleBar.darkBackground
+                                        : window.lightness() < 128;
+    const QColor chromeBg      = tinted ? titleBar.background
+                                        : (darkChrome ? QColor("#2c2d30") : QColor("#e4e4e6"));
     const QColor chromeBorder  = darkChrome ? QColor("#1f2023") : QColor("#c4c4c8");
 
     // Inset by half the 1px pen so the stroked border stays inside the widget
@@ -242,7 +284,7 @@ ThemePreviewWidget::paintWindowChrome(QPainter &p, const QRect &outer, const QCo
     const QRectF titleRect(frameRect.left(), frameRect.top(),
                            frameRect.width(), kTitleBarH);
     p.fillRect(titleRect, chromeBg);
-    drawWindowControls(p, titleRect, darkChrome);
+    drawWindowControls(p, titleRect, darkChrome, tinted ? titleBar.text : QColor());
 
     // Reset brush so the content's drawRect() outlines below aren't filled with
     // a leftover chrome colour, and drop AA for crisp packet rows.
@@ -256,12 +298,14 @@ ThemePreviewWidget::paintWindowChrome(QPainter &p, const QRect &outer, const QCo
     return WindowChrome{ framePath, chromeBorder, content };
 }
 
-void ThemePreviewWidget::drawWindowControls(QPainter &p, const QRectF &titleRect, bool darkChrome)
+void ThemePreviewWidget::drawWindowControls(QPainter &p, const QRectF &titleRect, bool darkChrome,
+                                            const QColor &glyphColorOverride)
 {
     // Window controls, hard-coded per platform: macOS draws traffic
     // lights on the left, Windows/Linux draw min/max/close on the right.
-#if defined(Q_OS_MAC)
+#if defined(Q_OS_MACOS)
     Q_UNUSED(darkChrome);
+    Q_UNUSED(glyphColorOverride);
 
     const qreal dotD   = 12.0;
     const qreal dotGap = 8.0;
@@ -279,7 +323,9 @@ void ThemePreviewWidget::drawWindowControls(QPainter &p, const QRectF &titleRect
     const qreal glyph      = 10.0;
     const qreal glyphPitch = 18.0;   // 10px glyph box + 8px gap
     const qreal cy         = titleRect.center().y();
-    const QColor glyphColor = darkChrome ? QColor("#c8c9cd") : QColor("#4a4a4a");
+    const QColor glyphColor = glyphColorOverride.isValid()
+                                  ? glyphColorOverride
+                                  : (darkChrome ? QColor("#c8c9cd") : QColor("#4a4a4a"));
     p.setBrush(Qt::NoBrush);
     p.setPen(QPen(glyphColor, 1.2));
     // Close (rightmost): an X.
@@ -326,35 +372,49 @@ void ThemePreviewWidget::drawToolbar(QPainter &p, const Layout &layout)
 {
     const QPalette pal = QApplication::palette();
     const QColor window = c(ThemeManager::PaletteWindow, pal.color(QPalette::Window));
-    const QColor sep    = c(ThemeManager::Separator,     pal.color(QPalette::Mid));
+    const QColor sep    = c(ThemeManager::BorderSeparator,     pal.color(QPalette::Mid));
 
     p.fillRect(layout.toolbarRect, window);
     p.setPen(sep);
     p.drawLine(layout.toolbarRect.bottomLeft(), layout.toolbarRect.bottomRight());
 
-    // The real, colour application toolbar icons.  The toolbar reflects the
-    // *icon* theme, not the colour theme, so these are the app's own StockIcons
-    // (capture/file icons are full-colour rasters; zoom falls back to a
-    // WindowText-tinted template mask) rather than ThemeManager tokens.  A
-    // nullptr entry is a separator.
-    static const char *const icons[] = {
-        "x-capture-start", "x-capture-stop", "x-capture-restart", nullptr,
-        "x-capture-file-save", "x-capture-file-close", "x-capture-file-reload", nullptr,
-        "zoom-in", "zoom-out"
+    // Draw the real toolbar icons with the preview theme applied.
+    static ContrastAdaptIcon captureStart("capture-start");
+    static ContrastAdaptIcon captureStop("capture-stop");
+    static ThemedIcon captureRestart("capture-restart");
+    static ThemedIcon fileSave("file-save");
+    static ThemedIcon fileClose("file-close");
+    static ThemedIcon fileReload("file-reload");
+    static ThemedIcon zoomIn("zoom-in");
+    static ThemedIcon zoomOut("zoom-out");
+
+    const QPalette previewPal = previewPalette();
+    captureStart.setPalette(previewPal);
+    captureStop.setPalette(previewPal);
+    captureRestart.setPalette(previewPal);
+    fileSave.setPalette(previewPal);
+    fileClose.setPalette(previewPal);
+    fileReload.setPalette(previewPal);
+    zoomIn.setPalette(previewPal);
+    zoomOut.setPalette(previewPal);
+
+    const QIcon icons[] = {
+        captureStart, captureStop, captureRestart, QIcon(),
+        fileSave, fileClose, fileReload, QIcon(),
+        zoomIn, zoomOut
     };
-    const int count = static_cast<int>(sizeof(icons) / sizeof(icons[0]));
     const int btn = layout.toolbarRect.height() - 8;
     int x = layout.toolbarRect.left() + 6;
     const int y = layout.toolbarRect.top() + 4;
-    for (int i = 0; i < count; ++i) {
-        if (!icons[i]) {
+    for (auto icon : icons) {
+        if (icon.isNull()) {
             p.setPen(sep);
             const int sx = x + 4;
             p.drawLine(QPointF(sx, y + 3), QPointF(sx, y + btn - 3));
             x += 9;
             continue;
         }
-        StockIcon(QString::fromLatin1(icons[i])).paint(&p, QRect(x, y, btn, btn), Qt::AlignCenter);
+        icon.paint(&p, QRect(x, y, btn, btn), Qt::AlignCenter);
         x += btn + 2;
     }
 }
@@ -363,9 +423,10 @@ void ThemePreviewWidget::drawFilterBar(QPainter &p, const Layout &layout)
 {
     const QPalette pal = QApplication::palette();
     const QColor window     = c(ThemeManager::PaletteWindow,     pal.color(QPalette::Window));
-    const QColor fieldBdr   = c(ThemeManager::FieldBorder,       pal.color(QPalette::Mid));
-    const QColor sep        = c(ThemeManager::Separator,         pal.color(QPalette::Mid));
-    const QColor windowText = c(ThemeManager::PaletteWindowText, pal.color(QPalette::WindowText));
+    const QColor base       = c(ThemeManager::PaletteBase,       pal.color(QPalette::Base));
+    const QColor fieldBdr   = c(ThemeManager::BorderField,       pal.color(QPalette::Mid));
+    const QColor sep        = c(ThemeManager::BorderSeparator,         pal.color(QPalette::Mid));
+    // const QColor windowText = c(ThemeManager::PaletteWindowText, pal.color(QPalette::WindowText));
     const QColor validBg    = c(ThemeManager::FilterValid,       QColor("#296700"));
 
     // Band background and bottom separator.
@@ -373,81 +434,89 @@ void ThemePreviewWidget::drawFilterBar(QPainter &p, const Layout &layout)
     p.setPen(sep);
     p.drawLine(layout.filterRect.bottomLeft(), layout.filterRect.bottomRight());
 
-    // The filter combo: a FieldBorder-framed field on the window background.
-    // Crucially, the FilterValid tint fills ONLY the central text box — the
-    // bookmark (left) and clear/apply (right) sit in the margin zones on the
-    // window colour, exactly like the real DisplayFilterEdit, where those
-    // buttons live in the line edit's Qt margins (outside the styled
-    // background) so the green never paints behind them.
+    // The filter combo, painted like FilterExpressionEdit: a 1px rounded
+    // BorderField frame around palette.base.  The FilterValid tint fills ONLY
+    // the text area between the two BorderField dividers; the bookmark (left)
+    // and clear/apply/history (right) sit on palette.base outside them.
+    // Everything is filled inside the frame's inner rect, so the tint can't
+    // reach past the frame at any device pixel ratio.
     QRect field = layout.filterRect.adjusted(8, 4, -8, -4);
-    p.setRenderHint(QPainter::Antialiasing, false);
-    p.setPen(fieldBdr);
-    p.setBrush(Qt::NoBrush);
-    p.drawRect(field.adjusted(0, 0, -1, -1));
+    const QRect inner = field.adjusted(1, 1, -1, -1);
 
     const int   iconH = qMin(14, field.height() - 4);
     const int   pad   = 5;
-    const qreal dpr   = devicePixelRatioF();
+    const int   iconTop = field.center().y() - iconH / 2 + 1;
 
-    // Left affordance: bookmark, tinted to FilterBookmark, on the window bg.
-    QRect bookmark(field.left() + pad, field.center().y() - iconH / 2, iconH, iconH);
-    p.drawPixmap(bookmark,
-                 tintedSvg(QStringLiteral(":/svg_icons/x-display-filter-bookmark.svg"),
-                           c(ThemeManager::FilterBookmark, windowText),
-                           QSize(iconH, iconH), dpr));
+    QRect bookmark(field.left() + 3, iconTop, iconH, iconH);
+    // Right affordances: apply pill (21:14, aka 3:2), clear ✕, and the history
+    // chevron — each tinted to its own Filter* token so the preview surfaces them.
+    const int applyW = iconH * 21 / 14;
+    QRect history(field.right() - 4 - iconH, iconTop, iconH, iconH);
+    QRect apply(history.left() - 6 - applyW, iconTop, applyW, iconH);
+    QRect clear(apply.left() - 4 - iconH,  iconTop, iconH, iconH);
 
-    // Right affordances: apply pill (24:14), clear ✕, and the combo caret —
-    // each tinted to its own Filter* token so the preview surfaces them.
-    const int applyW = iconH * 24 / 14;
-    QRect caret(field.right() - pad - 9, field.center().y() - 4, 9, 8);
-    QRect apply(caret.left() - 6 - applyW, field.center().y() - iconH / 2, applyW, iconH);
-    QRect clear(apply.left() - 4 - iconH,  field.center().y() - iconH / 2, iconH, iconH);
-    p.drawPixmap(clear,
-                 tintedSvg(QStringLiteral(":/svg_icons/x-filter-clear.svg"),
-                           c(ThemeManager::FilterClear, windowText),
-                           QSize(iconH, iconH), dpr));
-    p.drawPixmap(apply,
-                 tintedSvg(QStringLiteral(":/svg_icons/x-filter-apply.svg"),
-                           c(ThemeManager::FilterApply, windowText),
-                           QSize(applyW, iconH), dpr));
+    // Each divider sits midway between its glyph and the text.
+    const int leftDivider  = bookmark.right() + 3;
+    const int rightDivider = clear.left() - pad / 2 - 1;
 
-    // Recent-filters dropdown caret (combo chrome), on the window background.
-    p.setRenderHint(QPainter::Antialiasing, true);
-    p.setPen(Qt::NoPen);
-    p.setBrush(windowText);
-    QPolygonF tri;
-    tri << caret.topLeft() << caret.topRight()
-        << QPointF(caret.center().x(), caret.bottom());
-    p.drawPolygon(tri);
-
-    // Central green text box, between the two affordance zones — the only part
-    // carrying the FilterValid tint.  Text uses the contrasting colour of the
-    // green (white for the default theme's saturated #296700), the same choice
-    // ColorMath::contrastingText drives in the live filter edit.
-    const int greenLeft  = bookmark.right() + pad;
-    const int greenRight = clear.left() - pad;
-    if (greenRight > greenLeft) {
-        QRect green(greenLeft, field.top() + 1, greenRight - greenLeft, field.height() - 2);
-        p.setRenderHint(QPainter::Antialiasing, false);
-        p.fillRect(green, validBg);
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, false);
+    QPainterPath clip;
+    clip.addRoundedRect(inner, 2, 2);
+    p.setClipPath(clip);
+    p.fillRect(inner, base);
+    // Text takes TextOnFilterValid, as the live filter edit does from the
+    // application stylesheet.
+    if (rightDivider - leftDivider > 1) {
+        const QRect tint(QPoint(leftDivider + 1, inner.top()),
+                         QPoint(rightDivider - 1, inner.bottom()));
+        p.fillRect(tint, validBg);
         p.setFont(layout.labelFont);
-        p.setPen(ColorMath::contrastingText(validBg));
-        p.drawText(green.adjusted(pad, 0, -pad, 0),
+        p.setPen(c(ThemeManager::TextOnFilterValid, pal.color(QPalette::Text)));
+        p.drawText(tint.adjusted(pad, 0, -pad, 0),
                    Qt::AlignVCenter | Qt::AlignLeft, QStringLiteral("tcp.port == 443"));
     }
+    p.fillRect(QRect(leftDivider, inner.top(), 1, inner.height()), fieldBdr);
+    p.fillRect(QRect(rightDivider, inner.top(), 1, inner.height()), fieldBdr);
+    p.restore();
+
+    // The frame, stroked through the centre of the field's outermost pixels.
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(QPen(fieldBdr, 1));
+    p.setBrush(Qt::NoBrush);
+    p.drawRoundedRect(QRectF(field).adjusted(0.5, 0.5, -0.5, -0.5), 3, 3);
+    p.restore();
+
+    const QPalette previewPal = previewPalette();
+    // Each glyph paints the previewed theme's own Filter* token, not the live one.
+    auto paintGlyph = [&](const char *name, const QRect &r, ThemeManager::ThemeToken token) {
+        if (key_render_) {
+            ThemePreviewPick::paintKeyGlyph(&p, QStringLiteral(":/svg_icons/%1.svg").arg(QLatin1String(name)), r, token);
+            return;
+        }
+        ContrastAdaptIcon glyph(name);
+        glyph.setPalette(previewPal);
+        glyph.setTokenColors(colors_);
+        glyph.paint(&p, r);
+    };
+    paintGlyph("bookmark-display", bookmark, ThemeManager::FilterBookmarkDisplay);
+    paintGlyph("filter-clear", clear, ThemeManager::FilterClear);
+    paintGlyph("filter-apply", apply, ThemeManager::FilterApply);
+    paintGlyph("filter-history", history, ThemeManager::FilterHistory);
 }
 
 void ThemePreviewWidget::drawColumnHeader(QPainter &p, const Layout &layout)
 {
     const QPalette pal = QApplication::palette();
     const QColor window     = c(ThemeManager::PaletteWindow,     pal.color(QPalette::Window));
-    const QColor fieldBdr   = c(ThemeManager::FieldBorder,       pal.color(QPalette::Mid));
-    const QColor sep        = c(ThemeManager::Separator,         pal.color(QPalette::Mid));
+    const QColor fieldBdr   = c(ThemeManager::ControlBorder,       pal.color(QPalette::Mid));
+    const QColor sep        = c(ThemeManager::BorderSeparator,         pal.color(QPalette::Mid));
     const QColor windowText = c(ThemeManager::PaletteWindowText, pal.color(QPalette::WindowText));
 
     // Header background is the previewed window colour used verbatim — no
     // light/dark detection or shade derivation, so it always matches the mode
-    // ThemeManager handed us.  FieldBorder frames the header view; Separator
+    // ThemeManager handed us.  ControlBorder frames the header view; Separator
     // draws the lighter inter-column dividers.
     p.fillRect(layout.headerRect, window);
     p.setPen(fieldBdr);
@@ -481,16 +550,16 @@ void ThemePreviewWidget::drawPacketList(QPainter &p, const Layout &layout)
 {
     const QPalette pal = QApplication::palette();
     const QColor base    = c(ThemeManager::PaletteBase,          pal.color(QPalette::Base));
-    const QColor altBase = c(ThemeManager::PaletteAlternateBase, pal.color(QPalette::AlternateBase));
     const QColor text    = c(ThemeManager::PaletteText,          pal.color(QPalette::Text));
     const QColor mid     = c(ThemeManager::PaletteMid,           pal.color(QPalette::Mid));
-    const QColor midLight= c(ThemeManager::PaletteMidLight,      pal.color(QPalette::Midlight));
+    const QColor midLight= c(ThemeManager::PaletteMidlight,      pal.color(QPalette::Midlight));
 
     // Theme packet-state tokens (these ARE theme-controlled).
     const QColor selBg = c(ThemeManager::PacketsSelection,     pal.color(QPalette::Highlight));
     const QColor selFg = c(ThemeManager::PacketsSelectionText, pal.color(QPalette::HighlightedText));
     const QColor mkBg  = c(ThemeManager::PacketsMarked,        QColor("#ec2a93"));
     const QColor mkFg  = c(ThemeManager::PacketsMarkedText,    QColor("#ffffff"));
+    const QColor igBg  = c(ThemeManager::PacketsIgnored,       base);
     const QColor igFg  = c(ThemeManager::PacketsIgnoredText,   mid);
 
     // Each row is tagged with the NAME of the default coloring rule it would
@@ -523,9 +592,6 @@ void ThemePreviewWidget::drawPacketList(QPainter &p, const Layout &layout)
                             layout.content.width(), rowH);
 
         QColor bg, fg = text;
-        bool strike = false;
-        // Base layer: alternating-row shading (theme token).
-        if (i % 2 == 1) bg = altBase;
         // Optional coloring-rule layer: only when the overlay is on, using the
         // colours from the user's current filter set (not theme tokens).  Rows
         // whose rule is disabled or absent keep their theme colour.
@@ -540,16 +606,14 @@ void ThemePreviewWidget::drawPacketList(QPainter &p, const Layout &layout)
         switch (row.state) {
         case StateSel:  bg = selBg; fg = selFg; break;
         case StateMark: bg = mkBg;  fg = mkFg;  break;
-        case StateIgn:  bg = base;  fg = igFg;  strike = true; break;
+        case StateIgn:  bg = igBg;  fg = igFg;  break;
         default: break;
         }
 
         if (bg.isValid())
             p.fillRect(rowRect, bg);
 
-        QFont rowFont = layout.monoFont;
-        rowFont.setStrikeOut(strike);
-        p.setFont(rowFont);
+        p.setFont(layout.monoFont);
         p.setPen(fg);
         for (int ci = 0; ci < kColumnCount; ++ci) {
             p.drawText(cellRect(colContent, ci, rowRect.top(), rowRect.height()),
@@ -578,8 +642,8 @@ void ThemePreviewWidget::drawDetailsPane(QPainter &p, const Layout &layout)
     const QPalette pal = QApplication::palette();
     const QColor base     = c(ThemeManager::PaletteBase, pal.color(QPalette::Base));
     const QColor text     = c(ThemeManager::PaletteText, pal.color(QPalette::Text));
-    const QColor fieldBdr = c(ThemeManager::FieldBorder, pal.color(QPalette::Mid));
-    const QColor sep      = c(ThemeManager::Separator,   pal.color(QPalette::Mid));
+    const QColor fieldBdr = c(ThemeManager::ControlBorder, pal.color(QPalette::Mid));
+    const QColor sep      = c(ThemeManager::BorderSeparator,   pal.color(QPalette::Mid));
 
     // Dense protocol tree.  Collapsed nodes get a right-pointing triangle, the
     // expanded node a down-pointing one; leaf fields indent a level with none.
@@ -594,20 +658,27 @@ void ThemePreviewWidget::drawDetailsPane(QPainter &p, const Layout &layout)
     // first line is its expert "Chat" item, tinted with the ExpertChat token and
     // kept at the top so it stays visible even when the pane is short — the
     // protocol tree is the one place the preview can surface the Expert* family.
-    // bg == NoRole means an ordinary (untinted) row.
+    // bg == NoRole means an ordinary (untinted) row.  The kind says how the row
+    // text is colored: plain rows use the base text color, expert rows
+    // ExpertForeground, and the inactive-selection row (the field whose bytes
+    // are highlighted in the byte view) PacketsInactiveText on PacketsInactive.
     enum { TriNone = 0, TriCollapsed = 1, TriExpanded = 2 };
-    static const struct { int depth; int tri; ThemeManager::ThemeToken bg; const char *text; } treeLines[] = {
-        { 0, TriNone,      ThemeManager::ExpertChat, "[Connection establish acknowledge (SYN+ACK)]" },
-        { 0, TriCollapsed, ThemeManager::NoRole,     "Frame 2: 74 bytes on wire (592 bits)"         },
-        { 0, TriCollapsed, ThemeManager::NoRole,     "Ethernet II, Src: aa:bb:cc:dd:ee:ff"          },
-        { 0, TriCollapsed, ThemeManager::NoRole,     "Internet Protocol Version 4, Src: 1.1.1.1"    },
-        { 0, TriExpanded,  ThemeManager::NoRole,     "Transmission Control Protocol, Src Port: 443" },
-        { 1, TriNone,      ThemeManager::NoRole,     "Source Port: 443"                             },
-        { 1, TriNone,      ThemeManager::NoRole,     "Destination Port: 52123"                      },
-        { 1, TriExpanded,  ThemeManager::NoRole,     "Flags: 0x012 (SYN, ACK)"                      },
-        { 2, TriNone,      ThemeManager::NoRole,     "Acknowledgment: Set"                          },
-        { 2, TriNone,      ThemeManager::NoRole,     "Syn: Set"                                     },
+    enum RowKind { KindPlain, KindExpert, KindInactive };
+    static const struct { int depth; int tri; ThemeManager::ThemeToken bg; RowKind kind; const char *text; } treeLines[] = {
+        { 0, TriNone,      ThemeManager::ExpertChat,          KindExpert,   "[Connection establish acknowledge (SYN+ACK)]" },
+        { 0, TriCollapsed, ThemeManager::NoRole,              KindPlain,    "Frame 2: 74 bytes on wire (592 bits)"         },
+        { 0, TriCollapsed, ThemeManager::NoRole,              KindPlain,    "Ethernet II, Src: aa:bb:cc:dd:ee:ff"          },
+        { 0, TriCollapsed, ThemeManager::NoRole,              KindPlain,    "Internet Protocol Version 4, Src: 1.1.1.1"    },
+        { 0, TriExpanded,  ThemeManager::NoRole,              KindPlain,    "Transmission Control Protocol, Src Port: 443" },
+        { 1, TriNone,      ThemeManager::NoRole,              KindPlain,    "Source Port: 443"                             },
+        { 1, TriNone,      ThemeManager::NoRole,              KindPlain,    "Destination Port: 52123"                      },
+        { 1, TriExpanded,  ThemeManager::PacketsInactive,     KindInactive, "Flags: 0x012 (SYN, ACK)"                      },
+        { 2, TriNone,      ThemeManager::NoRole,              KindPlain,    "Acknowledgment: Set"                          },
+        { 2, TriNone,      ThemeManager::NoRole,              KindPlain,    "Syn: Set"                                     },
+        { 1, TriNone,      ThemeManager::ExpertWarn,          KindExpert,   "[Expert Info (Warning/Sequence): Previous segment not captured]" },
     };
+    const QColor expertFg   = c(ThemeManager::ExpertForeground, text);
+    const QColor inactiveFg = c(ThemeManager::PacketsInactiveText, text);
     const int    rowH       = layout.rowH;
     const double indentStep = layout.monoFm.height();
     const double triSize    = layout.monoFm.height() * 0.28;
@@ -621,6 +692,9 @@ void ThemePreviewWidget::drawDetailsPane(QPainter &p, const Layout &layout)
                 p.fillRect(QRectF(layout.detailsRect.left() + 1, dy,
                                   layout.detailsRect.width() - 2, rowH), ebg);
         }
+        const QColor rowFg = tl.kind == KindExpert   ? expertFg
+                           : tl.kind == KindInactive ? inactiveFg : text;
+        p.setPen(rowFg);
         const double indent = layout.detailsRect.left() + 6 + tl.depth * indentStep;
         const double cy     = dy + rowH / 2.0;
         if (tl.tri != TriNone) {
@@ -636,7 +710,7 @@ void ThemePreviewWidget::drawDetailsPane(QPainter &p, const Layout &layout)
             p.save();
             p.setRenderHint(QPainter::Antialiasing, true);
             p.setPen(Qt::NoPen);
-            p.setBrush(text);
+            p.setBrush(rowFg);
             p.drawPolygon(tri);
             p.restore();
         }
@@ -659,8 +733,8 @@ void ThemePreviewWidget::drawBytesPane(QPainter &p, const Layout &layout)
     const QPalette pal = QApplication::palette();
     const QColor base     = c(ThemeManager::PaletteBase, pal.color(QPalette::Base));
     const QColor text     = c(ThemeManager::PaletteText, pal.color(QPalette::Text));
-    const QColor fieldBdr = c(ThemeManager::FieldBorder, pal.color(QPalette::Mid));
-    const QColor sep      = c(ThemeManager::Separator,   pal.color(QPalette::Mid));
+    const QColor fieldBdr = c(ThemeManager::ControlBorder, pal.color(QPalette::Mid));
+    const QColor sep      = c(ThemeManager::BorderSeparator,   pal.color(QPalette::Mid));
     // The real byte view is monochrome; its only colour is the highlight on the
     // bytes of the field selected in the tree.  We mirror that with the same
     // PacketsSelection tokens the packet list uses.
@@ -737,41 +811,36 @@ void ThemePreviewWidget::drawStatusBar(QPainter &p, const Layout &layout)
     const QPalette pal = QApplication::palette();
     const QColor window     = c(ThemeManager::PaletteWindow,     pal.color(QPalette::Window));
     const QColor mid        = c(ThemeManager::PaletteMid,        pal.color(QPalette::Mid));
-    const QColor sep        = c(ThemeManager::Separator,         pal.color(QPalette::Mid));
+    const QColor sep        = c(ThemeManager::BorderSeparator,         pal.color(QPalette::Mid));
     const QColor windowText = c(ThemeManager::PaletteWindowText, pal.color(QPalette::WindowText));
-    // The expert-severity LED.  The sample packets include Bad-TCP items
-    // (retransmission / dup ack), so the worst displayed severity is a warning —
-    // the dot uses ExpertWarn, the same token the live status bar would show.
-    const QColor expertWarn = c(ThemeManager::ExpertWarn, QColor("#e8b500"));
-
     const QRect &statusRect = layout.statusRect;
     p.fillRect(statusRect, window);
     p.setPen(sep);
     p.drawLine(statusRect.topLeft(), statusRect.topRight());
 
-    const double expertDotD = layout.labelFm.height() * 0.5;
-    const QRectF expertDotRect(statusRect.left() + 8,
-                               statusRect.center().y() - expertDotD / 2.0,
-                               expertDotD, expertDotD);
-    p.save();
-    p.setRenderHint(QPainter::Antialiasing, true);
-    p.setPen(Qt::NoPen);
-    p.setBrush(expertWarn);
-    p.drawEllipse(expertDotRect);
-    p.restore();
+    // The expert-severity indicator.  The sample packets include Bad-TCP items
+    // (retransmission / dup ack), so the worst displayed severity is a warning;
+    // draw the same icon the live status bar would show, in the previewed
+    // theme's colours.
+    const int iconSide = qRound(layout.labelFm.height());
+    const QRect expertIconRect(statusRect.left() + 8,
+                               statusRect.center().y() - iconSide / 2,
+                               iconSide, iconSide);
+    ContrastAdaptIcon expertIcon(QStringLiteral(":/svg_icons/expert-warn.svg"), window);
+    expertIcon.setTokenColors(colors_);
+    expertIcon.paint(&p, expertIconRect, Qt::AlignCenter);
 
     p.setFont(layout.labelFont);
     p.setPen(windowText);
-    p.drawText(QRectF(expertDotRect.right() + 6, statusRect.top(),
+    p.drawText(QRectF(expertIconRect.left() + iconSide + 6, statusRect.top(),
                       statusRect.width(), statusRect.height()),
                Qt::AlignVCenter | Qt::AlignLeft,
                tr("Ready"));
 
     // Reserve the bottom-right corner for the resize grip.
     const int gripW = 16;
-    const QString stats = tr("Profile: Default") + QStringLiteral("    ")
-        + tr("Packets: %1").arg(kPreviewPacketCount) + QStringLiteral(" · ")
-        + tr("Displayed: %1 (100.0%)").arg(kPreviewPacketCount);
+    const QString stats = tr("Packets: %1").arg(kPreviewPacketCount)
+        + QStringLiteral("      ") + tr("Profile: Default");
     p.drawText(statusRect.adjusted(8, 0, -8 - gripW, 0),
                Qt::AlignVCenter | Qt::AlignRight, stats);
 
@@ -798,11 +867,15 @@ void ThemePreviewWidget::paintEvent(QPaintEvent *)
     // colour, so resolve that one token up front and hand it to the chrome.
     const QColor window = c(ThemeManager::PaletteWindow,
                             QApplication::palette().color(QPalette::Window));
+    const QColor windowText = c(ThemeManager::PaletteWindowText,
+                                QApplication::palette().color(QPalette::WindowText));
+    const NativeTitleBar::Style titleBar =
+        NativeTitleBar::previewStyle(declaresWindow_, window, windowText);
 
     // Faux OS window chrome: rounded frame, title bar and window controls.
     // Installs the rounded clip; returns the content rect plus what the final
     // border stroke needs.
-    const WindowChrome chrome = paintWindowChrome(p, outer, window);
+    const WindowChrome chrome = paintWindowChrome(p, outer, window, titleBar);
 
     // Geometry + fonts for every content band, derived once.
     const Layout layout = buildLayout(chrome.content);
@@ -818,6 +891,53 @@ void ThemePreviewWidget::paintEvent(QPaintEvent *)
 
     // Outer rounded border, stroked on top of the finished content.
     strokeWindowFrame(p, chrome);
+}
+
+QImage ThemePreviewWidget::renderPickImage()
+{
+    // The probe is the same widget class, so its paint code decides which
+    // token paints each pixel; it only differs by the unique key colors and
+    // the unantialiased fonts.
+    if (!pick_probe_) {
+        pick_probe_ = std::make_unique<ThemePreviewWidget>();
+        pick_probe_->key_render_ = true;
+        pick_probe_->setAttribute(Qt::WA_DontShowOnScreen);
+        pick_probe_->show();
+    }
+    pick_probe_->setPreviewColors(ThemeManager::flattenTokens(ThemePreviewPick::keyTokens(), false),
+                                  declaresWindow_);
+    const QPair<QFont, QFont> fonts = resolvedFonts();
+    pick_probe_->setPreviewFonts(ThemePreviewPick::keyFont(fonts.first),
+                                 ThemePreviewPick::keyFont(fonts.second));
+    pick_probe_->setShowColoringRules(show_coloring_rules_);
+    pick_probe_->resize(size());
+
+    QImage image = ThemePreviewPick::keyCanvas(size());
+    pick_probe_->render(&image);
+    return image;
+}
+
+int ThemePreviewWidget::pickTextHeight() const
+{
+    const QPair<QFont, QFont> fonts = resolvedFonts();
+    return qMax(QFontMetrics(ThemePreviewPick::keyFont(fonts.first)).height(),
+                QFontMetrics(ThemePreviewPick::keyFont(fonts.second)).height());
+}
+
+void ThemePreviewWidget::mouseMoveEvent(QMouseEvent *event)
+{
+    if (!picker_.hover(event->position().toPoint()))
+        QWidget::mouseMoveEvent(event);
+}
+
+void ThemePreviewWidget::mousePressEvent(QMouseEvent *event)
+{
+    if (picker_.isPickClick(event)) {
+        emit layerPicked(picker_.layerAt(event->position().toPoint()));
+        event->accept();
+        return;
+    }
+    QWidget::mousePressEvent(event);
 }
 
 void ThemePreviewWidget::contextMenuEvent(QContextMenuEvent *event)
@@ -836,28 +956,18 @@ void ThemePreviewWidget::contextMenuEvent(QContextMenuEvent *event)
 
     QAction *saveAction = menu->addAction(tr("Save Image As…"));
     connect(saveAction, &QAction::triggered, this, &ThemePreviewWidget::saveAsImage);
+
+    // With picking on, the receiver inserts the colors of the spot above
+    // the coloring-rules toggle, set off by a separator of their own.
+    if (picker_.isEnabled()) {
+        QAction *sep = menu->insertSeparator(rulesAction);
+        emit pickMenuRequested(menu, sep, picker_.layersAt(event->pos()));
+    }
     menu->popup(event->globalPos());
 }
 
 void ThemePreviewWidget::saveAsImage()
 {
-    QString fileName = QFileDialog::getSaveFileName(
-        this, tr("Save Theme Preview"),
-        QStringLiteral("theme-preview.png"),
-        tr("PNG Image (*.png)"));
-    if (fileName.isEmpty())
-        return;
-    // The dialog may return a name without the extension (e.g. the user typed
-    // a bare name or "All files" was selected); ensure a .png suffix so the
-    // format written below matches the file name.
-    if (!fileName.endsWith(QStringLiteral(".png"), Qt::CaseInsensitive))
-        fileName += QStringLiteral(".png");
-
-    // grab() repaints into an off-screen pixmap carrying the widget's device
-    // pixel ratio, so the saved image is crisp on HiDPI displays.
-    const QPixmap pixmap = grab();
-    if (!pixmap.save(fileName, "PNG")) {
-        QMessageBox::warning(this, tr("Save Theme Preview"),
-                             tr("Could not write the image to \"%1\".").arg(fileName));
-    }
+    ThemePreviewPick::saveImage(this, QStringLiteral("theme-preview.png"),
+                                [this] { emit childDialogClosed(); });
 }

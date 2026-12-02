@@ -87,8 +87,8 @@ topic_action_url(topic_action_e action)
     case(ONLINEPAGE_FAQ):
         url = g_strdup(WS_FAQ_URL);
         break;
-    case(ONLINEPAGE_ASK):
-        url = g_strdup(WS_Q_AND_A_URL);
+    case(ONLINEPAGE_DISCORD):
+        url = g_strdup(WS_DISCORD_URL);
         break;
     case(ONLINEPAGE_SAMPLE_FILES):
         url = g_strdup(WS_WIKI_URL("SampleCaptures"));
@@ -326,6 +326,27 @@ topic_action_url(topic_action_e action)
         break;
     case(HELP_STATS_PLOT_DIALOG):
         url = user_guide_url("ChStatPlots.html");
+        break;
+    case(HELP_THEME_DESIGNER_DIALOG):
+        url = user_guide_url("ChCustThemesSection.html#ChCustThemeDesigner");
+        break;
+    case(HELP_STATS_DISTRIBUTION_DIALOG):
+        url = user_guide_url("ChStatDistribution.html");
+        break;
+    case(HELP_TAGGING_RULES_DIALOG):
+        url = user_guide_url("ChCustTaggingSection.html");
+        break;
+    case(HELP_STATS_RESOLVED_ADDRESSES_DIALOG):
+        url = user_guide_url("ChStatResolvedAddresses.html");
+        break;
+    case(HELP_BLUETOOTH_ATT_SERVER_ATTRIBUTES_DIALOG):
+        url = user_guide_url("ChWirelessBluetoothATTServerAttributes.html");
+        break;
+    case(HELP_BLUETOOTH_DEVICES_DIALOG):
+        url = user_guide_url("ChWirelessBluetoothDevices.html");
+        break;
+    case(HELP_BLUETOOTH_HCI_SUMMARY_DIALOG):
+        url = user_guide_url("ChWirelessBluetoothHCISummary.html");
         break;
 
     case(TOPIC_ACTION_NONE):

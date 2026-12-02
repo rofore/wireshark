@@ -10,6 +10,7 @@
 #include "bluetooth_device_dialog.h"
 #include <ui_bluetooth_device_dialog.h>
 
+#include <ui/qt/utils/color_utils.h>
 #include <ui/qt/utils/theme_manager.h>
 
 #include "epan/epan.h"
@@ -20,6 +21,8 @@
 #include "epan/dissectors/packet-bthci_evt.h"
 
 #include "ui/simple_dialog.h"
+
+#include "main_application.h"
 
 #include <ui/qt/utils/variant_pointer.h>
 #include "ui/qt/widgets/wireshark_file_dialog.h"
@@ -104,6 +107,7 @@ BluetoothDeviceDialog::BluetoothDeviceDialog(QWidget &parent, CaptureFile &cf, Q
     ui(new Ui::BluetoothDeviceDialog)
 {
     ui->setupUi(this);
+    ui->buttonBox->button(QDialogButtonBox::Help)->setFocusPolicy(Qt::NoFocus);
     resize(parent.width() * 4 / 10, parent.height() * 2 / 2);
 
     setTitle(bdAddr, name);
@@ -112,9 +116,9 @@ BluetoothDeviceDialog::BluetoothDeviceDialog(QWidget &parent, CaptureFile &cf, Q
 
     ui->tableWidget->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
 
-    ui->tableWidget->setStyleSheet(ThemeManager::styleSheet(QStringLiteral("widgets/bluetooth-table")));
+    ui->tableWidget->setStyleSheet(ColorUtils::itemHoverStyleSheet(QStringLiteral("QTableView")));
     connect(ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() {
-        ui->tableWidget->setStyleSheet(ThemeManager::styleSheet(QStringLiteral("widgets/bluetooth-table")));
+        ui->tableWidget->setStyleSheet(ColorUtils::itemHoverStyleSheet(QStringLiteral("QTableView")));
     });
 
     context_menu_.addActions(QList<QAction *>() << ui->actionMark_Unmark_Cell);
@@ -688,4 +692,9 @@ void BluetoothDeviceDialog::on_actionSave_as_image_triggered()
 void BluetoothDeviceDialog::on_buttonBox_clicked(QAbstractButton *)
 {
 
+}
+
+void BluetoothDeviceDialog::on_buttonBox_helpRequested()
+{
+    mainApp->helpTopicAction(HELP_BLUETOOTH_DEVICES_DIALOG);
 }

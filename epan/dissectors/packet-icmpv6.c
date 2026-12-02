@@ -28,6 +28,7 @@
 #include <epan/packet.h>
 #include <epan/in_cksum.h>
 #include <epan/expert.h>
+#include <epan/exceptions.h>
 #include <epan/conversation.h>
 #include <epan/sequence_analysis.h>
 #include <epan/tap.h>
@@ -42,6 +43,7 @@
 
 #include "packet-ber.h"
 #include "packet-dns.h"
+#include "packet-e212.h"
 #include "packet-x509af.h"
 #include "packet-x509if.h"
 #include "packet-icmp.h"    /* same transaction_t used for both v4 and v6 */
@@ -218,6 +220,8 @@ static int hf_icmpv6_opt_reserved;
 static int hf_icmpv6_opt_padding;
 static int hf_icmpv6_opt_rdnss_lifetime;
 static int hf_icmpv6_opt_rdnss;
+static int hf_icmpv6_opt_rdao_lifetime;
+static int hf_icmpv6_opt_rdao_address;
 static int hf_icmpv6_opt_efo;
 static int hf_icmpv6_opt_efo_rsv;
 static int hf_icmpv6_opt_efo_pex;
@@ -706,12 +710,14 @@ static expert_field ei_icmpv6_undecoded_type;
 static expert_field ei_icmpv6_rr_pco_mp_matchlen;
 static expert_field ei_icmpv6_rr_pco_mp_matchedlen;
 static expert_field ei_icmpv6_checksum;
+static expert_field ei_icmpv6_nested_error;
 static expert_field ei_icmpv6_resp_not_found;
 static expert_field ei_icmpv6_rpl_unknown_metric;
 static expert_field ei_icmpv6_rpl_p2p_hop_by_hop;
 static expert_field ei_icmpv6_rpl_p2p_num_of_routes;
 static expert_field ei_icmpv6_rpl_p2p_dro_rdo_zero;
 static expert_field ei_icmpv6_rpl_p2p_dro_zero;
+static expert_field ei_icmpv6_nd_hlim_invalid;
 
 static dissector_handle_t icmpv6_handle;
 
@@ -1158,6 +1164,7 @@ static const value_string nd_opt_hai_option_code_val[] = {
     { 0, NULL }
 };
 
+#define ND_OPT_MN_OPTION_CODE_IMSI 2
 static const value_string nd_opt_mn_option_code_val[] = {
     { 1, "NAI" },
     { 2, "IMSI" },
@@ -1535,6 +1542,11 @@ static const value_string rdnss_infinity[] = {
     { 0, NULL}
 };
 
+static const value_string rdao_lifetime_vals[] = {
+    { 0, "RD address is not valid anymore" },
+    { 0, NULL}
+};
+
 static const value_string ext_echo_req_code_str[] = {
     { 0, "No error"},
     { 0, NULL}
@@ -1618,25 +1630,37 @@ static int
 dissect_contained_icmpv6(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
 {
     bool      save_in_error_pkt;
-    int offset;
+    volatile int offset = 0;
 
     /* Save the current value of the "we're inside an error packet"
        flag, and set that flag; subdissectors may treat packets
        that are the payload of error packets differently from
        "real" packets. */
     save_in_error_pkt = pinfo->flags.in_error_pkt;
+    if (save_in_error_pkt) {
+        /* An error message inside an error message; do not dissect the
+           embedded datagram any further, to bound the nesting. */
+        proto_item *ti = proto_tree_add_item(tree, hf_icmpv6_data, tvb, 0, -1, ENC_NA);
+        expert_add_info(pinfo, ti, &ei_icmpv6_nested_error);
+        return (int)tvb_captured_length(tvb);
+    }
     pinfo->flags.in_error_pkt = true;
 
-    /* tiny sanity check */
-    if ((tvb_get_uint8(tvb, 0) & 0xf0) == 0x60) {
-        /* The contained packet is an IPv6 datagram; dissect it. */
-        offset = call_dissector(ipv6_handle, tvb, pinfo, tree);
-    } else {
-        offset = call_data_dissector(tvb, pinfo, tree);
+    TRY {
+        /* tiny sanity check */
+        if ((tvb_get_uint8(tvb, 0) & 0xf0) == 0x60) {
+            /* The contained packet is an IPv6 datagram; dissect it. */
+            offset = call_dissector(ipv6_handle, tvb, pinfo, tree);
+        } else {
+            offset = call_data_dissector(tvb, pinfo, tree);
+        }
     }
-
-    /* Restore the "we're inside an error packet" flag. */
-    pinfo->flags.in_error_pkt = save_in_error_pkt;
+    FINALLY {
+        /* Restore the "we're inside an error packet" flag, also if the
+           contained packet threw an exception. */
+        pinfo->flags.in_error_pkt = save_in_error_pkt;
+    }
+    ENDTRY;
 
     return offset;
 }
@@ -2088,8 +2112,7 @@ static unsigned dissect_icmpv6_nd_opt(tvbuff_t *tvb, unsigned offset, packet_inf
                 asn1_ctx_t asn1_ctx;
 
                 /* Pad Length */
-                proto_tree_add_item(icmp6opt_tree, hf_icmpv6_opt_cga_pad_len, tvb, opt_offset, 1, ENC_BIG_ENDIAN);
-                padd_length = tvb_get_uint8(tvb, opt_offset);
+                proto_tree_add_item_ret_uint8(icmp6opt_tree, hf_icmpv6_opt_cga_pad_len, tvb, opt_offset, 1, ENC_BIG_ENDIAN, &padd_length);
                 opt_offset += 1;
 
                 /* Reserved 8 bits */
@@ -2529,8 +2552,7 @@ static unsigned dissect_icmpv6_nd_opt(tvbuff_t *tvb, unsigned offset, packet_inf
                 unsigned padd_length;
 
                 /* Pad Length */
-                proto_tree_add_item(icmp6opt_tree, hf_icmpv6_opt_hkr_pad_length, tvb, opt_offset, 1, ENC_BIG_ENDIAN);
-                padd_length = tvb_get_uint8(tvb, opt_offset);
+                proto_tree_add_item_ret_uint(icmp6opt_tree, hf_icmpv6_opt_hkr_pad_length, tvb, opt_offset, 1, ENC_BIG_ENDIAN, &padd_length);
                 opt_offset += 1;
 
                 /* AT */
@@ -2556,8 +2578,7 @@ static unsigned dissect_icmpv6_nd_opt(tvbuff_t *tvb, unsigned offset, packet_inf
                 unsigned padd_length;
 
                 /* Pad Length */
-                proto_tree_add_item(icmp6opt_tree, hf_icmpv6_opt_hkr_pad_length, tvb, opt_offset, 1, ENC_BIG_ENDIAN);
-                padd_length = tvb_get_uint8(tvb, opt_offset);
+                proto_tree_add_item_ret_uint(icmp6opt_tree, hf_icmpv6_opt_hkr_pad_length, tvb, opt_offset, 1, ENC_BIG_ENDIAN, &padd_length);
                 opt_offset += 1;
 
                 /* AT */
@@ -2590,8 +2611,7 @@ static unsigned dissect_icmpv6_nd_opt(tvbuff_t *tvb, unsigned offset, packet_inf
                 opt_offset += 1;
 
                 /* HAI Length */
-                proto_tree_add_item(icmp6opt_tree, hf_icmpv6_opt_hai_length, tvb, opt_offset, 1, ENC_BIG_ENDIAN);
-                hai_len = tvb_get_uint8(tvb, opt_offset);
+                proto_tree_add_item_ret_uint8(icmp6opt_tree, hf_icmpv6_opt_hai_length, tvb, opt_offset, 1, ENC_BIG_ENDIAN, &hai_len);
                 opt_offset += 1;
 
                 /* HAI Value */
@@ -2608,18 +2628,23 @@ static unsigned dissect_icmpv6_nd_opt(tvbuff_t *tvb, unsigned offset, packet_inf
             case ND_OPT_MOBILE_NODE_ID: /* Mobile Node Identifier Option (30) */
             {
                 uint8_t mn_len;
+                uint32_t mn_option_code;
                 int padd_length;
                 /* Option-Code */
-                proto_tree_add_item(icmp6opt_tree, hf_icmpv6_opt_mn_option_code, tvb, opt_offset, 1, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(icmp6opt_tree, hf_icmpv6_opt_mn_option_code, tvb, opt_offset, 1, ENC_BIG_ENDIAN, &mn_option_code);
                 opt_offset += 1;
 
                 /* MN Length */
-                proto_tree_add_item(icmp6opt_tree, hf_icmpv6_opt_mn_length, tvb, opt_offset, 1, ENC_BIG_ENDIAN);
-                mn_len = tvb_get_uint8(tvb, opt_offset);
+                proto_tree_add_item_ret_uint8(icmp6opt_tree, hf_icmpv6_opt_mn_length, tvb, opt_offset, 1, ENC_BIG_ENDIAN, &mn_len);
                 opt_offset += 1;
 
                 /* MN Value */
                 proto_tree_add_item(icmp6opt_tree, hf_icmpv6_opt_mn_value, tvb, opt_offset, mn_len, ENC_NA);
+                if (mn_option_code == ND_OPT_MN_OPTION_CODE_IMSI) {
+                    /* RFC 5271 section 3: an ASCII string of decimal digits */
+                    add_assoc_imsi_item(tvb, pinfo, icmp6opt_tree,
+                                        (const char *)tvb_get_string_enc(pinfo->pool, tvb, opt_offset, mn_len, ENC_ASCII));
+                }
                 opt_offset += mn_len;
 
                 /* Padding... */
@@ -2811,8 +2836,7 @@ static unsigned dissect_icmpv6_nd_opt(tvbuff_t *tvb, unsigned offset, packet_inf
                 };
 
                 /* Context Length */
-                proto_tree_add_item(icmp6opt_tree, hf_icmpv6_opt_6co_context_length, tvb, opt_offset, 1, ENC_BIG_ENDIAN);
-                context_len = tvb_get_uint8(tvb, opt_offset);
+                proto_tree_add_item_ret_uint8(icmp6opt_tree, hf_icmpv6_opt_6co_context_length, tvb, opt_offset, 1, ENC_BIG_ENDIAN, &context_len);
                 opt_offset += 1;
 
                 /*  Flags & CID */
@@ -2853,7 +2877,7 @@ static unsigned dissect_icmpv6_nd_opt(tvbuff_t *tvb, unsigned offset, packet_inf
                 }
                 /* Update the 6LoWPAN dissectors with new context information. */
                 hints = (ieee802154_hints_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_ieee802154, 0);
-                if ((opt_len <= 24) && hints) {
+                if ((opt_len <= 24) && hints && !PINFO_FD_VISITED(pinfo)) {
                     lowpan_context_insert(context_id, hints->src_pan, context_len, &context_prefix, pinfo->num);
                 }
             }
@@ -2957,6 +2981,33 @@ static unsigned dissect_icmpv6_nd_opt(tvbuff_t *tvb, unsigned offset, packet_inf
                         break;
                 }
                 opt_offset += 12;
+            }
+            break;
+            case ND_OPT_RESOURCE_DIR_ADDRESS: /* Resource Directory Address Option (41) */
+            {
+                uint32_t lifetime;
+
+                /* RFC 9176: Length is always 3 (24 bytes) */
+                if (opt_len != 24) {
+                    expert_add_info(pinfo, ti_opt_len, &ei_icmpv6_invalid_option_length);
+                    break;
+                }
+
+                /* Reserved */
+                proto_tree_add_item(icmp6opt_tree, hf_icmpv6_opt_reserved, tvb, opt_offset, 2, ENC_NA);
+                opt_offset += 2;
+
+                /* Valid Lifetime */
+                ti_opt = proto_tree_add_item_ret_uint(icmp6opt_tree, hf_icmpv6_opt_rdao_lifetime, tvb, opt_offset, 4, ENC_BIG_ENDIAN, &lifetime);
+                if (lifetime != 0) {
+                    proto_item_append_text(ti_opt, " (%s)", unsigned_time_secs_to_str(pinfo->pool, lifetime));
+                }
+                opt_offset += 4;
+
+                /* RD Address */
+                proto_tree_add_item(icmp6opt_tree, hf_icmpv6_opt_rdao_address, tvb, opt_offset, 16, ENC_NA);
+                proto_item_append_text(ti, " %s", tvb_ip6_to_str(pinfo->pool, tvb, opt_offset));
+                opt_offset += 16;
             }
             break;
             case ND_OPT_ENCRYPTED_DNS: /* Encrypted DNS Option (144) */
@@ -3144,7 +3195,7 @@ dissect_icmpv6_rpl_opt(tvbuff_t *tvb, int offset, packet_info *pinfo, proto_tree
                 /* N.B. keeping this as a signed value to detect potential underflow. */
                 int metric_len;
 
-                while (opt_offset < offset + opt_len) {
+                while (opt_offset < offset + 2 + opt_len) {
                     static int * const rpl_metric_flags[] = {
                         &hf_icmpv6_rpl_opt_metric_reserved,
                         &hf_icmpv6_rpl_opt_metric_flag_p,
@@ -3324,8 +3375,7 @@ dissect_icmpv6_rpl_opt(tvbuff_t *tvb, int offset, packet_info *pinfo, proto_tree
                 };
 
                 /* Prefix length */
-                prefix_len = tvb_get_uint8(tvb, opt_offset);
-                proto_tree_add_item(icmp6opt_tree, hf_icmpv6_rpl_opt_route_prefix_length, tvb, opt_offset, 1, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint8(icmp6opt_tree, hf_icmpv6_rpl_opt_route_prefix_length, tvb, opt_offset, 1, ENC_BIG_ENDIAN, &prefix_len);
                 opt_offset +=1;
 
                 /* Flags */
@@ -3427,8 +3477,7 @@ dissect_icmpv6_rpl_opt(tvbuff_t *tvb, int offset, packet_info *pinfo, proto_tree
                 opt_offset += 1;
 
                 /* Prefix length */
-                prefix_len = tvb_get_uint8(tvb, opt_offset);
-                proto_tree_add_item(icmp6opt_tree, hf_icmpv6_rpl_opt_target_prefix_length, tvb, opt_offset, 1, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint8(icmp6opt_tree, hf_icmpv6_rpl_opt_target_prefix_length, tvb, opt_offset, 1, ENC_BIG_ENDIAN, &prefix_len);
                 opt_offset += 1;
 
                 /* Target Prefix */
@@ -3587,6 +3636,11 @@ dissect_icmpv6_rpl_opt(tvbuff_t *tvb, int offset, packet_info *pinfo, proto_tree
                 uint8_t flags = 0, compr = 0, addr_len = 0, lt_mr_nh = 0;
                 uint8_t addr[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 
+                if (opt_len < 18) {
+                    /* Too short for the fixed part; reported as unknown data below */
+                    break;
+                }
+
                 /* Flags */
                 ti_opt = proto_tree_add_item(icmp6opt_tree, hf_icmpv6_rpl_opt_route_discovery_flag, tvb, opt_offset, 1, ENC_NA);
                 flag_tree = proto_item_add_subtree(ti_opt, ett_icmpv6_rpl_route_discovery_flag);
@@ -3736,7 +3790,7 @@ dissect_rpl_control(tvbuff_t *tvb, int rpl_offset, packet_info *pinfo _U_, proto
         /* KIM & LVL */
         proto_tree_add_bitmask(icmp6_tree, tvb, rpl_offset, hf_icmpv6_rpl_secure_flag,
                             ett_icmpv6_flag_secure, rpl_secure_flags2, ENC_BIG_ENDIAN);
-        kim = tvb_get_uint8(tvb, rpl_offset) & RPL_SECURE_KIM >> 6;
+        kim = (tvb_get_uint8(tvb, rpl_offset) & RPL_SECURE_KIM) >> 6;
         lvl = tvb_get_uint8(tvb, rpl_offset) & RPL_SECURE_LVL;
         rpl_offset += 1;
 
@@ -4487,7 +4541,7 @@ dissect_mpl_control(tvbuff_t *tvb, int offset, packet_info *pinfo, proto_tree *t
     const int length_of_fixed_part = 2;
     int body_offset = offset;
     uint8_t min_seqno, bm_len, s;
-    int remaining, id_len = 0;
+    int remaining, id_len;
     uint16_t seed_info_index = 0;
     char *seed_id = NULL;
     int i, j;
@@ -4507,8 +4561,7 @@ dissect_mpl_control(tvbuff_t *tvb, int offset, packet_info *pinfo, proto_tree *t
         seed_info_tree = proto_tree_add_subtree_format(tree, tvb, body_offset, length_of_fixed_part, ett_icmpv6_mpl_seed_info, NULL,
                                                        "MPL Seed Info: [%u]", seed_info_index);
 
-        min_seqno = tvb_get_uint8(tvb, body_offset);
-        proto_tree_add_item(seed_info_tree, hf_icmpv6_mpl_seed_info_min_sequence, tvb, body_offset, 1, ENC_BIG_ENDIAN);
+        proto_tree_add_item_ret_uint8(seed_info_tree, hf_icmpv6_mpl_seed_info_min_sequence, tvb, body_offset, 1, ENC_BIG_ENDIAN, &min_seqno);
         body_offset++;
 
         bm_len = tvb_get_uint8(tvb, body_offset) >> 2;
@@ -4525,7 +4578,7 @@ dissect_mpl_control(tvbuff_t *tvb, int offset, packet_info *pinfo, proto_tree *t
             expert_add_info_format(pinfo, ti, &ei_icmpv6_unknown_data,
                                    "Remaining data, %u bytes, is too short for Seed ID of %u bytes",
                                    remaining - length_of_fixed_part, id_len);
-            return remaining - length_of_fixed_part;
+            return body_offset + remaining - length_of_fixed_part;
         }
         switch (s) {
             case 0:
@@ -4554,7 +4607,7 @@ dissect_mpl_control(tvbuff_t *tvb, int offset, packet_info *pinfo, proto_tree *t
             expert_add_info_format(pinfo, ti, &ei_icmpv6_unknown_data,
                                    "Remaining data, %u bytes, is too short for Buffered Messages of %u bytes",
                                    remaining - length_of_fixed_part - id_len, bm_len);
-            return body_offset - length_of_fixed_part - id_len;
+            return body_offset + remaining - length_of_fixed_part - id_len;
         }
 
         if (bm_len > 0) {
@@ -4577,7 +4630,7 @@ dissect_mpl_control(tvbuff_t *tvb, int offset, packet_info *pinfo, proto_tree *t
 
     if (remaining != 0) {
         /* Invalid length; there is remaining data after dissecting MPL Control Message */
-        ti = proto_tree_add_item(tree, hf_icmpv6_unknown_data, tvb, body_offset, body_offset - offset, ENC_NA);
+        ti = proto_tree_add_item(tree, hf_icmpv6_unknown_data, tvb, body_offset, remaining, ENC_NA);
         expert_add_info_format(pinfo, ti, &ei_icmpv6_unknown_data,
                                "%u bytes data is left after dissecting MPL Control Message", remaining);
     }
@@ -4592,11 +4645,30 @@ capture_icmpv6(const unsigned char *pd _U_, int offset _U_, int len _U_, capture
     return true;
 }
 
+static bool
+icmpv6_hlim_must_be_255(uint8_t icmp6_type)
+{
+    switch (icmp6_type) {
+        case ICMP6_ND_ROUTER_SOLICIT:
+        case ICMP6_ND_ROUTER_ADVERT:
+        case ICMP6_ND_NEIGHBOR_SOLICIT:
+        case ICMP6_ND_NEIGHBOR_ADVERT:
+        case ICMP6_ND_REDIRECT:
+        case ICMP6_IND_SOLICIT:
+        case ICMP6_IND_ADVERT:
+        case ICMP6_CERT_PATH_SOL:
+        case ICMP6_CERT_PATH_AD:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static int
 dissect_icmpv6(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
 {
     proto_tree         *icmp6_tree = NULL;
-    proto_item         *ti         = NULL, *checksum_item = NULL, *code_item = NULL;
+    proto_item         *ti         = NULL, *type_ti = NULL, *checksum_item = NULL, *code_item = NULL;
     const char         *code_name  = NULL;
     unsigned            length     = 0, reported_length;
     vec_t               cksum_vec[4];
@@ -4619,6 +4691,7 @@ dissect_icmpv6(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
 
         /* Type */
         ti = proto_tree_add_item(icmp6_tree, hf_icmpv6_type, tvb, offset, 1, ENC_BIG_ENDIAN);
+        type_ti = ti;
     }
     icmp6_type = tvb_get_uint8(tvb, offset);
     if (!(icmp6_type & 0x80)) {
@@ -4714,8 +4787,12 @@ dissect_icmpv6(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
          */
 
         /* Set up the fields of the pseudo-header. */
-        SET_CKSUM_VEC_PTR(cksum_vec[0], (const uint8_t *)pinfo->src.data, pinfo->src.len);
-        SET_CKSUM_VEC_PTR(cksum_vec[1], (const uint8_t *)pinfo->dst.data, pinfo->dst.len);
+        /* Use the network layer addresses: an ILNP header rewrites
+         * pinfo->src and pinfo->dst with the 64-bit NIDs. */
+        const address *cksum_src = (pinfo->net_src.type == AT_IPv6) ? &pinfo->net_src : &pinfo->src;
+        const address *cksum_dst = (pinfo->net_dst.type == AT_IPv6) ? &pinfo->net_dst : &pinfo->dst;
+        SET_CKSUM_VEC_PTR(cksum_vec[0], (const uint8_t *)cksum_src->data, cksum_src->len);
+        SET_CKSUM_VEC_PTR(cksum_vec[1], (const uint8_t *)cksum_dst->data, cksum_dst->len);
         phdr[0] = g_htonl(reported_length);
         phdr[1] = g_htonl(IP_PROTO_IPV6_ICMP);
         SET_CKSUM_VEC_PTR(cksum_vec[2], (const uint8_t *)&phdr, 8);
@@ -4818,13 +4895,15 @@ dissect_icmpv6(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
 
     if (1) { /* There are expert infos buried in here so always execute */
         /* decode... */
-        /* FIXME: The following messages MUST have a TTL^WHop-Limit of 255:
-                133-137, 141-142, 148-149. Detect this and add expert items. */
+        if (iph != NULL && icmpv6_hlim_must_be_255(icmp6_type) && iph->ip6_hop != 255) {
+            expert_add_info_format(pinfo, type_ti != NULL ? type_ti : ti, &ei_icmpv6_nd_hlim_invalid,
+                                   "IPv6 Hop Limit must be 255 for this ICMPv6 message (found %u)", iph->ip6_hop);
+        }
         switch (icmp6_type) {
             case ICMP6_DST_UNREACH: /* Destination Unreachable (1) */
             case ICMP6_TIME_EXCEEDED: /* Time Exceeded (3) */
             {
-                char orig_datagram_length = tvb_get_uint8(tvb, offset);
+                uint8_t orig_datagram_length = tvb_get_uint8(tvb, offset);
                 if (orig_datagram_length) {
                   /* RFC 4884 Original datagram length */
                   proto_tree_add_item(icmp6_tree, hf_icmpv6_length, tvb, offset, 1, ENC_NA);
@@ -5389,6 +5468,14 @@ dissect_icmpv6(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
                 proto_tree_add_item(icmp6_tree, hf_icmpv6_ext_echo_rsp_ipv6, tvb, offset, 1,
                                     ENC_BIG_ENDIAN);
                 offset += 1;
+
+                /* RFC 8335: an Extended Echo Reply longer than the fixed
+                 * header carries an ICMP extension structure (Interface
+                 * Identification Object), same as the Extended Echo Request. */
+                if (tvb_reported_length_remaining(tvb, offset) > 0) {
+                    tvbuff_t * extension_tvb = tvb_new_subset_remaining(tvb, offset);
+                    offset += call_dissector(icmp_extension_handle, extension_tvb, pinfo, icmp6_tree);
+                }
                 break;
             }
 
@@ -5801,6 +5888,12 @@ proto_register_icmpv6(void)
         { &hf_icmpv6_opt_rdnss,
           { "Recursive DNS Servers", "icmpv6.opt.rdnss", FT_IPv6, BASE_NONE, NULL, 0x0,
             NULL, HFILL }},
+        { &hf_icmpv6_opt_rdao_lifetime,
+          { "Valid Lifetime", "icmpv6.opt.rdao.lifetime", FT_UINT32, BASE_DEC|BASE_SPECIAL_VALS, VALS(rdao_lifetime_vals), 0x0,
+            "Time in seconds that the RD address is valid", HFILL }},
+        { &hf_icmpv6_opt_rdao_address,
+          { "RD Address", "icmpv6.opt.rdao.address", FT_IPv6, BASE_NONE, NULL, 0x0,
+            "IPv6 address of the Resource Directory", HFILL }},
         { &hf_icmpv6_opt_efo,
           { "Flags Expansion Option", "icmpv6.opt.efo", FT_UINT48, BASE_HEX, NULL, 0x0,
             NULL, HFILL }},
@@ -7029,12 +7122,14 @@ proto_register_icmpv6(void)
         { &ei_icmpv6_rr_pco_mp_matchlen, { "icmpv6.rr.pco.mp.matchlen.gt128", PI_PROTOCOL, PI_WARN, "MatchLen is greater than 128", EXPFILL }},
         { &ei_icmpv6_rr_pco_mp_matchedlen, { "icmpv6.rr.pco.mp.matchedlen.gt128", PI_PROTOCOL, PI_WARN, "MatchedLen is greater than 128", EXPFILL }},
         { &ei_icmpv6_checksum, { "icmpv6.checksum_bad.expert", PI_CHECKSUM, PI_WARN, "Bad checksum", EXPFILL }},
+        { &ei_icmpv6_nested_error, { "icmpv6.nested_error", PI_MALFORMED, PI_WARN, "ICMPv6 error message nested inside an ICMPv6 error message", EXPFILL }},
         { &ei_icmpv6_resp_not_found, { "icmpv6.resp_not_found", PI_SEQUENCE, PI_WARN, "Response not found", EXPFILL }},
         { &ei_icmpv6_rpl_unknown_metric, { "icmpv6.rpl.unknown.metric", PI_UNDECODED, PI_NOTE, "Unknown RPL metric/constraint type", EXPFILL }},
         { &ei_icmpv6_rpl_p2p_hop_by_hop, { "icmpv6.rpl.p2p.hop_by_hop", PI_PROTOCOL, PI_WARN, "Reply MUST be set to one in order to establish a Hop-by-Hop Route", EXPFILL }},
         { &ei_icmpv6_rpl_p2p_num_of_routes, { "icmpv6.rpl.p2p.num_of_routes", PI_PROTOCOL, PI_WARN, "This field MUST be set to zero when Hop-by-Hop Routes are being discovered", EXPFILL }},
         { &ei_icmpv6_rpl_p2p_dro_rdo_zero, { "icmpv6.rpl.p2p.dro.rdo.zero", PI_PROTOCOL, PI_WARN, "This field MUST be set to zero when the P2P-RDO is included in a P2P-DRO", EXPFILL }},
         { &ei_icmpv6_rpl_p2p_dro_zero, { "icmpv6.rpl.p2p.dro.zero", PI_PROTOCOL, PI_WARN, "This field MUST be set to zero", EXPFILL }},
+        { &ei_icmpv6_nd_hlim_invalid, { "icmpv6.nd.hlim.invalid", PI_PROTOCOL, PI_WARN, "IPv6 Hop Limit must be 255", EXPFILL }},
     };
 
     expert_module_t* expert_icmpv6;

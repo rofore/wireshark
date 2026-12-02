@@ -155,7 +155,9 @@ dfw_append_read_tree(dfwork_t *dfw, header_field_info *hfinfo,
 	/* Keep track of which registers
 	 * were used for which hfinfo's so that we
 	 * can re-use registers. */
-	/* Re-use only if we are not using a range (layer filter). */
+	/* Re-use only if we are not using a range (layer filter).
+	 * We could try to key on the range value as well in the hash table;
+	 * it's not clear if that optimization is worth the trouble. */
 	loaded_key = g_hash_table_lookup(loaded_fields, hfinfo);
 	if (loaded_key != NULL) {
 		if (range == NULL) {
@@ -173,9 +175,14 @@ dfw_append_read_tree(dfwork_t *dfw, header_field_info *hfinfo,
 	}
 	else {
 		reg = dfw->next_register++;
-		g_hash_table_insert(loaded_fields,
-			hfinfo, GINT_TO_POINTER(reg + 1));
+		if (range == NULL) {
+			g_hash_table_insert(loaded_fields,
+				hfinfo, GINT_TO_POINTER(reg + 1));
+		}
 
+		/* It might not truly be a new hfinfo - we might have added it
+		 * as a different raw/vs/range variant, but it's no harm to
+		 * re-add it to the hashtable below. */
 		added_new_hfinfo = true;
 	}
 
@@ -524,6 +531,7 @@ gen_arithmetic(dfwork_t *dfw, stnode_t *st_arg, GSList **jumps_ptr)
 		case STNODE_OP_NOT:
 		case STNODE_OP_AND:
 		case STNODE_OP_OR:
+		case STNODE_OP_XOR:
 		case STNODE_OP_ALL_EQ:
 		case STNODE_OP_ANY_EQ:
 		case STNODE_OP_ALL_NE:
@@ -713,6 +721,7 @@ gen_test(dfwork_t *dfw, stnode_t *st_node)
 	stnode_t	*st_arg1, *st_arg2;
 	dfvm_insn_t	*insn;
 	dfvm_value_t	*jmp;
+	dfvm_value_t	*slot;
 
 
 	sttype_oper_get(st_node, &st_op, &st_arg1, &st_arg2);
@@ -747,6 +756,23 @@ gen_test(dfwork_t *dfw, stnode_t *st_node)
 
 			gencode(dfw, st_arg2);
 			jmp->value.numeric = dfw->next_insn_id;
+			break;
+
+		case STNODE_OP_XOR:
+			/* Both operands must be evaluated, so we can't short
+			 * circuit with jumps; save the result of the first,
+			 * and combine it with the result of the second. (Each
+			 * operand's code jumps only within itself.) */
+			slot = dfvm_value_new_uint(dfw->next_saved_accum++);
+			gencode(dfw, st_arg1);
+			insn = dfvm_insn_new(DFVM_SAVE_ACCUM);
+			insn->arg1 = dfvm_value_ref(slot);
+			dfw_append_insn(dfw, insn);
+
+			gencode(dfw, st_arg2);
+			insn = dfvm_insn_new(DFVM_XOR_SAVED);
+			insn->arg1 = dfvm_value_ref(slot);
+			dfw_append_insn(dfw, insn);
 			break;
 
 		case STNODE_OP_ALL_EQ:

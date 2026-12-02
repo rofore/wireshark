@@ -44,7 +44,7 @@ static dissector_handle_t docsis_handle;
 static dissector_handle_t mpeg_pes_handle;
 static dissector_handle_t mpeg_sect_handle;
 
-static heur_dissector_list_t heur_subdissector_list;
+//static heur_dissector_list_t heur_subdissector_list;
 
 static int exported_pdu_tap;
 static int mp2t_follow_tap;
@@ -163,6 +163,11 @@ static int hf_mp2t_pointer;
  */
 #define MP2T_PROTO_DATA_STREAM 1
 #define MP2T_PROTO_DATA_PID 2
+/* Per frame (this pass only): number of PES calls made so far */
+#define MP2T_PROTO_DATA_PES_COUNT 3
+/* Per frame, file scope: the stream info resolved for the Nth PES call
+ * is stored under MP2T_PROTO_DATA_PES_BASE + N. */
+#define MP2T_PROTO_DATA_PES_BASE 0x10000
 
 static const value_string mp2t_sync_byte_vals[] = {
     { MP2T_SYNC_BYTE, "Correct" },
@@ -373,6 +378,7 @@ typedef struct pid_analysis_data {
     int8_t                   cc_prev;      /* Previous CC number */
     enum pid_payload_type    pload_type;
     wmem_tree_t             *stream_types;
+    wmem_tree_t             *registration_ids;
 
     /* Fragments information used for first pass */
     bool                     fragmentation;
@@ -467,6 +473,7 @@ get_pid_analysis(mp2t_analysis_data_t *mp2t_data, uint32_t pid)
         pid_data->cc_prev = -1;
         pid_data->pid     = pid;
         pid_data->stream_types = wmem_tree_new(wmem_file_scope());
+        pid_data->registration_ids = wmem_tree_new(wmem_file_scope());
         pid_data->frag_id = (pid << (32 - 13)) | 0x1;
 
         wmem_tree_insert32(mp2t_data->pid_table, pid, (void *)pid_data);
@@ -622,6 +629,10 @@ mp2t_add_stream_type(packet_info *pinfo, uint32_t pid, uint32_t stream_type)
 {
     mp2t_stream_key *stream;
 
+    if (PINFO_FD_VISITED(pinfo)) {
+        return;
+    }
+
     stream = (mp2t_stream_key *)p_get_proto_data(pinfo->pool, pinfo, proto_mp2t, MP2T_PROTO_DATA_STREAM);
     if (!stream) {
         return;
@@ -637,6 +648,30 @@ mp2t_add_stream_type(packet_info *pinfo, uint32_t pid, uint32_t stream_type)
     wmem_tree_insert32(pid_data->stream_types, pinfo->num, GUINT_TO_POINTER(stream_type));
 }
 
+void
+mp2t_add_registration_id(packet_info *pinfo, uint32_t pid, uint32_t registration_id)
+{
+    mp2t_stream_key *stream;
+    uint32_t *stored_id;
+
+    if (PINFO_FD_VISITED(pinfo)) {
+        return;
+    }
+
+    stream = (mp2t_stream_key *)p_get_proto_data(pinfo->pool, pinfo,
+            proto_mp2t, MP2T_PROTO_DATA_STREAM);
+    if (!stream) {
+        return;
+    }
+
+    mp2t_analysis_data_t *mp2t_data = get_mp2t_conversation_data(stream);
+    pid_analysis_data_t *pid_data = get_pid_analysis(mp2t_data, pid);
+
+    stored_id = wmem_new(wmem_file_scope(), uint32_t);
+    *stored_id = registration_id;
+    wmem_tree_insert32(pid_data->registration_ids, pinfo->num, stored_id);
+}
+
 static void
 mp2t_dissect_packet(tvbuff_t *tvb, const pid_analysis_data_t *pid_analysis,
             packet_info *pinfo, proto_tree *tree)
@@ -650,8 +685,44 @@ mp2t_dissect_packet(tvbuff_t *tvb, const pid_analysis_data_t *pid_analysis,
             call_dissector(docsis_handle, tvb, pinfo, tree);
             break;
         case pid_pload_pes:
-            call_dissector_with_data(mpeg_pes_handle, tvb, pinfo, tree, wmem_tree_lookup32_le(pid_analysis->stream_types, pinfo->num));
+        {
+            mpeg_pes_stream_info_t stream_info = { 0, 0 };
+            mpeg_pes_stream_info_t *saved_info;
+            unsigned call_num = GPOINTER_TO_UINT(p_get_proto_data(pinfo->pool,
+                        pinfo, proto_mp2t, MP2T_PROTO_DATA_PES_COUNT));
+
+            p_remove_proto_data(pinfo->pool, pinfo, proto_mp2t, MP2T_PROTO_DATA_PES_COUNT);
+            p_add_proto_data(pinfo->pool, pinfo, proto_mp2t,
+                    MP2T_PROTO_DATA_PES_COUNT, GUINT_TO_POINTER(call_num + 1));
+
+            /* The PMT and its PES can be in the same frame, so the lookup
+             * depends on what has been seen so far. Resolve it on the
+             * first pass and reuse the result on later passes. */
+            saved_info = (mpeg_pes_stream_info_t *)p_get_proto_data(wmem_file_scope(),
+                    pinfo, proto_mp2t, MP2T_PROTO_DATA_PES_BASE + call_num);
+            if (saved_info != NULL) {
+                stream_info = *saved_info;
+            } else {
+                uint32_t *registration_id;
+
+                stream_info.stream_type = (uint8_t)GPOINTER_TO_UINT(
+                    wmem_tree_lookup32_le(pid_analysis->stream_types, pinfo->num));
+                registration_id = (uint32_t *)wmem_tree_lookup32_le(
+                    pid_analysis->registration_ids, pinfo->num);
+                if (registration_id != NULL) {
+                    stream_info.registration_id = *registration_id;
+                }
+                if (!PINFO_FD_VISITED(pinfo)) {
+                    saved_info = wmem_new(wmem_file_scope(), mpeg_pes_stream_info_t);
+                    *saved_info = stream_info;
+                    p_add_proto_data(wmem_file_scope(), pinfo, proto_mp2t,
+                            MP2T_PROTO_DATA_PES_BASE + call_num, saved_info);
+                }
+            }
+
+            call_dissector_with_data(mpeg_pes_handle, tvb, pinfo, tree, &stream_info);
             break;
+        }
         case pid_pload_sect:
             call_dissector(mpeg_sect_handle, tvb, pinfo, tree);
             break;
@@ -819,6 +890,7 @@ mp2t_fragment_handle(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
          * ID and store the packet analysis data, which happens after this
          * back in the calling function.)
          */
+        unsigned saved_depth = pinfo->dissection_depth;
         TRY {
             mp2t_dissect_packet(new_tvb, pid_analysis, pinfo, tree);
         }
@@ -826,6 +898,9 @@ mp2t_fragment_handle(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
             show_exception(tvb, pinfo, tree, EXCEPT_CODE, GET_MESSAGE);
 
             pinfo->current_proto = save_proto;
+            /* A subdissector that was cut short by the exception did
+             * not restore the depth it had incremented. */
+            pinfo->dissection_depth = saved_depth;
         }
         ENDTRY;
     } else {
@@ -1576,6 +1651,7 @@ dissect_mp2t( tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U
     mp2t_stream_key      *stream;
     mp2t_analysis_data_t *mp2t_data;
     const char           *saved_proto;
+    unsigned              saved_depth;
 
     conv = find_or_create_conversation(pinfo);
     stream = wmem_new(pinfo->pool, mp2t_stream_key);
@@ -1612,6 +1688,7 @@ dissect_mp2t( tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U
          * data.
          */
         saved_proto = pinfo->current_proto;
+        saved_depth = pinfo->dissection_depth;
         export_pdu(tvb_new_subset_length(tvb, offset, MP2T_PACKET_SIZE), pinfo);
         TRY {
             mp2t_data = get_mp2t_conversation_data(stream);
@@ -1626,6 +1703,7 @@ dissect_mp2t( tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U
              * shows the protocol for which dissection failed.
              */
             pinfo->current_proto = saved_proto;
+            pinfo->dissection_depth = saved_depth;
         }
         ENDTRY;
     }
@@ -1945,7 +2023,7 @@ proto_register_mp2t(void)
     expert_mp2t = expert_register_protocol(proto_mp2t);
     expert_register_field_array(expert_mp2t, ei, array_length(ei));
 
-    heur_subdissector_list = register_heur_dissector_list_with_description("mp2t.pid", "Unused", proto_mp2t);
+    /* heur_subdissector_list = */ register_heur_dissector_list_with_description("mp2t.pid", "Unused", proto_mp2t);
     /* Register init of processing of fragmented DEPI packets */
     reassembly_table_register(&mp2t_reassembly_table,
         &mp2t_reassembly_table_functions);

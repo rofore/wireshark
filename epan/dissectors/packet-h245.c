@@ -34,6 +34,7 @@
 #include <epan/oids.h>
 #include <epan/asn1.h>
 #include <epan/proto_data.h>
+#include <epan/expert.h>
 #include <epan/tap.h>
 #include <wsutil/pint.h>
 #include <wsutil/array.h>
@@ -63,9 +64,13 @@ static void init_h245_packet_info(h245_packet_info *pi);
 static int hf_h245_pdu_type;
 static int hf_h245Manufacturer;
 static int hf_h245_subMessageIdentifier_standard;
-static int h245_tap;
+//static int h245_tap;
 static int h245dg_tap;
 static int hf_h245_debug_dissector_try_string;
+
+/* How deeply a returned function may be nested in other returned functions. */
+#define H245_MAX_RETURNED_FUNCTION_NESTING 4
+static expert_field ei_h245_returned_function_too_deep;
 
 static h245_packet_info *h245_pi=NULL;
 
@@ -344,6 +349,21 @@ static bool fast_start;
 static olc_info_t *upcoming_olc;
 static channel_info_t *upcoming_channel;
 
+/* Called when an exception unwinds out of an OpenLogicalChannel(Ack), so
+ * that no pointer into freed packet memory is left behind. */
+static h223_lc_params      *h223_lc_params_temp;
+static h223_lc_params      *h223_fw_lc_params;
+static h223_lc_params      *h223_rev_lc_params;
+
+static void h245_reset_upcoming(void *dummy _U_)
+{
+  upcoming_olc = NULL;
+  upcoming_channel = NULL;
+  h223_lc_params_temp = NULL;
+  h223_fw_lc_params = NULL;
+  h223_rev_lc_params = NULL;
+}
+
 /* NonStandardParameter */
 static const char *nsiOID;
 static uint32_t h221NonStandard;
@@ -393,9 +413,6 @@ static dissector_handle_t   h245_lc_dissector;
 static uint16_t             h245_lc_temp;
 static uint16_t             h223_fw_lc_num;
 static uint16_t             h223_rev_lc_num;
-static h223_lc_params      *h223_lc_params_temp;
-static h223_lc_params      *h223_fw_lc_params;
-static h223_lc_params      *h223_rev_lc_params;
 static h223_add_lc_handle_t h223_add_lc_handle;
 
 static void h223_lc_init( void )
@@ -403,6 +420,8 @@ static void h223_lc_init( void )
 	h223_lc_params_temp = NULL;
 	h245_lc_dissector = NULL;
 	h223_fw_lc_num = 0;
+	h223_fw_lc_params = NULL;
+	h223_rev_lc_params = NULL;
 }
 
 void h245_set_h223_add_lc_handle( h223_add_lc_handle_t handle )
@@ -6563,7 +6582,7 @@ dissect_h245_T_subMessageIdentifier(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1
   gefx = gef_ctx_get(actx->private_data);
   if (gefx) {
 	/* If this is a standard generic message use hf_h245_subMessageIdentifier_standard to get
-	 * the value translated and make it fileterable.
+	 * the value translated and make it filterable.
 	 */
     if (strcmp("GenericMessage/0.0.8.239.2", gefx->key) == 0) {
       hf_index = hf_h245_subMessageIdentifier_standard;
@@ -6577,7 +6596,7 @@ dissect_h245_T_subMessageIdentifier(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1
     gefx->subid = wmem_strdup_printf(actx->pinfo->pool, "%u", subMessageIdentifier);
     gef_ctx_update_key(actx->pinfo->pool, gef_ctx_get(actx->private_data));
   }
-  if (hf_index == hf_h245_subMessageIdentifier_standard)
+  if (h245_pi && hf_index == hf_h245_subMessageIdentifier_standard)
   {
     col_append_str(actx->pinfo->cinfo, COL_INFO, val_to_str_const(subMessageIdentifier, h245_h239subMessageIdentifier_vals, "<unknown>") );
     snprintf(h245_pi->frame_label, 50, "%s", val_to_str_const(subMessageIdentifier, h245_h239subMessageIdentifier_vals, "<unknown>"));
@@ -7681,7 +7700,7 @@ dissect_h245_H223LogicalChannelParameters(tvbuff_t *tvb _U_, uint32_t offset _U_
 
 static unsigned
 dissect_h245_OLC_fw_h223_params(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
-  h223_fw_lc_params = wmem_new(wmem_file_scope(), h223_lc_params);
+  h223_fw_lc_params = wmem_new(actx->pinfo->fd->visited ? actx->pinfo->pool : wmem_file_scope(), h223_lc_params);
   h223_fw_lc_params->al_type = al_nonStandard;
   h223_fw_lc_params->al_params = NULL;
   h223_fw_lc_params->segmentable = 0;
@@ -8331,7 +8350,7 @@ dissect_h245_T_forwardLogicalChannelParameters(tvbuff_t *tvb _U_, uint32_t offse
 
 static unsigned
 dissect_h245_OLC_rev_h223_params(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
-  h223_rev_lc_params = wmem_new(wmem_file_scope(), h223_lc_params);
+  h223_rev_lc_params = wmem_new(actx->pinfo->fd->visited ? actx->pinfo->pool : wmem_file_scope(), h223_lc_params);
   h223_rev_lc_params->al_type = al_nonStandard;
   h223_rev_lc_params->al_params = NULL;
   h223_rev_lc_params->segmentable = 0;
@@ -8590,12 +8609,16 @@ dissect_h245_OpenLogicalChannel(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx
 
   h223_fw_lc_num = 0;
   h223_lc_params_temp = NULL;
+  h223_fw_lc_params = NULL;
+  h223_rev_lc_params = NULL;
 
+  CLEANUP_PUSH(h245_reset_upcoming, NULL);
   offset = dissect_per_sequence(tvb, offset, actx, tree, hf_index,
                                    ett_h245_OpenLogicalChannel, OpenLogicalChannel_sequence);
 
+  CLEANUP_POP;
 
-  if(h223_fw_lc_num != 0 && h223_fw_lc_params) {
+  if(h223_fw_lc_num != 0 && h223_fw_lc_params && !actx->pinfo->fd->visited) {
 	h223_pending_olc *pending = wmem_new(wmem_file_scope(), h223_pending_olc);
 	pending->fw_channel_params = h223_fw_lc_params;
 	pending->rev_channel_params = h223_rev_lc_params;
@@ -8614,6 +8637,12 @@ dissect_h245_OpenLogicalChannel(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx
     }
   }
   upcoming_olc = NULL;
+
+  /* Don't leave the parameters behind for a later H223LogicalChannelParameters
+   * dissected outside of an OpenLogicalChannel (e.g. from SDP). */
+  h223_lc_params_temp = NULL;
+  h223_fw_lc_params = NULL;
+  h223_rev_lc_params = NULL;
 
   if (h245_pi != NULL)
     h245_pi->msg_type = H245_OpenLogChn;
@@ -8860,7 +8889,8 @@ dissect_h245_MultiplexElement(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx_t
   // MultiplexElement -> MultiplexElement/type -> MultiplexElement/type/subElementList -> MultiplexElement
   increment_dissection_depth_by_n(actx->pinfo, 3);
   /*MultiplexElement*/
-  h223_mux_element* me = wmem_new(wmem_file_scope(), h223_mux_element);
+  /* The element is only kept by the first pass (see MultiplexEntryDescriptor) */
+  h223_mux_element* me = wmem_new(actx->pinfo->fd->visited ? actx->pinfo->pool : wmem_file_scope(), h223_mux_element);
   h223_me->next = me;
   h223_me = me;
   h223_me->next = NULL;
@@ -8908,7 +8938,7 @@ dissect_h245_MultiplexEntryDescriptor(tvbuff_t *tvb _U_, uint32_t offset _U_, as
   offset = dissect_per_sequence(tvb, offset, actx, tree, hf_index,
                                    ett_h245_MultiplexEntryDescriptor, MultiplexEntryDescriptor_sequence);
 
-  if(h223_set_mc_handle)
+  if(h223_set_mc_handle && !actx->pinfo->fd->visited)
     (*h223_set_mc_handle)(actx->pinfo, h223_mc, h223_me);
  /* stuff */
 
@@ -10899,9 +10929,11 @@ dissect_h245_OpenLogicalChannelAck(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_
   h223_fw_lc_num = 0;
   h223_rev_lc_num = 0;
 
+  CLEANUP_PUSH(h245_reset_upcoming, NULL);
   offset = dissect_per_sequence(tvb, offset, actx, tree, hf_index,
                                    ett_h245_OpenLogicalChannelAck, OpenLogicalChannelAck_sequence);
 
+  CLEANUP_POP;
 
   temp = h223_fw_lc_num;
   p2p_dir = actx->pinfo->p2p_dir;
@@ -10911,12 +10943,12 @@ dissect_h245_OpenLogicalChannelAck(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_
   else
 	actx->pinfo->p2p_dir = P2P_DIR_SENT;
   pend = (h223_pending_olc *)wmem_map_lookup( h223_pending_olc_reqs[actx->pinfo->p2p_dir], GINT_TO_POINTER(temp) );
-  if (pend) {
-	DISSECTOR_ASSERT( ( h223_rev_lc_num &&  pend->rev_channel_params)
-				   || (!h223_rev_lc_num && !pend->rev_channel_params) );
+  if (pend && !actx->pinfo->fd->visited) {
+	/* The ack and the request come from the packets; add the reverse
+	 * channel only when both of them have one. */
 	if(h223_add_lc_handle) {
 	  (*h223_add_lc_handle)( actx->pinfo, h223_fw_lc_num, pend->fw_channel_params);
-	  if(h223_rev_lc_num)
+	  if(h223_rev_lc_num && pend->rev_channel_params)
 		(*h223_add_lc_handle)( actx->pinfo, h223_rev_lc_num, pend->rev_channel_params);
 	}
   } else {
@@ -14044,6 +14076,7 @@ dissect_h245_T_returnedFunction(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx
   proto_item *item;
   proto_tree *subtree;
   h245_packet_info *saved_h245_pi;
+  unsigned nesting;
 
   offset = dissect_per_octet_string(tvb, offset, actx, tree, hf_index,
                                        NO_BOUND, NO_BOUND, false, &next_tvb);
@@ -14054,7 +14087,17 @@ dissect_h245_T_returnedFunction(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx
 	h245_pi = NULL;
 	subtree = proto_tree_add_subtree(tree, next_tvb, 0, -1, ett_h245_returnedFunction, &item, "The returned function");
 	proto_item_set_generated(item);
-	dissect_h245_MultimediaSystemControlMessage(next_tvb, 0, actx, subtree, hf_h245_pdu_type);
+	/* The returned function can be a FunctionNotSupported again; bound the nesting. */
+	nesting = p_get_proto_depth(actx->pinfo, proto_h245);
+	if (nesting >= H245_MAX_RETURNED_FUNCTION_NESTING) {
+		expert_add_info(actx->pinfo, item, &ei_h245_returned_function_too_deep);
+	} else {
+		p_set_proto_depth(actx->pinfo, proto_h245, nesting + 1);
+		increment_dissection_depth(actx->pinfo);
+		dissect_h245_MultimediaSystemControlMessage(next_tvb, 0, actx, subtree, hf_h245_pdu_type);
+		decrement_dissection_depth(actx->pinfo);
+		p_set_proto_depth(actx->pinfo, proto_h245, nesting);
+	}
 	h245_pi = saved_h245_pi;
  }
 
@@ -20480,7 +20523,12 @@ void proto_register_h245(void) {
     &ett_h245_FlowControlIndication,
     &ett_h245_MobileMultilinkReconfigurationIndication,
   };
+  static ei_register_info ei[] = {
+    { &ei_h245_returned_function_too_deep, { "h245.returned_function_too_deep", PI_PROTOCOL, PI_WARN,
+      "Returned function nested too deeply", EXPFILL }},
+  };
   module_t *h245_module;
+  expert_module_t *expert_h245;
 
   /* Register protocol */
   proto_h245 = proto_register_protocol("MULTIMEDIA-SYSTEM-CONTROL", "H.245", "h245");
@@ -20492,6 +20540,8 @@ void proto_register_h245(void) {
   /* Register fields and subtrees */
   proto_register_field_array(proto_h245, hf, array_length(hf));
   proto_register_subtree_array(ett, array_length(ett));
+  expert_h245 = expert_register_protocol(proto_h245);
+  expert_register_field_array(expert_h245, ei, array_length(ei));
 
   /* From Ronnie Sahlbergs original H245 dissector */
 
@@ -20517,7 +20567,7 @@ void proto_register_h245(void) {
   gef_name_dissector_table = register_dissector_table("h245.gef.name", "H.245 Generic Extensible Framework Name", proto_h245, FT_STRING, STRING_CASE_SENSITIVE);
   gef_content_dissector_table = register_dissector_table("h245.gef.content", "H.245 Generic Extensible Framework Content", proto_h245, FT_STRING, STRING_CASE_SENSITIVE);
 
-  h245_tap = register_tap("h245");
+  /* h245_tap = */ register_tap("h245");
   h245dg_tap = register_tap("h245dg");
 
   oid_add_from_string("h239ControlCapability","0.0.8.239.1.1");

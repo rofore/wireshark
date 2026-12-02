@@ -22,6 +22,7 @@
 #include <epan/to_str.h>
 #include <epan/conversation.h>
 #include <epan/wmem_scopes.h>
+#include <epan/proto_data.h>
 #include <reassemble.h>
 #include "packet-usb.h"
 
@@ -52,9 +53,6 @@ static int ett_ippusb_attr;
 static int ett_ippusb_member;
 static int ett_ippusb_fragment;
 static int ett_ippusb_fragments;
-
-/* For reassembly */
-static int32_t ippusb_last_pdu = -1;
 
 static int hf_ippusb_fragments;
 static int hf_ippusb_fragment;
@@ -107,7 +105,7 @@ pdu_store(packet_info *pinfo, wmem_tree_t *multisegment_pdus, uint32_t first_fra
 {
     struct ippusb_multisegment_pdu *msp;
 
-    msp = wmem_new(wmem_file_scope(), struct ippusb_multisegment_pdu);
+    msp = wmem_new0(wmem_file_scope(), struct ippusb_multisegment_pdu);
     msp->first_frame = first_frame;
     msp->finished = false;
     msp->reassembled = false;
@@ -120,6 +118,8 @@ pdu_store(packet_info *pinfo, wmem_tree_t *multisegment_pdus, uint32_t first_fra
 
 struct ippusb_analysis {
     wmem_tree_t *multisegment_pdus;
+    /* Frame number of the last segment of the PDU being reassembled, -1 if none */
+    int32_t last_pdu;
 };
 
 static struct ippusb_analysis *
@@ -130,6 +130,7 @@ init_ippusb_conversation_data(void)
     ippusbd = wmem_new0(wmem_file_scope(), struct ippusb_analysis);
 
     ippusbd->multisegment_pdus = wmem_tree_new(wmem_file_scope());
+    ippusbd->last_pdu = -1;
 
     return ippusbd;
 }
@@ -183,7 +184,7 @@ static reassembly_table ippusb_reassembly_table;
 
 /* Main dissector function */
 static int
-dissect_ippusb(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
+dissect_ippusb(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
 {
     proto_tree *ippusb_tree;
     proto_item *ti;
@@ -237,11 +238,11 @@ dissect_ippusb(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
 
         proto_tree_add_item(tree, proto_ippusb, tvb, offset, -1, ENC_NA);
 
-        if (ippusb_last_pdu >= 0 && !pinfo->fd->visited) {
-            ippusb_last_pdu = -1;
+        if (ippusbd->last_pdu >= 0 && !pinfo->fd->visited) {
+            ippusbd->last_pdu = -1;
         }
 
-        dissector_try_uint_with_data(ippusb_dissector_table, HTTP, tvb, pinfo, tree, true, data);
+        dissector_try_uint_with_data(ippusb_dissector_table, HTTP, tvb, pinfo, tree, true, NULL);
     }
     else if (global_ippusb_reassemble) {
         /* If reassembly is wanted */
@@ -264,13 +265,17 @@ dissect_ippusb(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
                 fragment_add_check(&ippusb_reassembly_table, tvb, offset, pinfo, new_msp->first_frame,
                                             GUINT_TO_POINTER(new_msp->first_frame), 0, captured_length, true);
 
-                ippusb_last_pdu = pinfo->num;
+                p_add_proto_data(wmem_file_scope(), pinfo, proto_ippusb, 0, new_msp);
+
+                ippusbd->last_pdu = pinfo->num;
             }
             else {
 
-                previous_msp = (struct ippusb_multisegment_pdu *)wmem_tree_lookup32_le(ippusbd->multisegment_pdus, ippusb_last_pdu);
+                previous_msp = ippusbd->last_pdu >= 0 ?
+                    (struct ippusb_multisegment_pdu *)wmem_tree_lookup32_le(ippusbd->multisegment_pdus, (uint32_t)ippusbd->last_pdu) : NULL;
 
                 if (previous_msp) {
+                    p_add_proto_data(wmem_file_scope(), pinfo, proto_ippusb, 0, previous_msp);
                     previous_msp->nxtpdu = pinfo->num;
                     uint32_t running_size = previous_msp->running_size;
                     previous_msp->running_size = previous_msp->running_size + captured_length;
@@ -287,13 +292,13 @@ dissect_ippusb(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
                         fragment_add_check(&ippusb_reassembly_table, tvb, offset, pinfo, previous_msp->first_frame,
                                         GUINT_TO_POINTER(previous_msp->first_frame), running_size, captured_length, true);
 
-                        ippusb_last_pdu = pinfo->num;
+                        ippusbd->last_pdu = pinfo->num;
                     }
                     else {
                         /* This segment contains the end of ipp chunked transfer information */
 
                         previous_msp->finished = true;
-                        ippusb_last_pdu = -1;
+                        ippusbd->last_pdu = -1;
 
                         fragment_head *head = fragment_add_check(&ippusb_reassembly_table, tvb, offset, pinfo, previous_msp->first_frame,
                                                             GUINT_TO_POINTER(previous_msp->first_frame), running_size, captured_length, false);
@@ -303,7 +308,7 @@ dissect_ippusb(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
                         pinfo->can_desegment = 0;
 
                         if(processed_tvb){
-                            dissector_try_uint_with_data(ippusb_dissector_table, HTTP, processed_tvb, pinfo, tree, true, data);
+                            dissector_try_uint_with_data(ippusb_dissector_table, HTTP, processed_tvb, pinfo, tree, true, NULL);
                             col_append_str(pinfo->cinfo, COL_INFO, " Reassembled Data");
                         }
                     }
@@ -317,10 +322,12 @@ dissect_ippusb(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
 
             bool save_fragmented = pinfo->fragmented;
             pinfo->fragmented = true;
-            current_msp = (struct ippusb_multisegment_pdu *)wmem_tree_lookup32_le(ippusbd->multisegment_pdus, pinfo->num);
+            /* Only the MSP this frame was added to on the first pass, if any */
+            current_msp = (struct ippusb_multisegment_pdu *)p_get_proto_data(wmem_file_scope(), pinfo, proto_ippusb, 0);
 
             /* This is not an ipp packet */
             if(current_msp && !(current_msp->is_ipp)){
+                pinfo->fragmented = save_fragmented;
                 return captured_length;
             }
 
@@ -331,7 +338,7 @@ dissect_ippusb(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
                 ippusb_tree = proto_item_add_subtree(ti, ett_ippusb);
                 fragment_head *head;
 
-                if (!current_msp->reassembled) {
+                if (!current_msp->reassembled && current_msp->running_size >= captured_length) {
                     /* The first time this segment is passed over after the initial round
                      * it will be added to the pdu and reassembled */
 
@@ -355,7 +362,7 @@ dissect_ippusb(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
                 if (processed_tvb) {
                     pinfo->can_desegment = 0;
 
-                    dissector_try_uint_with_data(ippusb_dissector_table, HTTP, processed_tvb, pinfo, tree, true, data);
+                    dissector_try_uint_with_data(ippusb_dissector_table, HTTP, processed_tvb, pinfo, tree, true, NULL);
                 }
             }
             else if (current_msp) {
@@ -371,7 +378,7 @@ dissect_ippusb(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
                 if (processed_tvb) {
                     pinfo->can_desegment = 0;
 
-                    dissector_try_uint_with_data(ippusb_dissector_table, HTTP, processed_tvb, pinfo, tree, true, data);
+                    dissector_try_uint_with_data(ippusb_dissector_table, HTTP, processed_tvb, pinfo, tree, true, NULL);
 
                     col_append_str(pinfo->cinfo, COL_INFO, " Reassembled Data");
                 }

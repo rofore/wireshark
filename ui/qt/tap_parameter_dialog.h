@@ -158,6 +158,12 @@ signals:
      */
     void updateFilter(QString filter);
 
+    /**
+     * @brief Emitted to navigate the packet list to a given frame.
+     * @param packet_num The frame number to select.
+     */
+    void goToPacket(int packet_num);
+
 public slots:
 
 protected:
@@ -165,7 +171,7 @@ protected:
      * @brief Shows the context menu with filter and tree collapse/expand actions.
      * @param event The context menu event carrying the cursor position.
      */
-    void contextMenuEvent(QContextMenuEvent *event);
+    void contextMenuEvent(QContextMenuEvent *event) override;
 
     /**
      * @brief Populates the context menu with filter actions for the selected tree item.
@@ -227,7 +233,7 @@ protected slots:
      * @brief Refreshes the enabled/disabled state of UI widgets based on current
      *        capture and filter state.
      */
-    void updateWidgets();
+    void updateWidgets() override;
 
 private:
     Ui::TapParameterDialog *ui;                  /**< Qt Designer-generated UI object. */
@@ -243,14 +249,6 @@ private:
      * @return Filter expression string, or an empty string if no filter applies.
      */
     virtual const QString filterExpression() { return QString(); }
-
-    /**
-     * @brief Converts a QVariant cell value to a plain-text string for clipboard export.
-     * @param var   The QVariant value to convert.
-     * @param width Minimum field width for padding; 0 for no padding.
-     * @return Plain-text representation of @p var.
-     */
-    QString itemDataToPlain(QVariant var, int width = 0);
 
     /**
      * @brief Returns the column data for a tree item as an ordered list of QVariants,

@@ -28,7 +28,6 @@
 #include <QMenu>
 #include <QAbstractButton>
 #include <QPushButton>
-#include <QToolButton>
 
 class SequenceInfo;
 
@@ -158,22 +157,22 @@ protected:
      * @brief Handles context menu events.
      * @param event The context menu event.
      */
-    void contextMenuEvent(QContextMenuEvent *event);
+    void contextMenuEvent(QContextMenuEvent *event) override;
 
     /**
      * @brief Safely removes all tap listeners used by the dialog.
      */
-    virtual void removeTapListeners();
+    virtual void removeTapListeners() override;
 
     /**
      * @brief Handles operations required just before the capture file closes.
      */
-    void captureFileClosing();
+    void captureFileClosing() override;
 
     /**
      * @brief Handles cleanup after the capture file is fully closed.
      */
-    void captureFileClosed();
+    void captureFileClosed() override;
 
     /**
      * @brief Event filter for capturing specific events.
@@ -181,14 +180,14 @@ protected:
      * @param event The intercepted event.
      * @return True if the event was filtered, false otherwise.
      */
-    bool eventFilter(QObject *obj, QEvent *event);
+    bool eventFilter(QObject *obj, QEvent *event) override;
 
 protected slots:
     /**
      * @brief Handles generic state change events.
      * @param event The change event.
      */
-    void changeEvent(QEvent* event);
+    void changeEvent(QEvent* event) override;
 
 private:
     // We have two singletones - one for all protocols, one for sip protocol
@@ -232,7 +231,7 @@ private:
     QPushButton *sequence_button_;
 
     /** @brief Tool button for RTP player options. */
-    QToolButton *player_button_;
+    QPushButton *player_button_;
 
     /** @brief Push button to copy data. */
     QPushButton *copy_button_;
@@ -359,7 +358,7 @@ private slots:
     /**
      * @brief Updates the enabled state of the dialog widgets based on selection.
      */
-    void updateWidgets();
+    void updateWidgets() override;
 
     /**
      * @brief Handles events related to the capture process.

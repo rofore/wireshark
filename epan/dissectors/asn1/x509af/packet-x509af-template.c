@@ -72,6 +72,7 @@ typedef struct _x509af_private_data_t {
   nstime_t last_time;
   nstime_t not_before;
   nstime_t not_after;
+  int time_hf;
 #if 0
   // TODO: Move static global algorithm_id here.
   // (Why is the algorithm_id string wmem_file_scope()? That makes
@@ -108,7 +109,7 @@ x509af_eo_packet(void *tapdata, packet_info *pinfo, epan_dissect_t *edt _U_, con
     entry->pkt_num = pinfo->num;
 
     // There should be a commonName
-    char *name = strstr(eo_info->subjectname, "id-at-commonName=");
+    const char *name = eo_info->subjectname ? strstr(eo_info->subjectname, "id-at-commonName=") : NULL;
     if (name) {
       name += strlen("id-at-commonName=");
       entry->hostname = g_strndup(name, strcspn(name, ","));

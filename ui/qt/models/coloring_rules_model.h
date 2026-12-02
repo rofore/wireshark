@@ -15,8 +15,9 @@
 #include <config.h>
 
 #include <epan/color_filters.h>
+#include <wsutil/profile_inherit.h>
 
-#include <ui/qt/models/tree_model_helpers.h>
+#include <ui/qt/models/inherited_rules_model.h>
 
 #include <QList>
 #include <QColor>
@@ -31,14 +32,14 @@ class ColoringRuleItem : public ModelHelperTreeItem<ColoringRuleItem>
 public:
     /**
      * @brief Constructs a new ColoringRuleItem.
-     * @param disabled True if the rule is disabled.
+     * @param enabled True if the rule is enabled.
      * @param name The name of the rule.
      * @param filter The filter string for the rule.
      * @param foreground The foreground color.
      * @param background The background color.
      * @param parent The parent rule item.
      */
-    ColoringRuleItem(bool disabled, QString name, QString filter, QColor foreground, QColor background, ColoringRuleItem* parent);
+    ColoringRuleItem(bool enabled, QString name, QString filter, QColor foreground, QColor background, ColoringRuleItem* parent);
 
     /**
      * @brief Destroys the ColoringRuleItem.
@@ -58,8 +59,8 @@ public:
      */
     ColoringRuleItem(const ColoringRuleItem& item);
 
-    /** @brief Indicates if the rule is currently disabled. */
-    bool disabled_;
+    /** @brief Indicates if the rule is currently enabled. */
+    bool enabled_;
 
     /** @brief The display name of the rule. */
     QString name_;
@@ -73,6 +74,12 @@ public:
     /** @brief The background color applied by the rule. */
     QColor background_;
 
+    /** @brief The parent profile the rule is inherited from, empty for an own rule. */
+    QString source_profile_;
+
+    /** @brief Whether the rule comes from a parent profile; such a rule is read-only. @return true if inherited. */
+    bool isInherited() const { return !source_profile_.isEmpty(); }
+
     /**
      * @brief Assignment operator for ColoringRuleItem.
      * @param rhs The item to assign from.
@@ -85,7 +92,7 @@ public:
 /**
  * @brief A model managing the coloring rules for packet display.
  */
-class ColoringRulesModel : public QAbstractItemModel
+class ColoringRulesModel : public InheritedRulesModel<ColoringRuleItem>
 {
     Q_OBJECT
 
@@ -120,12 +127,12 @@ public:
 
     /**
      * @brief Adds a new color rule with specified properties.
-     * @param disabled True if the rule is disabled.
+     * @param enabled True if the rule is enabled.
      * @param filter The filter string for the rule.
      * @param foreground The foreground color.
      * @param background The background color.
      */
-    void addColor(bool disabled, QString filter, QColor foreground, QColor background);
+    void addColor(bool enabled, QString filter, QColor foreground, QColor background);
 
     /**
      * @brief Imports coloring rules from a specified file.
@@ -150,12 +157,15 @@ public:
      */
     bool writeColors(QString& err);
 
+    /** @brief The profile's coloring rules file, or else its legacy colorfilters file. @return The path. */
+    QString ownFilePath() const;
+
     /**
      * @brief Retrieves the item flags for a given index.
      * @param index The model index to query.
      * @return The item flags for the specified index.
      */
-    Qt::ItemFlags flags(const QModelIndex &index) const;
+    Qt::ItemFlags flags(const QModelIndex &index) const override;
 
     /**
      * @brief Retrieves data from the model for the given index and role.
@@ -163,7 +173,7 @@ public:
      * @param role The role for which data is requested.
      * @return The data associated with the index and role.
      */
-    QVariant data(const QModelIndex &index, int role) const;
+    QVariant data(const QModelIndex &index, int role) const override;
 
     /**
      * @brief Sets data in the model for the given index and role.
@@ -172,7 +182,7 @@ public:
      * @param role The role for which data is being set (defaults to Qt::EditRole).
      * @return True if the data was successfully set, false otherwise.
      */
-    bool setData(const QModelIndex &index, const QVariant &value, int role = Qt::EditRole);
+    bool setData(const QModelIndex &index, const QVariant &value, int role = Qt::EditRole) override;
 
     /**
      * @brief Retrieves header data for the given section, orientation, and role.
@@ -182,44 +192,27 @@ public:
      * @return The header data for the specified parameters.
      */
     QVariant headerData(int section, Qt::Orientation orientation,
-                        int role = Qt::DisplayRole) const;
-
-    /**
-     * @brief Generates an index for the specified row and column.
-     * @param row The row number.
-     * @param column The column number.
-     * @param parent The parent model index (defaults to an invalid QModelIndex).
-     * @return The generated model index.
-     */
-    QModelIndex index(int row, int column,
-                      const QModelIndex &parent = QModelIndex()) const;
-
-    /**
-     * @brief Retrieves the parent index of the specified index.
-     * @param indexItem The child model index.
-     * @return The parent model index.
-     */
-    QModelIndex parent(const QModelIndex &indexItem) const;
+                        int role = Qt::DisplayRole) const override;
 
     //Drag & drop functionality
     /**
      * @brief Specifies the supported drag and drop actions.
      * @return The supported drop actions.
      */
-    Qt::DropActions supportedDropActions() const;
+    Qt::DropActions supportedDropActions() const override;
 
     /**
      * @brief Retrieves the list of supported MIME types for drag and drop operations.
      * @return A list of supported MIME type strings.
      */
-    QStringList mimeTypes() const;
+    QStringList mimeTypes() const override;
 
     /**
      * @brief Generates MIME data for the specified list of indexes.
      * @param indexes The list of indexes to generate data for.
      * @return A pointer to the generated QMimeData.
      */
-    QMimeData* mimeData(const QModelIndexList &indexes) const;
+    QMimeData* mimeData(const QModelIndexList &indexes) const override;
 
     /**
      * @brief Handles dropped MIME data.
@@ -230,21 +223,14 @@ public:
      * @param parent The target parent index.
      * @return True if the drop was successful, false otherwise.
      */
-    bool dropMimeData(const QMimeData *data, Qt::DropAction action, int row, int column, const QModelIndex &parent);
-
-    /**
-     * @brief Returns the number of rows under the given parent.
-     * @param parent The parent model index (defaults to an invalid QModelIndex).
-     * @return The number of rows in the model.
-     */
-    int rowCount(const QModelIndex &parent = QModelIndex()) const;
+    bool dropMimeData(const QMimeData *data, Qt::DropAction action, int row, int column, const QModelIndex &parent) override;
 
     /**
      * @brief Returns the number of columns under the given parent.
      * @param parent The parent model index (defaults to an invalid QModelIndex).
      * @return The number of columns in the model.
      */
-    int columnCount(const QModelIndex &parent = QModelIndex()) const;
+    int columnCount(const QModelIndex &parent = QModelIndex()) const override;
 
     /**
      * @brief Inserts rows into the model.
@@ -253,7 +239,7 @@ public:
      * @param parent The parent model index (defaults to an invalid QModelIndex).
      * @return True if the insertion was successful, false otherwise.
      */
-    bool insertRows(int row, int count, const QModelIndex &parent = QModelIndex());
+    bool insertRows(int row, int count, const QModelIndex &parent = QModelIndex()) override;
 
     /**
      * @brief Removes rows from the model.
@@ -262,7 +248,7 @@ public:
      * @param parent The parent model index (defaults to an invalid QModelIndex).
      * @return True if the removal was successful, false otherwise.
      */
-    bool removeRows(int row, int count, const QModelIndex &parent = QModelIndex());
+    bool removeRows(int row, int count, const QModelIndex &parent = QModelIndex()) override;
 
     /**
      * @brief Copies a row from one index to another.
@@ -271,6 +257,12 @@ public:
      * @return True if the copy was successful, false otherwise.
      */
     bool copyRow(int dst_row, int src_row);
+
+protected:
+    QList<ColoringRuleItem*> readInherited() override;
+    void includeParentAboutToChange() override;
+    QColor iconColor(const ColoringRuleItem *rule) const override { return rule->foreground_; }
+    void includeParentChanged() override;
 
 private:
     /**
@@ -284,9 +276,6 @@ private:
      */
     struct _GSList *createColorFilterList();
 
-    /** @brief Pointer to the root item of the coloring rules tree. */
-    ColoringRuleItem* root_;
-
     //Save off the conversation colors, do not include in dialog
     /** @brief Saved list of conversation colors (excluded from dialog). */
     struct _GSList *conversation_colors_;
@@ -299,6 +288,18 @@ private:
 
     /** @brief List of rows currently involved in a drag-and-drop operation. */
     QList<int> dragDropRows_;
+
+    /** @brief Whether the profile's file has rules, which an empty file may replace. @return true if so. */
+    bool ownFileHasRules() const;
+
+    /** @brief Set if the own rules are the default rules, read without a file of the profile. */
+    bool own_from_globals_;
+
+    /** @brief Set if the profile has a coloring rules file. */
+    bool own_file_exists_;
+
+    /** @brief The unchanged default rules, while the parent profiles are included. */
+    QList<ColoringRuleItem*> default_rules_;
 };
 
 #endif // COLORING_RULES_MODEL_H

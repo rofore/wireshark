@@ -19,6 +19,7 @@
 #include "config.h"
 
 #include <epan/packet.h>
+#include <epan/exceptions.h>
 #include <epan/tfs.h>
 #include <wsutil/array.h>
 
@@ -840,8 +841,7 @@ static uint32_t vsip_ValueTypeString(proto_tree *tree, packet_info *pinfo _U_, t
 
    tree = proto_tree_add_subtree(tree, tvb, offset, 2, ett_vsipValueTypeString, &ti, "ValueTypeString");
 
-   length = tvb_get_ntohs(tvb, offset);
-   proto_tree_add_item(tree, hf_vsip_ValueTypeString_Size, tvb, offset, 2, ENC_BIG_ENDIAN);
+   proto_tree_add_item_ret_uint16(tree, hf_vsip_ValueTypeString_Size, tvb, offset, 2, ENC_BIG_ENDIAN, &length);
    offset += 2;
 
    if (length > 0)
@@ -866,6 +866,11 @@ static uint32_t vsip_ValueTypeBinary(proto_tree *tree, packet_info *pinfo _U_, t
    length = tvb_get_ntohl(tvb, offset);
    proto_tree_add_item(tree, hf_vsip_ValueTypeBinary_Size, tvb, offset, 4, ENC_BIG_ENDIAN);
    offset += 4;
+
+   if (length > (uint32_t)tvb_reported_length_remaining(tvb, offset))
+   {
+       THROW(ReportedBoundsError);
+   }
 
    if (length > 0)
    {
@@ -1128,8 +1133,7 @@ static uint32_t vsip_SetConfigReq_ConfigItemArray(proto_tree *tree, packet_info 
    proto_tree_add_item(tree, hf_vsip_SetConfigReq_ConfigItemArray_ConfigItemID, tvb, offset, 2, ENC_BIG_ENDIAN);
    offset += 2;
 
-   type = tvb_get_uint8(tvb, offset);
-   proto_tree_add_item(tree, hf_vsip_SetConfigReq_ConfigItemArray_ValueType, tvb, offset, 1, ENC_BIG_ENDIAN);
+   proto_tree_add_item_ret_uint8(tree, hf_vsip_SetConfigReq_ConfigItemArray_ValueType, tvb, offset, 1, ENC_BIG_ENDIAN, &type);
    offset++;
 
    switch(type)
@@ -1257,8 +1261,7 @@ static uint32_t vsip_GetConfigResp_ConfigItemArray(proto_tree *tree, packet_info
    proto_tree_add_item(tree, hf_vsip_GetConfigResp_ConfigItemArray_ConfigItemID, tvb, offset, 2, ENC_BIG_ENDIAN);
    offset += 2;
 
-   type = tvb_get_uint8(tvb, offset);
-   proto_tree_add_item(tree, hf_vsip_GetConfigResp_ConfigItemArray_ValueType, tvb, offset, 1, ENC_NA);
+   proto_tree_add_item_ret_uint8(tree, hf_vsip_GetConfigResp_ConfigItemArray_ValueType, tvb, offset, 1, ENC_NA, &type);
    offset++;
 
    switch(type)

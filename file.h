@@ -58,6 +58,7 @@ typedef enum {
     cf_cb_file_closed,           /**< A capture file has been fully closed */
     cf_cb_file_read_started,     /**< Reading of a capture file has begun */
     cf_cb_file_read_finished,    /**< Reading of a capture file has completed */
+    cf_cb_file_reload_pending,   /**< A capture file is about to be closed and reopened to reload the same records */
     cf_cb_file_reload_started,   /**< A capture file reload has begun */
     cf_cb_file_reload_finished,  /**< A capture file reload has completed */
     cf_cb_file_rescan_started,   /**< A packet rescan (without full redissection) has begun */
@@ -152,6 +153,15 @@ void cf_close(capture_file *cf);
  * @return one of cf_status_t
  */
 cf_status_t cf_reload(capture_file *cf);
+
+/**
+ * Reload a capture file, reading it as a given type.
+ *
+ * @param cf the capture file to be reloaded
+ * @param type WTAP_TYPE_AUTO, or the open routine to read the file with
+ * @return one of cf_status_t
+ */
+cf_status_t cf_reload_as_type(capture_file *cf, unsigned int type);
 
 /**
  * Read all packets of a capture file into the internal structures.
@@ -491,6 +501,13 @@ typedef struct {
 
     /* --- JSON output options --- */
     bool no_duplicate_keys; /**< True if duplicate JSON keys within an object should be suppressed (JSON export only) */
+    bool json_compact;      /**< True if JSON output should omit indentation and whitespace (JSON export only) */
+
+    /* --- CSV output options -- */
+    print_args_csv_t csv_args;
+
+    /* --- C Arrays output options --- */
+    print_args_carrays_t carrays_args;
 } print_args_t;
 
 /**

@@ -40,6 +40,7 @@
 #include <epan/prefs.h>
 #include <epan/range.h>
 
+#include <wsutil/please_report_bug.h>
 #include <wsutil/str_util.h>
 #include <wsutil/wslog.h>
 #include <wsutil/ws_assert.h>
@@ -748,6 +749,17 @@ dissect_record(epan_dissect_t *edt, int file_type_subtype, wtap_rec *rec,
 		 * filtered out, and should not be filtered out,
 		 * as those lengths are not necessarily invalid.
 		 */
+		if (fd->cap_len > ws_buffer_length(&rec->data)) {
+			/* Something has definitely gone wrong. This could be if
+			 * wtap_seek_read() returns a different record than what
+			 * wtap_read() did on the sequential pass, because of a
+			 * bug in the wiretap module. */
+			ws_critical("Length of record buffer (%zu) less than claimed captured length (%u).\n%s\n"
+				    "This may be from a third-party libwiretap plugin instead.\n"
+				    "In such case, please report it to the plugin developers.",
+				    ws_buffer_length(&rec->data), fd->cap_len, please_report_bug());
+			ws_buffer_assure_space(&rec->data, fd->cap_len - ws_buffer_length(&rec->data));
+		}
 		edt->tvb = tvb_new_real_data(ws_buffer_start_ptr(&rec->data),
                     fd->cap_len, fd->pkt_len);
 		/* Add this tvbuffer into the data_src list */
@@ -828,6 +840,17 @@ dissect_file(epan_dissect_t *edt, wtap_rec *rec,
 		}
 		file_dissector_data.color_edt = edt; /* Used strictly for "coloring rules" */
 
+		if (fd->cap_len > ws_buffer_length(&rec->data)) {
+			/* Something has definitely gone wrong. This could be if
+			 * wtap_seek_read() returns a different record than what
+			 * wtap_read() did on the sequential pass, because of a
+			 * bug in the wiretap module. */
+			ws_critical("Length of record buffer (%zu) less than claimed captured length (%u).\n%s\n"
+				    "This may be from a third-party libwiretap plugin instead.\n"
+				    "In such case, please report it to the plugin developers.",
+				    ws_buffer_length(&rec->data), fd->cap_len, please_report_bug());
+			ws_buffer_assure_space(&rec->data, fd->cap_len - ws_buffer_length(&rec->data));
+		}
 		edt->tvb = tvb_new_real_data(ws_buffer_start_ptr(&rec->data),
                     fd->cap_len, fd->pkt_len > INT_MAX ? INT_MAX : fd->pkt_len);
 		/* Add this tvbuffer into the data_src list */
@@ -949,7 +972,7 @@ call_dissector_through_handle(dissector_handle_t handle, tvbuff_t *tvb,
 	saved_proto = pinfo->current_proto;
 	saved_proto_layer_num = pinfo->curr_proto_layer_num;
 
-	if ((handle->protocol != NULL) && (!proto_is_pino(handle->protocol))) {
+	if ((handle->protocol != NULL) && (!proto_is_bytes_pino(handle->protocol))) {
 		pinfo->current_proto =
 			proto_get_protocol_short_name(handle->protocol);
 	}
@@ -1011,7 +1034,20 @@ call_dissector_work(dissector_handle_t handle, tvbuff_t *tvb, packet_info *pinfo
 	saved_proto_layer_num = pinfo->curr_proto_layer_num;
 	saved_can_desegment = pinfo->can_desegment;
 	saved_layers_len = wmem_list_count(pinfo->layers);
-	DISSECTOR_ASSERT(saved_layers_len < prefs.gui_max_tree_depth);
+	if (G_UNLIKELY(saved_layers_len >= prefs.gui_max_tree_depth)) {
+		/*
+		 * Encapsulations that can contain themselves (IP in IP,
+		 * tunnels over UDP, ...) can nest without limit in a
+		 * crafted packet. That is bad packet data, not a dissector
+		 * bug, so stop with an exception as the tree depth limit
+		 * in proto.c does instead of asserting.
+		 */
+		THROW_MESSAGE(DissectorError,
+		    wmem_strdup_printf(pinfo->pool,
+		        "Maximum protocol layer depth %u exceeded for \"%s\" (Maximum depth can be increased in advanced preferences)",
+		        prefs.gui_max_tree_depth,
+		        handle->protocol ? proto_get_protocol_filter_name(proto_get_id(handle->protocol)) : dissector_handle_get_description(handle)));
+	}
 
 	/*
 	 * can_desegment is set to 2 by anyone which offers the
@@ -1027,7 +1063,7 @@ call_dissector_work(dissector_handle_t handle, tvbuff_t *tvb, packet_info *pinfo
 	 */
 	pinfo->saved_can_desegment = saved_can_desegment;
 	pinfo->can_desegment = saved_can_desegment-(saved_can_desegment>0);
-	if ((handle->protocol != NULL) && (!proto_is_pino(handle->protocol))) {
+	if ((handle->protocol != NULL) && (!proto_is_bytes_pino(handle->protocol))) {
 		pinfo->current_proto =
 			proto_get_protocol_short_name(handle->protocol);
 
@@ -1064,7 +1100,7 @@ call_dissector_work(dissector_handle_t handle, tvbuff_t *tvb, packet_info *pinfo
 	 * test that the packet didn't change desegment_offset and desegment_len
 	 * while rejecting the packet from packet-tcp.c decode_tcp_ports to here.
 	 */
-	if (handle->protocol != NULL && !proto_is_pino(handle->protocol) && add_proto_name &&
+	if (handle->protocol != NULL && !proto_is_bytes_pino(handle->protocol) && add_proto_name &&
 		(consumed_none || (tree && saved_tree_count == tree->tree_data->count))) {
 		/*
 		 * We've added a layer and either the dissector didn't
@@ -2208,8 +2244,8 @@ void dissector_add_guid(const char *name, guid_key* guid_val, dissector_handle_t
 }
 
 /* Look for a given value in a given guid dissector table and, if found,
-   call the dissector with the arguments supplied, and return true,
-   otherwise return false. */
+   call the dissector with the arguments supplied, and return the number
+   of bytes consumed, otherwise return 0. */
 int dissector_try_guid_with_data(dissector_table_t sub_dissectors,
     guid_key* guid_val, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, const bool add_proto_name, void *data)
 {
@@ -3024,7 +3060,7 @@ heur_dissector_add(const char *name, heur_dissector_t dissector, const char *dis
 	/* do the table insertion */
 	/* Ensure short_name is unique */
 	if (!g_hash_table_insert(heuristic_short_names, (void *)hdtbl_entry->short_name, hdtbl_entry)) {
-		ws_error("Duplicate heuristic short_name \"%s\"!"
+		ws_error("Duplicate heuristic short_name \"%s\"."
 			" This might be caused by an inappropriate plugin or a development error.", internal_name);
 	}
 
@@ -3097,6 +3133,16 @@ dissector_try_heuristic(heur_dissector_list_t sub_dissectors, tvbuff_t *tvb,
 	unsigned           saved_desegment_len;
 	unsigned           saved_tree_count = tree ? tree->tree_data->count : 0;
 
+	if (G_UNLIKELY(wmem_list_count(pinfo->layers) >= prefs.gui_max_tree_depth)) {
+		/*
+		 * Bad packet data, not a dissector bug: see call_dissector_work().
+		 */
+		THROW_MESSAGE(DissectorError,
+		    wmem_strdup_printf(pinfo->pool,
+		        "Maximum protocol layer depth %u exceeded for heuristic dissectors (Maximum depth can be increased in advanced preferences)",
+		        prefs.gui_max_tree_depth));
+	}
+
 	/* can_desegment is set to 2 by anyone which offers this api/service.
 	   then every time a subdissector is called it is decremented by one.
 	   thus only the subdissector immediately on top of whoever offers this
@@ -3117,8 +3163,6 @@ dissector_try_heuristic(heur_dissector_list_t sub_dissectors, tvbuff_t *tvb,
 
 	saved_layers_len = wmem_list_count(pinfo->layers);
 	*heur_dtbl_entry = NULL;
-
-	DISSECTOR_ASSERT(saved_layers_len < prefs.gui_max_tree_depth);
 
 	for (entry = sub_dissectors->dissectors; entry != NULL;
 	    entry = g_slist_next(entry)) {
@@ -3419,7 +3463,7 @@ dissector_handle_get_description(const dissector_handle_t handle)
 int
 dissector_handle_get_protocol_index(const dissector_handle_t handle)
 {
-	if (handle->protocol == NULL) {
+	if (handle == NULL || handle->protocol == NULL) {
 		/*
 		 * No protocol (see, for example, the handle for
 		 * dissecting the set of protocols where the first
@@ -4289,7 +4333,7 @@ prime_epan_dissect_with_postdissector_wanted_hfids(epan_dissect_t *edt)
 void
 increment_dissection_depth_by_n(packet_info *pinfo, unsigned n) {
 	DISSECTOR_ASSERT_HINT(!ckd_add(&pinfo->dissection_depth, pinfo->dissection_depth, n),
-		"pinfo->dissection_depth overflowed!");
+		"pinfo->dissection_depth overflowed.");
 	DISSECTOR_ASSERT(pinfo->dissection_depth < prefs.gui_max_tree_depth);
 }
 
@@ -4301,7 +4345,7 @@ increment_dissection_depth(packet_info *pinfo) {
 void
 decrement_dissection_depth_by_n(packet_info *pinfo, unsigned n) {
 	DISSECTOR_ASSERT_HINT(!ckd_sub(&pinfo->dissection_depth, pinfo->dissection_depth, n),
-		"pinfo->dissection_depth underflowed!");
+		"pinfo->dissection_depth underflowed.");
 }
 
 void

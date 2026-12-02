@@ -178,6 +178,8 @@ typedef struct {
     unsigned header_size_attempted;
     /* true if we found >= MAX_HTTP2_HEADER_LINES */
     bool header_lines_exceeded;
+    /* Bytes decompressed so far by all header blocks of this packet */
+    unsigned decompressed_total;
 } http2_header_data_t;
 
 /* In-flight SETTINGS data. */
@@ -223,6 +225,10 @@ typedef struct {
     /* list of pointer to wmem_array_t, which is array of http2_header_t
     * that come from all HEADERS and CONTINUATION frames. */
     wmem_list_t *stream_header_list;
+    /* first header with a given name of stream_header_list, for lookup
+     * without walking the list. Keys and values are the http2_header_t
+     * data buffers (see http2_hdrname_hash), filled on the first pass. */
+    wmem_map_t *header_map;
     /* fake header info */
     http2_frame_num_t fake_headers_initiated_fn;
     wmem_array_t* fake_headers;
@@ -236,6 +242,10 @@ typedef struct {
     bool is_window_initialized;
     /* Current window size of the one-way session */
     int32_t current_window_size;
+    /* The initial window size of the session (for this direction) that
+     * current_window_size is up to date with. A SETTINGS change is applied
+     * lazily, when the stream is next used, from the difference. */
+    uint32_t initial_window_base;
 } http2_oneway_stream_info_t;
 
 /* struct to hold per-stream information for both directions */
@@ -252,6 +262,8 @@ typedef struct {
     uint32_t response_in_frame_num;
     nstime_t request_ts;
     enum http2_data_reassembly_mode_t reassembly_mode;
+    /* true once a DATA frame was dissected: the mode must not change any more */
+    bool reassembly_mode_locked;
     char *scheme;
     char *authority;
     char *path;
@@ -295,12 +307,6 @@ typedef struct http2_follow_tap_data {
     uint64_t stream_id;
 } http2_follow_tap_data_t;
 
-typedef struct http2_adjust_window {
-    int32_t windowSizeDiff;
-    uint32_t flow_index;
-    bool overflow;
-} http2_adjust_window_t;
-
 #ifdef HAVE_NGHTTP2
 /* Decode as functions */
 static void *
@@ -343,8 +349,7 @@ static int st_node_http2 = -1;
 static int st_node_http2_type = -1;
 
 #define PROTO_DATA_KEY_HEADER 0
-#define PROTO_DATA_KEY_WINDOW_SIZE_CONNECTION_BEFORE 1
-#define PROTO_DATA_KEY_WINDOW_SIZE_STREAM_BEFORE 2
+#define PROTO_DATA_KEY_WINDOW_SIZES_BEFORE 1
 
 /* Packet Header */
 static int proto_http2;
@@ -1497,7 +1502,26 @@ get_stream_info_for_id(packet_info *pinfo, http2_session_t *http2_session, bool 
     }
     if (!stream_info->oneway_stream_info[flow_index].is_window_initialized) {
         stream_info->oneway_stream_info[flow_index].current_window_size = http2_session->initial_new_stream_window_size[flow_index];
+        stream_info->oneway_stream_info[flow_index].initial_window_base = http2_session->initial_new_stream_window_size[flow_index];
         stream_info->oneway_stream_info[flow_index].is_window_initialized = true;
+    } else if (!PINFO_FD_VISITED(pinfo) &&
+               stream_info->oneway_stream_info[flow_index].initial_window_base != http2_session->initial_new_stream_window_size[flow_index]) {
+        /* "When the value of SETTINGS_INITIAL_WINDOW_SIZE changes,
+         *  a receiver MUST adjust the size of all stream flow-control
+         *  windows that it maintains by the difference between the
+         *  new value and the old value."
+         * https://www.ietf.org/rfc/rfc9113.html#section-6.9.2-3
+         * Both values are at most INT32_MAX, so the difference fits.
+         * This can become negative, which is not an error here, and
+         * overflow in extremely unusual situations.
+         */
+        http2_oneway_stream_info_t *oneway = &stream_info->oneway_stream_info[flow_index];
+        int32_t diff = (int32_t)((int64_t)http2_session->initial_new_stream_window_size[flow_index] - (int64_t)oneway->initial_window_base);
+
+        if (ckd_add(&oneway->current_window_size, oneway->current_window_size, diff)) {
+            oneway->current_window_size = diff > 0 ? INT32_MAX : INT32_MIN;
+        }
+        oneway->initial_window_base = http2_session->initial_new_stream_window_size[flow_index];
     }
 
     return stream_info;
@@ -1697,7 +1721,11 @@ http2_get_request_full_uri(packet_info *pinfo, http2_session_t *http2_session, u
         if (stream_info->is_stream_http_connect && !stream_info->protocol) {
             uri = wmem_strdup(pinfo->pool, stream_info->authority);
         } else {
-            uri = wmem_strdup_printf(pinfo->pool, "%s://%s%s", stream_info->scheme, stream_info->authority, stream_info->path);
+            uri = wmem_strdup_printf(pinfo->pool, "%s%s%s%s",
+                                     stream_info->scheme ? stream_info->scheme : "",
+                                     stream_info->scheme ? "://" : "",
+                                     stream_info->authority,
+                                     stream_info->path ? stream_info->path : "");
         }
     }
     return uri;
@@ -1907,7 +1935,11 @@ static unsigned read_integer(http2_header_repr_info_t *header_repr_info,
     }
 
     for(; p < len; ++p, shift += 7) {
-        n += (buf[p] & 0x7F) << shift;
+        /* Shifting by 32 or more is undefined; nghttp2 does the real
+         * decoding, this is only used to track the progress. */
+        if (shift < 32) {
+            n += (unsigned)(buf[p] & 0x7F) << shift;
+        }
 
         if((buf[p] & 0x80) == 0) {
             header_repr_info->complete = true;
@@ -2028,6 +2060,21 @@ static size_t http2_hdrcache_length(const void *vv)
 static unsigned http2_hdrcache_hash(const void *key)
 {
     return wmem_strong_hash((const uint8_t *)key, http2_hdrcache_length(key));
+}
+
+/* Hash and compare only the name part (length and name) of a header buffer */
+static unsigned http2_hdrname_hash(const void *key)
+{
+    return wmem_strong_hash((const uint8_t *)key + 4, pntohu32((const uint8_t *)key));
+}
+
+static gboolean http2_hdrname_equal(const void *lhs, const void *rhs)
+{
+    const uint8_t *a = (const uint8_t *)lhs;
+    const uint8_t *b = (const uint8_t *)rhs;
+    uint32_t alen = pntohu32(a);
+
+    return alen == pntohu32(b) && memcmp(a + 4, b + 4, alen) == 0;
 }
 
 static gboolean http2_hdrcache_equal(const void *lhs, const void *rhs)
@@ -2176,8 +2223,12 @@ populate_http_header_tracking(tvbuff_t *tvb, packet_info *pinfo, http2_session_t
     /* Prepare dissector for extended CONNECT protocol */
     if (stream_info->is_stream_http_connect
         && strcmp(header_name, HTTP2_HEADER_PROTOCOL) == 0) {
-        stream_info->protocol = header_value;
+        stream_info->protocol = wmem_strdup(wmem_file_scope(), header_value);
         stream_info->next_handle = http_upgrade_dissector(header_value);
+        if (stream_info->next_handle == http2_handle) {
+            /* Tunnelling HTTP/2 inside itself would recurse without end. */
+            stream_info->next_handle = NULL;
+        }
         stream_info->upgrade_info = wmem_new0(wmem_file_scope(), http_upgrade_info_t);
         stream_info->upgrade_info->server_port = pinfo->destport;
         stream_info->upgrade_info->http_version = 2;
@@ -2189,7 +2240,9 @@ populate_http_header_tracking(tvbuff_t *tvb, packet_info *pinfo, http2_session_t
         if (body_info->content_type == NULL || override == true) {
             body_info->content_type = get_content_type_only(header_value, header_value_length);
             body_info->content_type_parameters = get_content_type_parameters_only(header_value, header_value_length);
-            stream_info->reassembly_mode = http2_get_data_reassembly_mode(body_info->content_type);
+            if (!stream_info->reassembly_mode_locked) {
+                stream_info->reassembly_mode = http2_get_data_reassembly_mode(body_info->content_type);
+            }
             dissector_handle_t handle = dissector_get_string_handle(media_type_dissector_table, body_info->content_type);
             if (handle) {
                 dissector_add_uint("http2.streamid", stream_info->stream_id, handle);
@@ -2484,7 +2537,7 @@ inflate_http2_header_block(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, p
            cache, already processed data will be fed into decompressor
            again and again since dissector will be called randomly.
            This makes context out-of-sync. */
-        int decompressed_bytes = 0;
+        unsigned decompressed_bytes = 0;
 
         /* Make sure the length isn't too large. */
         tvb_ensure_bytes_exist(tvb, offset, headlen);
@@ -2528,9 +2581,10 @@ inflate_http2_header_block(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, p
                 unsigned datalen = (unsigned)(4 + nv.namelen + 4 + nv.valuelen);
                 http2_header_t *out;
 
-                if (decompressed_bytes + datalen >= MAX_HTTP2_HEADER_SIZE) {
-                    header_data->header_size_reached = decompressed_bytes;
-                    header_data->header_size_attempted = decompressed_bytes + datalen;
+                /* The limit applies to all header blocks of one packet. */
+                if (header_data->decompressed_total + decompressed_bytes + datalen >= MAX_HTTP2_HEADER_SIZE) {
+                    header_data->header_size_reached = header_data->decompressed_total + decompressed_bytes;
+                    header_data->header_size_attempted = header_data->decompressed_total + decompressed_bytes + datalen;
                     break;
                 }
 
@@ -2585,6 +2639,8 @@ inflate_http2_header_block(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, p
             }
         }
 
+        header_data->decompressed_total += decompressed_bytes;
+
         wmem_list_append(header_list, headers);
 
         if(!header_data->current) {
@@ -2603,6 +2659,16 @@ inflate_http2_header_block(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, p
         header_stream_info = get_header_stream_info_for_id(pinfo, h2session, false, header_stream_id);
         if (header_stream_info) {
             wmem_list_append(header_stream_info->stream_header_list, headers);
+            if (!header_stream_info->header_map) {
+                header_stream_info->header_map = wmem_map_new(wmem_file_scope(), http2_hdrname_hash, http2_hdrname_equal);
+            }
+            for (i = 0; i < wmem_array_get_count(headers); ++i) {
+                http2_header_t *hdr = (http2_header_t*)wmem_array_index(headers, i);
+                if (hdr->type != HTTP2_HD_HEADER_TABLE_SIZE_UPDATE &&
+                    !wmem_map_contains(header_stream_info->header_map, hdr->table.data.data)) {
+                    wmem_map_insert(header_stream_info->header_map, hdr->table.data.data, hdr);
+                }
+            }
         }
 
     } else if (header_data->current) {
@@ -2666,8 +2732,8 @@ inflate_http2_header_block(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, p
         expert_add_info(pinfo, ti, &ei_http2_header_lines);
     }
 
-    wmem_strbuf_t* headers_buf = wmem_strbuf_create(pinfo->pool);
-    wmem_strbuf_t* header_buf;
+    /* Only needed for the follow tap. */
+    wmem_strbuf_t* headers_buf = have_tap_listener(http2_follow_tap) ? wmem_strbuf_create(pinfo->pool) : NULL;
 
     for(i = 0; i < wmem_array_get_count(headers); ++i) {
         http2_header_t *in = (http2_header_t*)wmem_array_index(headers, i);
@@ -2708,7 +2774,7 @@ inflate_http2_header_block(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, p
         ti_named_field = try_add_named_header_field(header_tree, header_tvb, hoffset, header_value_length, header_name, header_value);
 
         /* Add header unescaped. */
-        header_unescaped = g_uri_unescape_string(header_value, NULL);
+        header_unescaped = strchr(header_value, '%') ? g_uri_unescape_string(header_value, NULL) : NULL;
         if (header_unescaped != NULL) {
             char *header_unescaped_valid = (char*)ws_utf8_make_valid(pinfo->pool, (uint8_t*)header_unescaped, strlen(header_unescaped));
             ti = proto_tree_add_string(header_tree, hf_http2_header_unescaped, header_tvb, hoffset, header_value_length, header_unescaped_valid);
@@ -2744,10 +2810,10 @@ inflate_http2_header_block(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, p
             proto_tree_add_uint(header_tree, hf_http2_header_index, tvb, offset, index_length, in->table.data.idx);
         }
 
-        header_buf = wmem_strbuf_new(pinfo->pool, header_name);
-        wmem_strbuf_append_printf(header_buf, ": %s", header_value);
-        proto_item_append_text(header, ": %s", wmem_strbuf_get_str(header_buf));
-        wmem_strbuf_append_printf(headers_buf, "%s\n", wmem_strbuf_finalize(header_buf));
+        proto_item_append_text(header, ": %s: %s", header_name, header_value);
+        if (headers_buf) {
+            wmem_strbuf_append_printf(headers_buf, "%s: %s\n", header_name, header_value);
+        }
 
         /* Display :method, :path and :status in info column (just like http1.1 dissector does)*/
         if (strcmp(header_name, HTTP2_HEADER_METHOD) == 0) {
@@ -2771,7 +2837,7 @@ inflate_http2_header_block(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, p
         offset += in->length;
     }
 
-    if (have_tap_listener(http2_follow_tap)) {
+    if (headers_buf) {
         http2_follow_tap_data_t* follow_data = wmem_new0(pinfo->pool, http2_follow_tap_data_t);
 
         wmem_strbuf_append(headers_buf, "\n");
@@ -2882,16 +2948,16 @@ try_init_stream_with_fake_headers(tvbuff_t* tvb, packet_info* pinfo, http2_sessi
 }
 
 static void
-dissect_http2_add_assoc_imsi_to_tracked_3gpp_session(tvbuff_t *tvb, proto_tree *http2_tree, http2_stream_info_t *stream_info) {
+dissect_http2_add_assoc_imsi_to_tracked_3gpp_session(tvbuff_t *tvb, packet_info *pinfo, proto_tree *http2_tree, http2_stream_info_t *stream_info) {
     /* Add Associate IMSI */
     if (http2_3gpp_session) {
         char *imsi = NULL;
         if(stream_info->imsi && (strcmp(stream_info->imsi, "") != 0)) {
-            add_assoc_imsi_item(tvb, http2_tree, stream_info->imsi);
+            add_assoc_imsi_item(tvb, pinfo, http2_tree, stream_info->imsi);
         } else if (stream_info->referenceid && (strcmp(stream_info->referenceid, "") != 0) && (imsi = http2_get_imsi_from_location(stream_info->referenceid))) {
-            add_assoc_imsi_item(tvb, http2_tree, imsi);
+            add_assoc_imsi_item(tvb, pinfo, http2_tree, imsi);
         } else if (stream_info->path && (strcmp(stream_info->path, "") != 0) && (imsi = http2_get_imsi_from_notifyuri(stream_info->path))) {
-            add_assoc_imsi_item(tvb, http2_tree, imsi);
+            add_assoc_imsi_item(tvb, pinfo, http2_tree, imsi);
         }
     }
 }
@@ -2931,76 +2997,51 @@ http2_follow_conv_filter(epan_dissect_t *edt _U_, packet_info *pinfo, unsigned *
     return NULL;
 }
 
-static uint32_t
-get_http2_stream_count(unsigned streamid)
+/* Find the closest stream id at or below (le) or above (ge) sub_stream_id
+ * from the keys of the stream, without probing every possible id. */
+static bool
+http2_get_stream_id_closest(unsigned streamid, unsigned sub_stream_id, bool le, unsigned *sub_stream_id_out)
 {
-    uint32_t result = 0;
-    uint32_t key;
+    // HTTP/2 Stream IDs are always 31 bit.
+    unsigned id = sub_stream_id & MASK_HTTP2_STREAMID;
+    bool found = false;
+    unsigned best = 0;
     GHashTable *entry;
     GList *entry_set, *it;
-
-    entry = (GHashTable*)g_hash_table_lookup(streamid_hash, GUINT_TO_POINTER(streamid));
-    if (entry != NULL) {
-        entry_set = g_hash_table_get_keys(entry);
-
-        /* this is a doubly-linked list, g_list_sort has the same time complexity */
-        for (it = entry_set; it != NULL; it = it->next) {
-            key = GPOINTER_TO_UINT(it->data);
-            result = key > result ? key : result;
-        }
-        g_list_free(entry_set);
-    }
-
-    return result;
-}
-
-static bool
-is_http2_stream_contains(unsigned streamid, int sub_stream_id)
-{
-    GHashTable *entry;
 
     entry = (GHashTable*)g_hash_table_lookup(streamid_hash, GUINT_TO_POINTER(streamid));
     if (entry == NULL) {
         return false;
     }
 
-    if (!g_hash_table_contains(entry, GINT_TO_POINTER(sub_stream_id))) {
-        return false;
+    entry_set = g_hash_table_get_keys(entry);
+    for (it = entry_set; it != NULL; it = it->next) {
+        unsigned key = GPOINTER_TO_UINT(it->data);
+        if (le ? key <= id : key >= id) {
+            if (!found || (le ? key > best : key < best)) {
+                best = key;
+                found = true;
+            }
+        }
     }
+    g_list_free(entry_set);
 
-    return true;
+    if (found) {
+        *sub_stream_id_out = best;
+    }
+    return found;
 }
 
 bool
 http2_get_stream_id_le(unsigned streamid, unsigned sub_stream_id, unsigned *sub_stream_id_out)
 {
-    // HTTP/2 Stream IDs are always 31 bit.
-    int max_id = (int)get_http2_stream_count(streamid);
-    int id = (int)(sub_stream_id & MASK_HTTP2_STREAMID);
-    if (id > max_id) {
-        id = max_id;
-    }
-    for (; id >= 0; id--) {
-        if (is_http2_stream_contains(streamid, id)) {
-            *sub_stream_id_out = (unsigned)id;
-            return true;
-        }
-    }
-    return false;
+    return http2_get_stream_id_closest(streamid, sub_stream_id, true, sub_stream_id_out);
 }
 
 bool
 http2_get_stream_id_ge(unsigned streamid, unsigned sub_stream_id, unsigned *sub_stream_id_out)
 {
-    // HTTP/2 Stream IDs are always 31 bit.
-    int max_id = (int)get_http2_stream_count(streamid);
-    for (int id = (int)(sub_stream_id & MASK_HTTP2_STREAMID); id <= max_id; id++) {
-        if (is_http2_stream_contains(streamid, id)) {
-            *sub_stream_id_out = (unsigned)id;
-            return true;
-        }
-    }
-    return false;
+    return http2_get_stream_id_closest(streamid, sub_stream_id, false, sub_stream_id_out);
 }
 
 static bool
@@ -3289,7 +3330,8 @@ dissect_body_data(proto_tree *tree, packet_info *pinfo, http2_session_t* h2sessi
                     boundary_len = boundary_len - 2; /* ignore ending CRLF*/
                     /* We have a potential boundary string */
                     const char *boundary = (char*)tvb_get_string_enc(pinfo->pool, data_tvb, 2, boundary_len, ENC_ASCII | ENC_NA);
-                    if (tvb_strneql(data_tvb, (length - 4) - boundary_len, boundary, boundary_len) == 0) {
+                    /* Check for cases where close-delimiter is followed by CRLF or not */
+                    if ((tvb_strneql(data_tvb, (length - 4) - boundary_len, boundary, boundary_len) == 0) || (tvb_strneql(data_tvb, (length - 2) - boundary_len, boundary, boundary_len) == 0)) {
                         /* We have multipart/mixed */
                         /* Populate the content type so we can dissect the body later */
                         body_info->content_type = wmem_strndup(wmem_file_scope(), "multipart/mixed", 15);
@@ -3328,7 +3370,7 @@ dissect_body_data(proto_tree *tree, packet_info *pinfo, http2_session_t* h2sessi
                     body_info->content_type = wmem_strndup(wmem_file_scope(), "application/json", 16);
                     dissector_handle_t handle = dissector_get_string_handle(media_type_dissector_table, body_info->content_type);
                     metadata_used_for_media_type_handle.media_str = body_info->content_type_parameters;
-                    if (handle) {
+                    if (handle && !PINFO_FD_VISITED(pinfo)) {
                         dissector_add_uint("http2.streamid", stream_info->stream_id, handle);
                     }
                     dissector_try_uint_with_data(stream_id_content_type_dissector_table, stream_id,
@@ -3571,8 +3613,15 @@ dissect_http2_data_partial_body(tvbuff_t *tvb, packet_info *pinfo, http2_session
     proto_tree_add_item(http2_tree, hf_http2_data_data, tvb, offset, length, ENC_NA);
 
     if (stream_info->next_handle) {
+        if (wmem_list_count(pinfo->layers) + 16 >= prefs.gui_max_tree_depth) {
+            proto_tree_add_expert_format(http2_tree, pinfo, &ei_http2_reassembly_error, tvb, offset, length,
+                "Too many nested tunnelled protocols, not dissecting further.");
+            return;
+        }
+        increment_dissection_depth(pinfo);
         stream_info->upgrade_info->from_server = select_http2_flow_index(pinfo, http2_session) == 1;
         call_dissector_only(stream_info->next_handle, tvb_new_subset_remaining(tvb, offset), pinfo, proto_tree_get_parent_tree(proto_tree_get_parent_tree(http2_tree)), stream_info->upgrade_info);
+        decrement_dissection_depth(pinfo);
     }
 }
 
@@ -3683,6 +3732,10 @@ dissect_http2_data_body(tvbuff_t *tvb, packet_info *pinfo, http2_session_t* h2se
     try_init_stream_with_fake_headers(tvb, pinfo, h2session, http2_tree, offset);
 
     http2_stream_info_t *stream_info = get_stream_info(pinfo, h2session, false);
+    if (!PINFO_FD_VISITED(pinfo)) {
+        /* Later passes must see the mode that the first pass used. */
+        stream_info->reassembly_mode_locked = true;
+    }
     if (stream_info->reassembly_mode == HTTP2_DATA_REASSEMBLY_MODE_STREAMING) {
         reassemble_http2_data_according_to_subdissector(tvb, pinfo, h2session, http2_tree, offset, flags, length);
         return;
@@ -3702,13 +3755,11 @@ static const char*
 get_real_header_value(packet_info* pinfo, const char* name, bool the_other_direction)
 {
     http2_header_stream_info_t* header_stream_info;
-    wmem_list_frame_t* frame;
-    wmem_array_t* headers;
-    unsigned i;
     uint32_t name_len;
     uint32_t value_len;
     http2_header_t *hdr;
     char* data;
+    uint8_t* key;
 
     conversation_t* conversation = find_or_create_conversation(pinfo);
     header_stream_info = get_header_stream_info(pinfo, get_http2_session(pinfo, conversation), the_other_direction);
@@ -3716,43 +3767,38 @@ get_real_header_value(packet_info* pinfo, const char* name, bool the_other_direc
         return NULL;
     }
 
-    for (frame = wmem_list_head(header_stream_info->stream_header_list);
-        frame;
-        frame = wmem_list_frame_next(frame))
-    {   /* each frame contains one HEADERS or CONTINUATION frame's headers */
-        headers = (wmem_array_t*)wmem_list_frame_data(frame);
-        if (!headers) {
-            continue;
-        }
-
-        for (i = 0; i < wmem_array_get_count(headers); ++i) {
-            hdr = (http2_header_t*)wmem_array_index(headers, i);
-            if (hdr->type == HTTP2_HD_HEADER_TABLE_SIZE_UPDATE) {
-                continue;
-            }
-
-            /* parsing data as format:
-                   name length (uint32)
-                   name (string)
-                   value length (uint32)
-                   value (string)
-            */
-            data = (char*) hdr->table.data.data;
-            name_len = pntohu32(data);
-            if (strlen(name) == name_len && strncmp(data + 4, name, name_len) == 0) {
-                value_len = pntohu32(data + 4 + name_len);
-                if (4 + name_len + 4 + value_len == hdr->table.data.datalen) {
-                    /* return value */
-                    return (const char*)get_ascii_string(pinfo->pool, (uint8_t*)(data + 4 + name_len + 4), value_len);
-                }
-                else {
-                    return NULL; /* unexpected error */
-                }
-            }
-        }
+    if (!header_stream_info->header_map) {
+        return NULL;
     }
 
-    return NULL;
+    /* Build a key in the format of the header buffers:
+           name length (uint32)
+           name (string)
+    */
+    name_len = (uint32_t)strlen(name);
+    key = (uint8_t*)wmem_alloc(pinfo->pool, 4 + (size_t)name_len);
+    phtonu32(key, name_len);
+    memcpy(key + 4, name, name_len);
+
+    hdr = (http2_header_t*)wmem_map_lookup(header_stream_info->header_map, key);
+    if (!hdr) {
+        return NULL;
+    }
+
+    /* parsing data as format:
+           name length (uint32)
+           name (string)
+           value length (uint32)
+           value (string)
+    */
+    data = (char*) hdr->table.data.data;
+    value_len = pntohu32(data + 4 + name_len);
+    if (4 + name_len + 4 + value_len == hdr->table.data.datalen) {
+        /* return value */
+        return (const char*)get_ascii_string(pinfo->pool, (uint8_t*)(data + 4 + name_len + 4), value_len);
+    }
+
+    return NULL; /* unexpected error */
 }
 
 /* Get header value from current or the other direction stream_header_list */
@@ -3783,11 +3829,21 @@ http2_get_header_value(packet_info *pinfo _U_, const char* name _U_, bool the_ot
 }
 #endif
 
+typedef struct {
+    int32_t connection_window_size;
+    int32_t stream_window_size;
+} packet_window_sizes;
+
+typedef struct {
+    wmem_array_t* sizes;
+    unsigned idx;
+} packet_window_state;
+
 /* Increment or decrement the accumulated connection and/or stream window
  * sizes based on the flow direction, stream ID and increaseWindow parameter.
  * In other words, if increaseWindow is true, then we're processing a
  * WINDOW_UPDATE frame; otherwise, we're processing a DATA frame. (Window
- * size changes from a SETTINGS frame are handled in adjust_existing_window.)
+ * size changes from a SETTINGS frame are applied in get_stream_info_for_id.)
  */
 static void
 adjust_window_size(tvbuff_t *tvb, packet_info *pinfo, http2_session_t* http2_session, proto_tree *http2_tree, uint32_t adjustment, bool increaseWindow)
@@ -3814,28 +3870,46 @@ adjust_window_size(tvbuff_t *tvb, packet_info *pinfo, http2_session_t* http2_ses
      * https://datatracker.ietf.org/doc/html/rfc9113#section-6.9.2
      */
 
+    /* There may be multiple passes, so we must use proto_data to keep state. */
+    packet_window_state* window_state = p_get_proto_data(wmem_file_scope(), pinfo, proto_http2, PROTO_DATA_KEY_WINDOW_SIZES_BEFORE);
+    if (!window_state) {
+        window_state = wmem_new0(wmem_file_scope(), packet_window_state);
+        window_state->sizes = wmem_array_new(wmem_file_scope(), sizeof(packet_window_sizes));
+        p_add_proto_data(wmem_file_scope(), pinfo, proto_http2, PROTO_DATA_KEY_WINDOW_SIZES_BEFORE, window_state);
+    }
+    if (PINFO_FD_VISITED(pinfo)) {
+        unsigned max = wmem_array_get_count(window_state->sizes);
+        if (max == 0) {
+            return;
+        }
+        if (window_state->idx == max) {
+            window_state->idx = 0;
+        }
+    } else {
+        static const packet_window_sizes empty = {0};
+        wmem_array_append(window_state->sizes, &empty, 1);
+    }
+    packet_window_sizes* window_sizes_before = wmem_array_index(window_state->sizes, window_state->idx);
+    window_state->idx++;
+
     /* Always decrease the connection window after sending data,
      * but only increase the connection window for a WINDOW_UPDATE on stream 0 (the connection). */
     if (!increaseWindow || http2_session->current_stream_id == 0) {
-        int32_t* window_size_connection_before = p_get_proto_data(wmem_file_scope(), pinfo, proto_http2, PROTO_DATA_KEY_WINDOW_SIZE_CONNECTION_BEFORE);
         int32_t window_size_connection_after;
         bool window_size_overflow = false;
 
-        if (!window_size_connection_before) {
-            /* There may be multiple passes, so we must use proto_data to keep state */
-            window_size_connection_before = wmem_new0(wmem_file_scope(), int32_t);
-            (*window_size_connection_before) = http2_session->current_connection_window_size[flow_index];
+        if (!PINFO_FD_VISITED(pinfo)) {
+            window_sizes_before->connection_window_size = http2_session->current_connection_window_size[flow_index];
             if (ckd_add(&http2_session->current_connection_window_size[flow_index], http2_session->current_connection_window_size[flow_index], finalAdjustment)) {
                 /* Overflow in the negative direction is unlikely, but check. */
                 http2_session->current_connection_window_size[flow_index] = increaseWindow ? INT32_MAX : INT32_MIN;
             }
-            p_add_proto_data(wmem_file_scope(), pinfo, proto_http2, PROTO_DATA_KEY_WINDOW_SIZE_CONNECTION_BEFORE, window_size_connection_before);
         }
 
         proto_item_set_generated(proto_tree_add_int(http2_tree, hf_http2_calculated_window_size_connection_before,
-                                                    tvb, 0, 0, (*window_size_connection_before)));
+                                                    tvb, 0, 0, window_sizes_before->connection_window_size));
 
-        if (ckd_add(&window_size_connection_after, *window_size_connection_before, finalAdjustment)) {
+        if (ckd_add(&window_size_connection_after, window_sizes_before->connection_window_size, finalAdjustment)) {
             window_size_connection_after = increaseWindow ? INT32_MAX : INT32_MIN;
             window_size_overflow = true;
         }
@@ -3857,24 +3931,20 @@ adjust_window_size(tvbuff_t *tvb, packet_info *pinfo, http2_session_t* http2_ses
      * but only increase the stream window for a WINDOW_UPDATE on stream > 0 (not the connection). */
     if (!increaseWindow || http2_session->current_stream_id > 0) {
         http2_stream_info_t *http2_stream_info = get_stream_info(pinfo, http2_session, increaseWindow);
-        int32_t* window_size_stream_before = p_get_proto_data(wmem_file_scope(), pinfo, proto_http2, PROTO_DATA_KEY_WINDOW_SIZE_STREAM_BEFORE);
         int32_t window_size_stream_after;
         bool window_size_overflow = false;
 
-        if (!window_size_stream_before) {
-            /* There may be multiple passes, so we must use proto_data to keep state */
-            window_size_stream_before = wmem_new0(wmem_file_scope(), int32_t);
-            (*window_size_stream_before) = http2_stream_info->oneway_stream_info[flow_index].current_window_size;
+        if (!PINFO_FD_VISITED(pinfo)) {
+            window_sizes_before->stream_window_size = http2_stream_info->oneway_stream_info[flow_index].current_window_size;
             if (ckd_add(&http2_stream_info->oneway_stream_info[flow_index].current_window_size, http2_stream_info->oneway_stream_info[flow_index].current_window_size, finalAdjustment)) {
-                http2_session->current_connection_window_size[flow_index] = increaseWindow ? INT32_MAX : INT32_MIN;
+                http2_stream_info->oneway_stream_info[flow_index].current_window_size = increaseWindow ? INT32_MAX : INT32_MIN;
             }
-            p_add_proto_data(wmem_file_scope(), pinfo, proto_http2, PROTO_DATA_KEY_WINDOW_SIZE_STREAM_BEFORE, window_size_stream_before);
         }
 
         proto_item_set_generated(proto_tree_add_int(http2_tree, hf_http2_calculated_window_size_stream_before, tvb, 0, 0,
-                                                    (*window_size_stream_before)));
+                                                    window_sizes_before->stream_window_size));
 
-        if (ckd_add(&window_size_stream_after, *window_size_stream_before, finalAdjustment)) {
+        if (ckd_add(&window_size_stream_after, window_sizes_before->stream_window_size, finalAdjustment)) {
             window_size_stream_after = increaseWindow ? INT32_MAX : INT32_MIN;
             window_size_overflow = true;
         }
@@ -4045,26 +4115,6 @@ dissect_http2_rst_stream(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *http
     return offset;
 }
 
-#ifdef HAVE_NGHTTP2
-static void
-adjust_existing_window(void *key _U_, void *value, void *userData)
-{
-    http2_stream_info_t *stream_info = (http2_stream_info_t *)value;
-    http2_adjust_window_t *adjustWindow = (http2_adjust_window_t *)userData;
-    /* "A change to SETTINGS_INITIAL_WINDOW_SIZE can cause the available space
-     * in a flow-control window to become negative," so do not add an expert
-     * info here for becoming negative, but do later if a flow-controlled frame
-     * is sent before the calculated window becomes positive.
-     * https://datatracker.ietf.org/doc/html/rfc9113#section-6.9.2
-     *
-     * This can overflow in extremely unusual situations.
-     */
-    if (ckd_add(&stream_info->oneway_stream_info[adjustWindow->flow_index].current_window_size, stream_info->oneway_stream_info[adjustWindow->flow_index].current_window_size, adjustWindow->windowSizeDiff)) {
-        adjustWindow->overflow = true;
-    }
-}
-#endif
-
 /* Settings */
 static int
 #ifdef HAVE_NGHTTP2
@@ -4090,8 +4140,7 @@ dissect_http2_settings(tvbuff_t* tvb, packet_info* pinfo _U_, http2_session_t* h
 
         ti_settings = proto_tree_add_item(http2_tree, hf_http2_settings, tvb, offset, 6, ENC_NA);
         settings_tree = proto_item_add_subtree(ti_settings, ett_http2_settings);
-        proto_tree_add_item(settings_tree, hf_http2_settings_identifier, tvb, offset, 2, ENC_BIG_ENDIAN);
-        settingsid = tvb_get_ntohs(tvb, offset);
+        proto_tree_add_item_ret_uint(settings_tree, hf_http2_settings_identifier, tvb, offset, 2, ENC_BIG_ENDIAN, &settingsid);
         proto_item_append_text(ti_settings, " - %s",
                                val_to_str(pinfo->pool, settingsid, http2_settings_vals, "Unknown (%u)") );
         offset += 2;
@@ -4144,33 +4193,13 @@ dissect_http2_settings(tvbuff_t* tvb, packet_info* pinfo _U_, http2_session_t* h
                          */
                         flow_index ^= 1;
 
-#ifdef HAVE_NGHTTP2
-                        {
-                            uint32_t previousInitialWindowSize = h2session->initial_new_stream_window_size[flow_index];
-                            int32_t windowSizeDiff = newInitialWindowSize - previousInitialWindowSize;
-
-                            /* "When the value of SETTINGS_INITIAL_WINDOW_SIZE changes,
-                            *  a receiver MUST adjust the size of all stream flow-control
-                            *  windows that it maintains by the difference between the
-                            *  new value and the old value."
-                            * https://www.ietf.org/rfc/rfc9113.html#section-6.9.2-3
-                            */
-                            if (windowSizeDiff != 0) {
-                                http2_adjust_window_t userData;
-
-                                userData.windowSizeDiff = windowSizeDiff;
-                                userData.flow_index = flow_index;
-                                userData.overflow = false;
-
-                                wmem_map_foreach(h2session->per_stream_info, adjust_existing_window, &userData);
-                                if (userData.overflow) {
-                                    expert_add_info(pinfo, ti, &ei_http2_window_size);
-                                }
-                            }
+                        /* Existing streams are adjusted by the difference
+                         * when they are next used, see get_stream_info_for_id().
+                         * The session state is only updated on the first
+                         * pass, so that later passes do not change it. */
+                        if (!PINFO_FD_VISITED(pinfo)) {
+                            h2session->initial_new_stream_window_size[flow_index] = newInitialWindowSize;
                         }
-#endif
-
-                        h2session->initial_new_stream_window_size[flow_index] = newInitialWindowSize;
                     }
                 }
             break;
@@ -4288,7 +4317,7 @@ dissect_http2_push_promise(tvbuff_t *tvb, packet_info *pinfo _U_, http2_session_
     }
 
     /* Add Associate IMSI */
-    dissect_http2_add_assoc_imsi_to_tracked_3gpp_session(tvb, http2_tree, stream_info);
+    dissect_http2_add_assoc_imsi_to_tracked_3gpp_session(tvb, pinfo, http2_tree, stream_info);
 #endif
 
     offset += headlen;
@@ -4664,7 +4693,7 @@ dissect_http2_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* dat
     http2_stream_info_t *stream_info = get_stream_info_for_id(pinfo, http2_session, false, streamid);
 
     /* Add Associate IMSI */
-    dissect_http2_add_assoc_imsi_to_tracked_3gpp_session(tvb, http2_tree, stream_info);
+    dissect_http2_add_assoc_imsi_to_tracked_3gpp_session(tvb, pinfo, http2_tree, stream_info);
 #endif
 
     tap_queue_packet(http2_tap, pinfo, http2_stats);
@@ -5467,6 +5496,8 @@ proto_register_http2(void)
         NULL,
         http2_fake_header_uat_fields
     );
+    /* A record disabled in a parent profile is not inherited */
+    uat_set_enabled_field(fake_headers_uat, 6);
 
     prefs_register_uat_preference(http2_module, "fake_headers", "HTTP2 Fake Headers",
         "A table to define HTTP2 fake headers for parsing a HTTP2 stream conversation that first HEADERS frame is missing.",

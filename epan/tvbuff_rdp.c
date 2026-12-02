@@ -253,7 +253,7 @@ zgfx_write_raw(zgfx_context_t *zgfx, bitstream_t *b, uint32_t count)
 	uint32_t rest, tocopy;
 
 	/* first copy in the output buffer */
-	if (zgfx->outputCount > 65535 - count)
+	if (count > 65535 - zgfx->outputCount)
 		return false;
 
 	if (!bitstream_copyraw(b, &(zgfx->outputSegment[zgfx->outputCount]), count))
@@ -289,7 +289,7 @@ zgfx_write_from_history(zgfx_context_t *zgfx, uint32_t distance, uint32_t count)
 	uint32_t remainingCount, copyTemplateSize, toCopy;
 	uint8_t *outputPtr;
 
-	if (zgfx->outputCount > 65535 - count)
+	if (count > 65535 - zgfx->outputCount)
 		return false;
 
 	remainingCount = count;
@@ -340,7 +340,7 @@ rdp8_decompress_segment(zgfx_context_t *zgfx, tvbuff_t *tvb)
 
 	if (!(flags & ZGX_PACKET_COMPRESSED)) {
 		if (len > 65535) {
-		    return false;
+			return false;
 		}
 		tvbuff_t *raw = tvb_new_subset_remaining(tvb, 1);
 		zgfx_write_history_buffer_tvb(zgfx, raw, len);
@@ -506,6 +506,10 @@ rdp8_decompress(zgfx_context_t *zgfx, wmem_allocator_t *allocator, tvbuff_t *tvb
 		uncompressed_size = tvb_get_uint32(tvb, offset, ENC_LITTLE_ENDIAN);
 		offset += 4;
 
+		/* a segment decompresses to at most sizeof(outputSegment) bytes */
+		if (uncompressed_size == 0 || uncompressed_size > (uint64_t)segment_count * sizeof(zgfx->outputSegment))
+			return NULL;
+
 		output = output_ptr = wmem_alloc(allocator, uncompressed_size);
 		output_consumed = 0;
 		for (i = 0; i < segment_count; i++) {
@@ -516,7 +520,7 @@ rdp8_decompress(zgfx_context_t *zgfx, wmem_allocator_t *allocator, tvbuff_t *tvb
 			if (!rdp8_decompress_segment(zgfx, tvb_new_subset_length(tvb, offset, segment_size))) {
 				wmem_free(allocator, output);
 				return NULL;
-                        }
+			}
 
 			output_consumed += zgfx->outputCount;
 			if (output_consumed > uncompressed_size) {
@@ -529,9 +533,15 @@ rdp8_decompress(zgfx_context_t *zgfx, wmem_allocator_t *allocator, tvbuff_t *tvb
 			offset += segment_size;
 			output_ptr += zgfx->outputCount;
 		}
+		if (output_consumed != uncompressed_size) {
+			/* the segments did not fill the announced size */
+			wmem_free(allocator, output);
+			return NULL;
+		}
 		return tvb_new_real_data(output, uncompressed_size, uncompressed_size);
 	}
 	default:
-		return tvb;
+		/* not a ZGFX descriptor */
+		return NULL;
 	}
 }

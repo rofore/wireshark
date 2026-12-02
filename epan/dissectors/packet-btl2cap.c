@@ -233,6 +233,7 @@ typedef struct _sdu_reassembly_t
     uint32_t last_frame;
     uint16_t tot_len;
     int      cur_off;           /* counter used by reassembly */
+    int      alloc_len;         /* allocated size of reassembled */
 } sdu_reassembly_t;
 
 typedef struct _psm_data_t {
@@ -254,6 +255,7 @@ typedef struct _btl2cap_frame_data_t
     /* LE frames info */
     unsigned first_fragment : 1; /* 0 = No, 1 = First or only fragment*/
     unsigned more_fragments : 1; /* 0 = Last fragment, 1 = more fragments*/
+    unsigned too_short : 1;      /* 1 = First frame too short for the SDU length */
 } btl2cap_frame_data_t;
 
 static const value_string command_code_vals[] = {
@@ -684,7 +686,7 @@ dissect_connrequest(tvbuff_t *tvb, int offset, packet_info *pinfo,
     if (p_get_proto_data(pinfo->pool, pinfo, proto_btl2cap, PROTO_DATA_BTL2CAP_PSM ) == NULL) {
         uint16_t *value_data;
 
-        value_data = wmem_new(wmem_file_scope(), uint16_t);
+        value_data = wmem_new(pinfo->pool, uint16_t);
         *value_data = psm;
 
         p_add_proto_data(pinfo->pool, pinfo, proto_btl2cap, PROTO_DATA_BTL2CAP_PSM, value_data);
@@ -1139,6 +1141,7 @@ dissect_l2cap_credit_based_connrequest(tvbuff_t *tvb, int offset, packet_info *p
     uint32_t     psm;
     uint32_t     scid;
     uint32_t     cid_index;
+    int          end_offset = offset + length;
 
     proto_tree_add_item_ret_uint(command_tree, hf_btl2cap_le_psm, tvb, offset, 2, ENC_LITTLE_ENDIAN, &psm);
     if (psm < 0x80) {
@@ -1157,7 +1160,7 @@ dissect_l2cap_credit_based_connrequest(tvbuff_t *tvb, int offset, packet_info *p
     offset += 2;
 
     cid_index = 0;
-    while (offset < length + 8) {
+    while (offset < end_offset) {
         proto_tree_add_item_ret_uint(command_tree, hf_btl2cap_scid, tvb, offset, 2, ENC_LITTLE_ENDIAN, &scid);
         offset += 2;
 
@@ -1318,6 +1321,7 @@ dissect_l2cap_credit_based_connresponse(tvbuff_t *tvb, int offset, packet_info *
 {
     uint32_t           dcid;
     uint32_t           cid_index;
+    int                end_offset = offset + length;
 
     proto_tree_add_item(tree, hf_btl2cap_option_mtu, tvb, offset, 2, ENC_LITTLE_ENDIAN);
     offset += 2;
@@ -1332,7 +1336,7 @@ dissect_l2cap_credit_based_connresponse(tvbuff_t *tvb, int offset, packet_info *
     offset += 2;
 
     cid_index = 0;
-    while (offset < length + 8) {
+    while (offset < end_offset) {
         proto_tree_add_item_ret_uint(tree, hf_btl2cap_dcid, tvb, offset, 2, ENC_LITTLE_ENDIAN, &dcid);
         offset += 2;
 
@@ -1440,11 +1444,17 @@ dissect_movechanrequest(tvbuff_t *tvb, int offset, packet_info *pinfo, proto_tre
 }
 
 static int
-dissect_options(tvbuff_t *tvb, int offset, packet_info *pinfo _U_, proto_tree *tree, int length, config_data_t *config_data)
+dissect_options(tvbuff_t *tvb, int offset, packet_info *pinfo, proto_tree *tree, int length, config_data_t *config_data)
 {
     proto_item *ti_option;
     proto_tree *ti_option_subtree;
     uint8_t     option_type, option_length;
+    int         option_offset;
+
+    /* The channel configuration is only updated on the first pass, so
+       that later passes in any order see the same state. */
+    if (PINFO_FD_VISITED(pinfo))
+        config_data = NULL;
 
     if (config_data) {
         config_data->mode     = L2CAP_BASIC_MODE;
@@ -1464,19 +1474,18 @@ dissect_options(tvbuff_t *tvb, int offset, packet_info *pinfo _U_, proto_tree *t
         proto_tree_add_item(ti_option_subtree, hf_btl2cap_option_type, tvb, offset, 1, ENC_LITTLE_ENDIAN);
         proto_tree_add_item(ti_option_subtree, hf_btl2cap_option_length, tvb, offset + 1, 1, ENC_LITTLE_ENDIAN);
         offset += 2;
+        option_offset = offset;
 
         if (option_length != 0) {
             switch (option_type) {
             case 0x01: /* MTU */
                 proto_tree_add_item(ti_option_subtree, hf_btl2cap_option_mtu, tvb, offset, 2, ENC_LITTLE_ENDIAN);
-                offset += 2;
 
                 proto_item_append_text(ti_option, "MTU");
                 break;
 
             case 0x02: /* Flush timeout */
                 proto_tree_add_item(ti_option_subtree, hf_btl2cap_option_flushTO, tvb, offset, 2, ENC_LITTLE_ENDIAN);
-                offset += 2;
 
                 proto_item_append_text(ti_option, "Flush Timeout");
                 break;
@@ -1501,7 +1510,6 @@ dissect_options(tvbuff_t *tvb, int offset, packet_info *pinfo _U_, proto_tree *t
                 offset += 4;
 
                 proto_tree_add_item(ti_option_subtree, hf_btl2cap_option_delayvariation, tvb, offset, 4, ENC_LITTLE_ENDIAN);
-                offset += 4;
 
                 proto_item_append_text(ti_option, "QOS");
                 break;
@@ -1528,14 +1536,12 @@ dissect_options(tvbuff_t *tvb, int offset, packet_info *pinfo _U_, proto_tree *t
                 offset += 2;
 
                 proto_tree_add_item(ti_option_subtree, hf_btl2cap_option_mps, tvb, offset, 2, ENC_LITTLE_ENDIAN);
-                offset += 2;
 
                 proto_item_append_text(ti_option, "Retransmission and Flow Control");
                 break;
 
             case 0x05: /* FCS */
                 proto_tree_add_item(ti_option_subtree, hf_btl2cap_option_fcs, tvb, offset, 1, ENC_LITTLE_ENDIAN);
-                offset += 1;
 
                 proto_item_append_text(ti_option, "FCS");
                 break;
@@ -1557,7 +1563,6 @@ dissect_options(tvbuff_t *tvb, int offset, packet_info *pinfo _U_, proto_tree *t
                 offset += 4;
 
                 proto_tree_add_item(ti_option_subtree, hf_btl2cap_option_flush_to_us, tvb, offset, 4, ENC_LITTLE_ENDIAN);
-                offset += 4;
 
                 proto_item_append_text(ti_option, "Extended Flow Specification");
                 break;
@@ -1568,17 +1573,16 @@ dissect_options(tvbuff_t *tvb, int offset, packet_info *pinfo _U_, proto_tree *t
                     config_data->maxwindowsize = tvb_get_letohs(tvb, offset);
                 }
                 proto_tree_add_item(ti_option_subtree, hf_btl2cap_option_window, tvb, offset, 2, ENC_LITTLE_ENDIAN);
-                offset += 2;
 
                 proto_item_append_text(ti_option, "Extended Window Size");
                 break;
 
             default:
                 proto_item_append_text(ti_option, "unknown");
-                offset += option_length;
                 break;
             }
         }
+        offset = option_offset + option_length;
         length -= (option_length + 2);
     }
     return offset;
@@ -1658,7 +1662,7 @@ dissect_configrequest(tvbuff_t *tvb, int offset, packet_info *pinfo,
         } else {
             config_data = NULL;
         }
-        if (config_data != NULL) {
+        if (config_data != NULL && !PINFO_FD_VISITED(pinfo)) {
             /* Reset config_data that might have been set by an earlier
              * Configure Request that failed.
              */
@@ -2290,7 +2294,7 @@ dissect_b_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
         if (p_get_proto_data(pinfo->pool, pinfo, proto_btl2cap, PROTO_DATA_BTL2CAP_PSM ) == NULL) {
             uint16_t *value_data;
 
-            value_data = wmem_new(wmem_file_scope(), uint16_t);
+            value_data = wmem_new(pinfo->pool, uint16_t);
             *value_data = psm;
 
             p_add_proto_data(pinfo->pool, pinfo, proto_btl2cap, PROTO_DATA_BTL2CAP_PSM, value_data);
@@ -2306,7 +2310,7 @@ dissect_b_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
         if (bt_uuid && p_get_proto_data(pinfo->pool, pinfo, proto_bluetooth, PROTO_DATA_BLUETOOTH_SERVICE_UUID) == NULL) {
             char *value_data;
 
-            value_data = wmem_strdup(wmem_file_scope(), print_numeric_bluetooth_uuid(pinfo->pool, &uuid));
+            value_data = wmem_strdup(pinfo->pool, print_numeric_bluetooth_uuid(pinfo->pool, &uuid));
 
             p_add_proto_data(pinfo->pool, pinfo, proto_bluetooth, PROTO_DATA_BLUETOOTH_SERVICE_UUID, value_data);
         }
@@ -2360,22 +2364,28 @@ dissect_le_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     if ((!pinfo->fd->visited) && (config_data) && !is_retransmit) {
         btl2cap_frame_data = wmem_new0(wmem_file_scope(), btl2cap_frame_data_t);
         if (config_data->segmentation_started == 1) {
-            config_data->segment_len_rem = config_data->segment_len_rem - length;
-            if (config_data->segment_len_rem > 0) {
+            if (config_data->segment_len_rem > length) {
+                config_data->segment_len_rem = config_data->segment_len_rem - length;
                 btl2cap_frame_data->more_fragments = 1;
             } else {
                 btl2cap_frame_data->more_fragments = 0;
                 config_data->segmentation_started = 0;
                 config_data->segment_len_rem = 0;
             }
+        } else if (length < 2) {
+            /* First Frame in this SDU, but too short for the SDU length */
+            btl2cap_frame_data->too_short = 1;
+            config_data->segmentation_started = 0;
+            config_data->segment_len_rem = 0;
         } else {
             /* First Frame in this SDU, SDU length is present */
             uint16_t sdu_length;
 
             sdu_length = tvb_get_letohs(tvb, offset);
             btl2cap_frame_data->first_fragment = 1;
-            if (sdu_length == length - 2) {
-                /* Complete SDU no segmentation */
+            if (sdu_length <= length - 2) {
+                /* Complete SDU no segmentation (or malformed, if the
+                 * SDU length is shorter than the payload) */
                 btl2cap_frame_data->more_fragments = 0;
                 config_data->segmentation_started = 0;
                 config_data->segment_len_rem = 0;
@@ -2407,7 +2417,7 @@ dissect_le_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
         if (p_get_proto_data(pinfo->pool, pinfo, proto_btl2cap, PROTO_DATA_BTL2CAP_PSM) == NULL) {
             uint16_t *value_data;
 
-            value_data = wmem_new(wmem_file_scope(), uint16_t);
+            value_data = wmem_new(pinfo->pool, uint16_t);
             *value_data = psm;
 
             p_add_proto_data(pinfo->pool, pinfo, proto_btl2cap, PROTO_DATA_BTL2CAP_PSM, value_data);
@@ -2423,7 +2433,7 @@ dissect_le_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
         if (bt_uuid && p_get_proto_data(pinfo->pool, pinfo, proto_bluetooth, PROTO_DATA_BLUETOOTH_SERVICE_UUID) == NULL) {
             char *value_data;
 
-            value_data = wmem_strdup(wmem_file_scope(), print_numeric_bluetooth_uuid(pinfo->pool, &uuid));
+            value_data = wmem_strdup(pinfo->pool, print_numeric_bluetooth_uuid(pinfo->pool, &uuid));
 
             p_add_proto_data(pinfo->pool, pinfo, proto_bluetooth, PROTO_DATA_BLUETOOTH_SERVICE_UUID, value_data);
         }
@@ -2439,10 +2449,24 @@ dissect_le_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
         proto_item_set_generated(psm_item);
     }/*psm*/
 
+    if (btl2cap_frame_data->too_short) {
+        expert_add_info_format(pinfo, btl2cap_tree, &ei_btl2cap_length_bad,
+                "Length too short for the SDU length: %u", length);
+        proto_tree_add_item(btl2cap_tree, hf_btl2cap_payload, tvb, offset, length, ENC_NA);
+        return tvb_captured_length(tvb);
+    }
+
     if (btl2cap_frame_data->first_fragment) {
-        proto_tree_add_item(btl2cap_tree, hf_btl2cap_le_sdu_length, tvb, offset, 2, ENC_LITTLE_ENDIAN);
+        proto_item *sdu_length_item;
+        uint32_t    sdu_length;
+
+        sdu_length_item = proto_tree_add_item_ret_uint(btl2cap_tree, hf_btl2cap_le_sdu_length, tvb, offset, 2, ENC_LITTLE_ENDIAN, &sdu_length);
         offset += 2;
         length = length - 2;
+        if (sdu_length < length) {
+            expert_add_info_format(pinfo, sdu_length_item, &ei_btl2cap_sdulength_bad,
+                    "SDU length less than length of first packet (%u < %u)", sdu_length, length);
+        }
     }
     pinfo->fragmented = true;
     frag_btl2cap_le_sdu = fragment_add_seq_next(&btl2cap_le_sdu_reassembly_table,
@@ -2575,27 +2599,29 @@ dissect_i_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     uint16_t          sdulen;
     sdu_reassembly_t *mfp      = NULL;
     uint16_t          psm      = (psm_data ? psm_data->psm : 0);
+    int               control_length;
 
+    control_length = offset;
     offset = dissect_i_frame_control_field(tvb, pinfo, btl2cap_tree, offset, config_data, &segment);
+    control_length = offset - control_length;
 
     /*Segmented frames with SAR = start have an extra SDU length header field*/
     if (segment == 0x01) {
         proto_item *pi;
 
-        sdulen = tvb_get_letohs(tvb, offset);
-        pi = proto_tree_add_item(btl2cap_tree, hf_btl2cap_sdulength, tvb, offset, 2, ENC_LITTLE_ENDIAN);
+        pi = proto_tree_add_item_ret_uint16(btl2cap_tree, hf_btl2cap_sdulength, tvb, offset, 2, ENC_LITTLE_ENDIAN, &sdulen);
         offset += 2;
 
 
         /* Detect malformed data */
 
-        if (length <= 6) {
+        if (length <= control_length + 4) {
             expert_add_info_format(pinfo, pi, &ei_btl2cap_sdulength_bad,
                     "SDU length too short: %u", length);
             THROW(ReportedBoundsError);
         }
 
-        length -= 6; /*Control, SDUlength, FCS*/
+        length -= control_length + 4; /*Control, SDUlength, FCS*/
 
         if (sdulen < length) {
             sdulen = length;
@@ -2608,9 +2634,10 @@ dissect_i_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
             mfp->first_frame = pinfo->num;
             mfp->last_frame  = 0;
             mfp->tot_len     = sdulen;
-            mfp->reassembled = (uint8_t *) wmem_alloc(wmem_file_scope(), sdulen);
-            tvb_memcpy(tvb, mfp->reassembled, offset, length);
+            /* Allocate what has arrived, not the SDU length the packet claims */
+            mfp->reassembled = (uint8_t *) tvb_memdup(wmem_file_scope(), tvb, offset, length);
             mfp->cur_off     = length;
+            mfp->alloc_len   = length;
             wmem_tree_insert32(config_data->start_fragments, pinfo->num, mfp);
         } else {
             mfp              = (sdu_reassembly_t *)wmem_tree_lookup32(config_data->start_fragments, pinfo->num);
@@ -2622,17 +2649,21 @@ dissect_i_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
             col_append_frame_number(pinfo, COL_INFO, "[Reassembled in #%u] ", mfp->last_frame);
         }
     } else {
-        if (length <= 4) {
+        if (length <= control_length + 2) {
             expert_add_info_format(pinfo, btl2cap_tree, &ei_btl2cap_length_bad,
                     "Control / FCS length too short: %u", length);
             THROW(ReportedBoundsError);
         }
-        length -= 4; /*Control, FCS*/
+        length -= control_length + 2; /*Control, FCS*/
     }
     if (segment == 0x02 || segment == 0x03) {
         mfp = (sdu_reassembly_t *)wmem_tree_lookup32_le(config_data->start_fragments, pinfo->num);
         if (!pinfo->fd->visited) {
             if (mfp != NULL && !mfp->last_frame && (mfp->tot_len>=mfp->cur_off + length)) {
+                if (mfp->cur_off + length > mfp->alloc_len) {
+                    mfp->alloc_len = MIN(MAX(mfp->cur_off + length, 2 * mfp->alloc_len), mfp->tot_len);
+                    mfp->reassembled = (uint8_t *) wmem_realloc(wmem_file_scope(), mfp->reassembled, mfp->alloc_len);
+                }
                 tvb_memcpy(tvb, mfp->reassembled + mfp->cur_off, offset, length);
                 mfp->cur_off += length;
                 if (segment == 0x02) {
@@ -2666,7 +2697,7 @@ dissect_i_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
             if (p_get_proto_data(pinfo->pool, pinfo, proto_btl2cap, PROTO_DATA_BTL2CAP_PSM ) == NULL) {
                 uint16_t *value_data;
 
-                value_data = wmem_new(wmem_file_scope(), uint16_t);
+                value_data = wmem_new(pinfo->pool, uint16_t);
                 *value_data = psm;
 
                 p_add_proto_data(pinfo->pool, pinfo, proto_btl2cap, PROTO_DATA_BTL2CAP_PSM, value_data);
@@ -2679,12 +2710,12 @@ dissect_i_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
             uuid.data[0] = bt_uuid >> 8;
             uuid.data[1] = bt_uuid & 0xFF;
 
-            if (bt_uuid && p_get_proto_data(pinfo->pool, pinfo, proto_btl2cap, PROTO_DATA_BLUETOOTH_SERVICE_UUID) == NULL) {
+            if (bt_uuid && p_get_proto_data(pinfo->pool, pinfo, proto_bluetooth, PROTO_DATA_BLUETOOTH_SERVICE_UUID) == NULL) {
                 char *value_data;
 
-                value_data = wmem_strdup(wmem_file_scope(), print_numeric_bluetooth_uuid(pinfo->pool, &uuid));
+                value_data = wmem_strdup(pinfo->pool, print_numeric_bluetooth_uuid(pinfo->pool, &uuid));
 
-                p_add_proto_data(pinfo->pool, pinfo, proto_btl2cap, PROTO_DATA_BLUETOOTH_SERVICE_UUID, value_data);
+                p_add_proto_data(pinfo->pool, pinfo, proto_bluetooth, PROTO_DATA_BLUETOOTH_SERVICE_UUID, value_data);
             }
 
             if (psm < BTL2CAP_DYNAMIC_PSM_START) {
@@ -2858,7 +2889,7 @@ dissect_btl2cap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
     if (p_get_proto_data(pinfo->pool, pinfo, proto_btl2cap, PROTO_DATA_BTL2CAP_CID ) == NULL) {
         uint16_t *value_data;
 
-        value_data = wmem_new(wmem_file_scope(), uint16_t);
+        value_data = wmem_new(pinfo->pool, uint16_t);
         *value_data = cid;
 
         p_add_proto_data(pinfo->pool, pinfo, proto_btl2cap, PROTO_DATA_BTL2CAP_CID, value_data);
@@ -3062,7 +3093,7 @@ dissect_btl2cap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
         if (p_get_proto_data(pinfo->pool, pinfo, proto_btl2cap, PROTO_DATA_BTL2CAP_PSM ) == NULL) {
             uint16_t *value_data;
 
-            value_data = wmem_new(wmem_file_scope(), uint16_t);
+            value_data = wmem_new(pinfo->pool, uint16_t);
             *value_data = psm;
 
             p_add_proto_data(pinfo->pool, pinfo, proto_btl2cap, PROTO_DATA_BTL2CAP_PSM, value_data);
@@ -3102,7 +3133,7 @@ dissect_btl2cap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
             if (bt_uuid && p_get_proto_data(pinfo->pool, pinfo, proto_bluetooth, PROTO_DATA_BLUETOOTH_SERVICE_UUID ) == NULL) {
                 char* value_data;
 
-                value_data = wmem_strdup(wmem_file_scope(), print_numeric_bluetooth_uuid(pinfo->pool, &uuid));
+                value_data = wmem_strdup(pinfo->pool, print_numeric_bluetooth_uuid(pinfo->pool, &uuid));
 
                 p_add_proto_data(pinfo->pool, pinfo, proto_bluetooth, PROTO_DATA_BLUETOOTH_SERVICE_UUID, value_data);
             }

@@ -18,6 +18,9 @@
 
 #include "welcome_page.h"
 #include <ui_welcome_page.h>
+#include <ui/qt/utils/color_utils.h>
+#include <ui/qt/utils/font_manager.h>
+#include <ui/qt/utils/zoom_scaling.h>
 #include <ui/qt/utils/qt_ui_utils.h>
 #include <ui/qt/utils/theme_manager.h>
 #include <ui/qt/models/recentcapturefiles_list_model.h>
@@ -26,12 +29,16 @@
 
 #include "main_application.h"
 
+#include <QAction>
+#include <QBoxLayout>
 #include <QClipboard>
+#include <QDate>
 #include <QDesktopServices>
 #include <QDir>
 #include <QListWidget>
 #include <QMenu>
 #include <QResizeEvent>
+#include <QTimer>
 #include <QUrl>
 #include <QWidget>
 
@@ -39,18 +46,28 @@
 #define VERSION_FLAVOR ""
 #endif
 
+static bool isSharkDay()
+{
+    const QDate today = QDate::currentDate();
+    return (today.month() == 4 && today.day() == 1) ||
+           (today.month() == 7 && today.day() == 14);
+}
+
 WelcomePage::WelcomePage(QWidget *parent) :
     QFrame(parent),
     welcome_ui_(new Ui::WelcomePage),
-    #ifdef Q_OS_MAC
+    #ifdef Q_OS_MACOS
     show_in_str_(tr("Show in Finder")),
     #else
     show_in_str_(tr("Show in Folder")),
     #endif
-    splash_overlay_(NULL)
+    splash_overlay_(NULL),
+    shark_summoned_(false),
+    shark_dismissed_(false)
 
 {
     welcome_ui_->setupUi(this);
+    ZoomScaling::scaleSizeLimits(welcome_ui_->sidebarContainer);
 
     setContentsMargins(0, 0, 0, 0);
     setAccessibleName(tr("Welcome page"));
@@ -61,6 +78,11 @@ WelcomePage::WelcomePage(QWidget *parent) :
     welcome_ui_->sidebarContainer->setVisible(false);
 
     updateStyleSheets();
+    connect(ThemeManager::instance(), &ThemeManager::themeChanged,
+            this, &WelcomePage::updateStyleSheets);
+    // The column breakpoint depends on the zoomed text size.
+    connect(FontManager::instance(), &FontManager::zoomChanged,
+            this, &WelcomePage::updateSidebarLayout);
 
     /* Handle Recent Capture Files List */
     // In welcome_page.cpp or wherever the list is created
@@ -85,15 +107,19 @@ WelcomePage::WelcomePage(QWidget *parent) :
     connect(welcome_ui_->openFileSectionRecentList, &QListView::customContextMenuRequested,
         this, &WelcomePage::showCaptureFilesContextMenu);
 
-    if (WorkspaceState::instance()->recentCaptureFiles().size() > 0) {
-        welcome_ui_->openFileSectionLabel->setVisible(true);
-        welcome_ui_->openFileSectionRecentList->setVisible(true);
-    } else {
-        welcome_ui_->openFileSectionLabel->setVisible(false);
-        welcome_ui_->openFileSectionRecentList->setVisible(false);
-    }
+    // Show the Open section only when there are recent files, and keep it
+    // (and the layout) up to date as files are added or removed.
+    auto updateOpenSection = [this]() {
+        bool has_recent = !WorkspaceState::instance()->recentCaptureFiles().isEmpty();
+        welcome_ui_->openFileSectionLabel->setVisible(has_recent);
+        welcome_ui_->openFileSectionRecentList->setVisible(has_recent);
+        updateSidebarLayout();
+    };
+    updateOpenSection();
+    connect(WorkspaceState::instance(), &WorkspaceState::recentCaptureFilesChanged, this, updateOpenSection);
+    connect(WorkspaceState::instance(), &WorkspaceState::stateLoaded, this, updateOpenSection);
 
-#ifdef Q_OS_MAC
+#ifdef Q_OS_MACOS
     welcome_ui_->openFileSectionRecentList->setAttribute(Qt::WA_MacShowFocusRect, false);
 #endif
 
@@ -108,6 +134,16 @@ WelcomePage::WelcomePage(QWidget *parent) :
             mainApp->doTriggerMenuItem(MainApplication::CaptureOptionsDialog);
         });
     }
+
+    // Added to the page rather than to a menu, so that it only works while
+    // the page is shown. The Keyboard Shortcuts dialog lists it from here.
+    auto *shark_action = new QAction(tr("Summon the Shark"), this);
+    shark_action->setToolTip(tr("Something lurks beneath the surface…"));
+    shark_action->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::SHIFT | Qt::Key_B));
+    connect(shark_action, &QAction::triggered, this, &WelcomePage::summonShark);
+    addAction(shark_action);
+    connect(welcome_ui_->sharkSwimRow, &SharkSwimWidget::dismissRequested, this, &WelcomePage::dismissShark);
+    connect(welcome_ui_->sharkSwimRow, &SharkSwimWidget::hiddenOnSharkDayToggled, this, &WelcomePage::setSharkHidden);
 
     splash_overlay_ = new SplashOverlay(this);
 }
@@ -157,6 +193,8 @@ void WelcomePage::appInitialized()
     // Ensure sidebar layout adapts to the restored window size.
     // resizeEvent may have fired before the layout was finalized.
     updateSidebarLayout();
+
+    welcome_ui_->sharkSwimRow->swim();
 }
 
 void WelcomePage::applySidebarPreferences()
@@ -177,6 +215,8 @@ void WelcomePage::applySidebarPreferences()
 
     welcome_ui_->learnSectionCard->setVisible(recent.gui_welcome_page_sidebar_learn_visible);
 
+    updateSharkRow();
+
     // Hide the entire sidebar container when all sidebar widgets are disabled,
     // so the main content area can expand to fill the full window width.
     bool sidebar_visible = slidesAreVisible || recent.gui_welcome_page_sidebar_learn_visible;
@@ -184,10 +224,42 @@ void WelcomePage::applySidebarPreferences()
 
     // Ensure sidebar layout adapts to the restored window size.
     // (XXX - This really only needs to happen if one of the cards is switching
-    // to visibile, and only if this is the first time being shown or if a
+    // to visible, and only if this is the first time being shown or if a
     // ResizeEvent occurred while hidden. But preference changes should be
     // rare.)
     updateSidebarLayout();
+}
+
+void WelcomePage::updateSharkRow()
+{
+    welcome_ui_->sharkSwimRow->setHiddenOnSharkDay(recent.gui_welcome_page_shark_hidden);
+    welcome_ui_->sharkSwimRow->setVisible((isSharkDay() && !recent.gui_welcome_page_shark_hidden && !shark_dismissed_) ||
+                                          shark_summoned_);
+}
+
+void WelcomePage::summonShark()
+{
+    shark_summoned_ = true;
+    updateSharkRow();
+
+    // Queued, so that the layout gives the newly shown row its width first.
+    QTimer::singleShot(0, welcome_ui_->sharkSwimRow, &SharkSwimWidget::swim);
+}
+
+void WelcomePage::dismissShark()
+{
+    shark_summoned_ = false;
+    shark_dismissed_ = true;
+    updateSharkRow();
+}
+
+void WelcomePage::setSharkHidden(bool hidden)
+{
+    if (hidden)
+        shark_summoned_ = false;
+    recent.gui_welcome_page_shark_hidden = hidden;
+    write_recent();
+    updateSharkRow();
 }
 
 bool WelcomePage::event(QEvent *event)
@@ -228,6 +300,10 @@ void WelcomePage::showEvent(QShowEvent *event)
     // (especially on macOS with restored window positions). Ensure the
     // sidebar layout adapts to the actual available space.
     updateSidebarLayout();
+
+    // While the splash overlay is up, appInitialized() starts the swim.
+    if (!splash_overlay_)
+        welcome_ui_->sharkSwimRow->swim();
 }
 
 /*
@@ -252,11 +328,11 @@ void WelcomePage::showEvent(QShowEvent *event)
  *                of compact state. This is stable because sizeHint()
  *                reports what the widget *wants*, while compact mode is
  *                enforced via setMaximumHeight().
- *   - learnMax:  LearnCardWidget::maximumHeight()  (from .ui: 240)
+ *   - learnMax:  LearnCardWidget::maximumHeight()  (from .ui: 260)
  *   - learnMin:  LearnCardWidget::minimumHeight()   (from .ui: 110)
  *   - spacing:   sidebarLayout->spacing()            (from .ui: 16)
  *
- * Hysteresis (kHysteresis = 20px):
+ * Hysteresis (20px at zoom 0, scaled with the zoom level):
  *   Without hysteresis, at the exact collapse threshold the layout
  *   oscillates: collapsing a widget frees space, which satisfies the
  *   expand threshold, which expands, which exceeds the threshold again.
@@ -278,12 +354,12 @@ void WelcomePage::showEvent(QShowEvent *event)
  *
  * Decision zones (with current widget sizes):
  *
- *   available >= 636 (linksExpandAt)
+ *   available >= 656 (linksExpandAt)
  *     -> full tips + expanded links
  *
- *   available >= 506 (tipsExpandAt)  and  < 636
+ *   available >= 506 (tipsExpandAt)  and  < 656
  *     -> full tips + collapsed links
- *     (between 616-635: hysteresis zone for links -- keeps current state
+ *     (between 636-655: hysteresis zone for links -- keeps current state
  *      if already expanded, won't re-expand if collapsed)
  *
  *   available >= 486 (tipsCompactAt)  and  < 506
@@ -299,11 +375,29 @@ void WelcomePage::showEvent(QShowEvent *event)
  */
 void WelcomePage::updateSidebarLayout()
 {
+    // Open and Capture go side-by-side if preferred, there are recent files
+    // to list, and each column gets at least min_column_width; otherwise
+    // they are stacked. The container width doesn't depend on the direction,
+    // so this can't oscillate.
+    // Both are zoom level 0 design values, scaled because the columns hold
+    // zoomed text.
+    const int min_column_width = ZoomScaling::scaledPixels(320);
+    QBoxLayout *content = welcome_ui_->mainContentLayout;
+    const int column_spacing = ZoomScaling::scaledPixels(24);
+    bool sideBySide = recent.gui_welcome_page_side_by_side &&
+            !WorkspaceState::instance()->recentCaptureFiles().isEmpty() &&
+            welcome_ui_->mainContentContainer->width() >= 2 * min_column_width + column_spacing;
+    content->setDirection(sideBySide ? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom);
+    content->setSpacing(sideBySide ? column_spacing : -1);
+    content->setStretch(0, sideBySide ? 1 : 0);
+    content->setStretch(1, sideBySide ? 1 : 0);
+
     int available = welcome_ui_->sidebarContainer->height();
     if (available <= 0)
         return;
 
-    static const int kHysteresis = 20;
+    // Compared with zoomed heights, so the band is scaled like them.
+    const int hysteresis = ZoomScaling::scaledPixels(20);
 
     int spacing = welcome_ui_->sidebarLayout->spacing();
     int tipsFull = welcome_ui_->tipsSectionCard->sizeHint().height();
@@ -315,13 +409,13 @@ void WelcomePage::updateSidebarLayout()
 
     // Level 1: links collapse when full tips + expanded learn don't fit.
     int linksCollapseAt = tipsFull + spacing + learnMax;
-    int linksExpandAt = linksCollapseAt + kHysteresis;
+    int linksExpandAt = linksCollapseAt + hysteresis;
 
     // Level 2: tips compact when full tips + collapsed learn don't fit.
     int tipsCompactAt = tipsFull + spacing + learnMin;
-    int tipsExpandAt = tipsCompactAt + kHysteresis;
+    int tipsExpandAt = tipsCompactAt + hysteresis;
 
-    bool collapseLinks = welcome_ui_->learnSectionCard->isLinksCollapsed();
+    bool collapseLinks;
     bool compactTips = welcome_ui_->tipsSectionCard->isCompactMode();
 
     if (available >= linksExpandAt) {
@@ -376,7 +470,12 @@ void WelcomePage::showCaptureFilesContextMenu(QPoint pos)
 
 void WelcomePage::updateStyleSheets()
 {
-    setStyleSheet(ThemeManager::styleSheet(QStringLiteral("welcome-page")));
+    QString welcome_ss = ThemeManager::styleSheet(QStringLiteral("welcome-page"));
+#if !defined(Q_OS_WIN)
+    // Same hover fill as the other item views.
+    welcome_ss += ColorUtils::itemHoverStyleSheet(QStringLiteral("QAbstractItemView"));
+#endif
+    setStyleSheet(welcome_ss);
 
     /* LearnCardWidget and CaptureCardWidget manage their own stylesheets */
 }

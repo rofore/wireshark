@@ -2143,8 +2143,27 @@ static wmem_tree_t *requests;
 static wmem_tree_t *fragments;
 static wmem_tree_t *handle_to_uuid;
 
+/* Declaration handles only, per server: [interface, adapter, bd_addr] ->
+ * handle -> frame -> handle_data_t. They let the service and characteristic
+ * of a handle be found with a nearest-lower-handle lookup instead of trying
+ * every lower handle value. One tree per kind of lookup. */
+enum decl_kind {
+    DECL_SERVICE,       /* service declaration */
+    DECL_SERVICE_CHAR,  /* service or characteristic */
+    DECL_CHAR_DECL,     /* include or characteristic declaration */
+    DECL_KIND_COUNT
+};
+static wmem_tree_t *decl_handles[DECL_KIND_COUNT];
+
+/* Skipped entries (declarations that do not match or only exist in later
+ * frames) tolerated while looking for the nearest declaration. */
+#define BTATT_MAX_DECL_SKIP 64
+
+/* Maximum length of an ATT attribute value (Core spec Vol 3 Part F 3.2.9) */
+#define BTATT_MAX_VALUE_LEN 512
+
 static dissector_handle_t btatt_handle;
-static dissector_handle_t btgatt_handle;
+//static dissector_handle_t btgatt_handle;
 static dissector_handle_t http_handle;
 static dissector_handle_t usb_hid_boot_keyboard_input_report_handle;
 static dissector_handle_t usb_hid_boot_keyboard_output_report_handle;
@@ -3192,7 +3211,7 @@ static const value_string cycling_power_feature_sensor_measurement_context_vals[
     {0x0, NULL}
 };
 
-static const value_string body_composition_feature_mass_measurement_resolution_vals[] = {
+static const value_string mass_measurement_resolution_vals[] = {
     {0x00,   "Not Specified"},
     {0x01,   "Resolution of 0.5 kg or 1 lb"},
     {0x02,   "Resolution of 0.2 kg or 0.5 lb"},
@@ -3217,18 +3236,6 @@ static const value_string weight_scale_feature_height_measurement_resolution_val
     {0x01,   "Resolution of 0.01 meter or 1 inch"},
     {0x02,   "Resolution of 0.005 meter or 0.5 inch"},
     {0x03,   "Resolution of 0.001 meter or 0.1 inch"},
-    {0x0, NULL}
-};
-
-static const value_string weight_scale_feature_weight_measurement_resolution_vals[] = {
-    {0x00,   "Not Specified"},
-    {0x01,   "Resolution of 0.5 kg or 1 lb"},
-    {0x02,   "Resolution of 0.2 kg or 0.5 lb"},
-    {0x03,   "Resolution of 0.1 kg or 0.2 lb"},
-    {0x04,   "Resolution of 0.05 kg or 0.1 lb"},
-    {0x05,   "Resolution of 0.02 kg or 0.05 lb"},
-    {0x06,   "Resolution of 0.01 kg or 0.02 lb"},
-    {0x07,   "Resolution of 0.005 kg or 0.01 lb"},
     {0x0, NULL}
 };
 
@@ -4111,7 +4118,16 @@ typedef struct _handle_data_t {
     bluetooth_uuid_t uuid;
 
     enum attribute_type type;
+
+    /* Frame and position within the frame (the number of saves before
+     * this one in the PDU) where the handle was saved, so that a later
+     * pass does not see handles saved after the point being dissected. */
+    uint32_t frame;
+    uint32_t ordinal;
 } handle_data_t;
+
+/* Number of handles saved so far while dissecting the current PDU */
+static uint32_t frame_save_count;
 
 
 typedef struct _mtu_data_t {
@@ -4203,6 +4219,12 @@ static bool is_writeable_response(uint8_t opcode)
             opcode == ATT_OPCODE_WRITE_PREPARE_RESPONSE);
 }
 
+static bool is_writable_command(uint8_t opcode)
+{
+    return (opcode == ATT_OPCODE_WRITE_COMMAND ||
+            opcode == ATT_OPCODE_WRITE_SIGNED_COMMAND);
+}
+
 static uint16_t
 get_gatt_service_handle_from_handle(packet_info *pinfo, uint32_t handle,
     btl2cap_data_t *l2cap_data);
@@ -4224,7 +4246,8 @@ static bool bluetooth_gatt_has_no_parameter(uint8_t opcode)
 static int
 get_server_direction(uint8_t opcode, int direction)
 {
-    if (is_readable_request(opcode) || is_writeable_request(opcode) || opcode == ATT_OPCODE_HANDLE_VALUE_CONFIRMATION || opcode == ATT_OPCODE_WRITE_REQUEST)
+    if (is_readable_request(opcode) || is_writeable_request(opcode) || is_writable_command(opcode)
+        || opcode == ATT_OPCODE_HANDLE_VALUE_CONFIRMATION || opcode == ATT_OPCODE_WRITE_REQUEST)
         return !direction;
     if (is_readable_response(opcode) || is_writeable_response(opcode))
         return direction;
@@ -4401,6 +4424,8 @@ static void
 save_handle(packet_info *pinfo, bluetooth_uuid_t uuid, uint32_t handle,
         enum attribute_type  attribute_type, btl2cap_data_t *l2cap_data)
 {
+    uint32_t ordinal;
+
     if (!handle && uuid.size != 2 && uuid.size != 16)
         return;
 
@@ -4421,6 +4446,8 @@ save_handle(packet_info *pinfo, bluetooth_uuid_t uuid, uint32_t handle,
 
         tap_queue_packet(btatt_tap_handles, pinfo, tap_handles);
     }
+
+    ordinal = ++frame_save_count;
 
     if (!pinfo->fd->visited && l2cap_data) {
         wmem_tree_key_t  key[7];
@@ -4458,9 +4485,125 @@ save_handle(packet_info *pinfo, bluetooth_uuid_t uuid, uint32_t handle,
         handle_data = wmem_new(wmem_file_scope(), handle_data_t);
         handle_data->uuid = uuid;
         handle_data->type = attribute_type;
+        handle_data->frame = frame_number;
+        handle_data->ordinal = ordinal;
 
         wmem_tree_insert32_array(handle_to_uuid, key, handle_data);
+
+        /* Also keep declarations in the per-kind trees. An entry that is
+         * not a declaration is kept where the handle was a declaration
+         * before, because it replaces that declaration for later frames. */
+        for (int k = 0; k < DECL_KIND_COUNT; k++) {
+            bool matches;
+            switch (k) {
+            case DECL_SERVICE:
+                matches = (attribute_type == ATTRIBUTE_TYPE_SERVICE);
+                break;
+            case DECL_SERVICE_CHAR:
+                matches = (attribute_type == ATTRIBUTE_TYPE_SERVICE ||
+                        attribute_type == ATTRIBUTE_TYPE_CHARACTERISTIC);
+                break;
+            default:
+                matches = (uuid.bt_uuid == UUID_GATT_INCLUDE_DECLARATION ||
+                        uuid.bt_uuid == UUID_GATT_CHARACTERISTIC_DECLARATION);
+                break;
+            }
+            if (!matches) {
+                /* Look up the handle without the frame number */
+                void *known;
+                key[5].length = 0;
+                known = wmem_tree_lookup32_array(decl_handles[k], key);
+                key[5].length = 1;
+                if (!known)
+                    continue;
+            }
+            wmem_tree_insert32_array(decl_handles[k], key, handle_data);
+        }
     }
+}
+
+/* The entry of a handle valid at this point of this frame. Entries saved
+ * later in the same frame are not visible, as on the first pass. */
+static handle_data_t *
+lookup_visible_handle_data(packet_info *pinfo, wmem_tree_t *frames)
+{
+    handle_data_t *handle_data;
+
+    if (!frames)
+        return NULL;
+
+    handle_data = (handle_data_t *) wmem_tree_lookup32_le(frames, pinfo->num);
+    if (handle_data && handle_data->frame == pinfo->num &&
+            handle_data->ordinal > frame_save_count)
+        handle_data = (handle_data_t *) wmem_tree_lookup32_le(frames, pinfo->num - 1);
+
+    return handle_data;
+}
+
+/* Find the nearest declaration of the given kind at or below handle that is
+ * valid in this frame. The walk is bounded. */
+static handle_data_t *
+find_declaration(packet_info *pinfo, enum decl_kind kind, uint32_t handle,
+        uint32_t direction, btl2cap_data_t *l2cap_data, uint32_t *found_handle)
+{
+    wmem_tree_key_t  key[5];
+    uint32_t         server_bd_addr_oui, server_bd_addr_id;
+    wmem_tree_t     *handles;
+
+    if (!l2cap_data || handle == 0)
+        return NULL;
+
+    get_server_bdaddr_from_direction(l2cap_data, direction, &server_bd_addr_oui, &server_bd_addr_id);
+
+    key[0].length = 1;
+    key[0].key    = &l2cap_data->interface_id;
+    key[1].length = 1;
+    key[1].key    = &l2cap_data->adapter_id;
+    key[2].length = 1;
+    key[2].key    = &server_bd_addr_oui;
+    key[3].length = 1;
+    key[3].key    = &server_bd_addr_id;
+    key[4].length = 0;
+    key[4].key    = NULL;
+
+    handles = (wmem_tree_t *) wmem_tree_lookup32_array(decl_handles[kind], key);
+
+    for (int skipped = 0; handles && skipped < BTATT_MAX_DECL_SKIP; skipped++) {
+        uint32_t       found;
+        wmem_tree_t   *frames;
+        handle_data_t *handle_data;
+
+        frames = (wmem_tree_t *) wmem_tree_lookup32_le_full(handles, handle, &found);
+        if (!frames || found == 0)
+            return NULL;
+
+        handle_data = lookup_visible_handle_data(pinfo, frames);
+        if (handle_data) {
+            bool matches;
+            switch (kind) {
+            case DECL_SERVICE:
+                matches = (handle_data->type == ATTRIBUTE_TYPE_SERVICE);
+                break;
+            case DECL_SERVICE_CHAR:
+                matches = (handle_data->type == ATTRIBUTE_TYPE_SERVICE ||
+                        handle_data->type == ATTRIBUTE_TYPE_CHARACTERISTIC);
+                break;
+            default:
+                matches = (handle_data->uuid.bt_uuid == UUID_GATT_INCLUDE_DECLARATION ||
+                        handle_data->uuid.bt_uuid == UUID_GATT_CHARACTERISTIC_DECLARATION);
+                break;
+            }
+            if (matches) {
+                *found_handle = found;
+                return handle_data;
+            }
+        }
+
+        /* Only later frames, or no longer a declaration: look lower. */
+        handle = found - 1;
+    }
+
+    return NULL;
 }
 
 bluetooth_uuid_t
@@ -4468,7 +4611,7 @@ get_gatt_bluetooth_uuid_from_handle(packet_info *pinfo, uint32_t handle, uint8_t
     btl2cap_data_t *l2cap_data)
 {
     wmem_tree_key_t  key[6];
-    uint32_t         frame_number, direction, server_bd_addr_oui, server_bd_addr_id;
+    uint32_t         direction, server_bd_addr_oui, server_bd_addr_id;
     handle_data_t   *handle_data;
     wmem_tree_t     *sub_wmemtree;
     bluetooth_uuid_t uuid;
@@ -4476,7 +4619,6 @@ get_gatt_bluetooth_uuid_from_handle(packet_info *pinfo, uint32_t handle, uint8_t
     memset(&uuid, 0, sizeof uuid);
 
     if (l2cap_data) {
-        frame_number = pinfo->num;
         direction = get_server_direction(opcode, pinfo->p2p_dir);
 
         get_server_bdaddr_from_direction(l2cap_data, direction, &server_bd_addr_oui, &server_bd_addr_id);
@@ -4495,7 +4637,7 @@ get_gatt_bluetooth_uuid_from_handle(packet_info *pinfo, uint32_t handle, uint8_t
         key[5].key    = NULL;
 
         sub_wmemtree = (wmem_tree_t *) wmem_tree_lookup32_array(handle_to_uuid, key);
-        handle_data = (sub_wmemtree) ? (handle_data_t *) wmem_tree_lookup32_le(sub_wmemtree, frame_number) : NULL;
+        handle_data = lookup_visible_handle_data(pinfo, sub_wmemtree);
 
         if (handle_data)
             uuid = handle_data->uuid;
@@ -4508,41 +4650,10 @@ static uint16_t
 get_gatt_service_handle_from_handle(packet_info *pinfo, uint32_t handle,
     btl2cap_data_t *l2cap_data)
 {
-    wmem_tree_key_t  key[6];
-    uint32_t         frame_number, direction, server_bd_addr_oui, server_bd_addr_id;
-    handle_data_t   *handle_data;
-    wmem_tree_t     *sub_wmemtree;
+    uint32_t found = 0;
 
-    if (l2cap_data) {
-        frame_number = pinfo->num;
-        direction = pinfo->p2p_dir;
-
-        get_server_bdaddr_from_direction(l2cap_data, direction, &server_bd_addr_oui, &server_bd_addr_id);
-
-        key[0].length = 1;
-        key[0].key    = &l2cap_data->interface_id;
-        key[1].length = 1;
-        key[1].key    = &l2cap_data->adapter_id;
-        key[2].length = 1;
-        key[2].key    = &server_bd_addr_oui;
-        key[3].length = 1;
-        key[3].key    = &server_bd_addr_id;
-        key[4].length = 1;
-        key[4].key    = &handle;
-        key[5].length = 0;
-        key[5].key    = NULL;
-
-        while (handle > 0) {
-            sub_wmemtree = (wmem_tree_t *) wmem_tree_lookup32_array(handle_to_uuid, key);
-            handle_data = (sub_wmemtree) ? (handle_data_t *) wmem_tree_lookup32_le(sub_wmemtree, frame_number) : NULL;
-
-            if (handle_data && handle_data->type == ATTRIBUTE_TYPE_SERVICE) {
-                return handle;
-            }
-
-            handle -= 1;
-        }
-    }
+    if (find_declaration(pinfo, DECL_SERVICE, handle, pinfo->p2p_dir, l2cap_data, &found))
+        return (uint16_t) found;
 
     return 0;
 }
@@ -4551,44 +4662,10 @@ static uint16_t
 get_gatt_char_decl_handle_from_handle(packet_info *pinfo, uint32_t handle,
     btl2cap_data_t *l2cap_data)
 {
-    wmem_tree_key_t  key[6];
-    uint32_t         frame_number, direction, server_bd_addr_oui, server_bd_addr_id;
-    handle_data_t   *handle_data;
-    wmem_tree_t     *sub_wmemtree;
+    uint32_t found = 0;
 
-    if (l2cap_data) {
-        frame_number = pinfo->num;
-        direction = pinfo->p2p_dir;
-
-        get_server_bdaddr_from_direction(l2cap_data, direction, &server_bd_addr_oui, &server_bd_addr_id);
-
-        key[0].length = 1;
-        key[0].key    = &l2cap_data->interface_id;
-        key[1].length = 1;
-        key[1].key    = &l2cap_data->adapter_id;
-        key[2].length = 1;
-        key[2].key    = &server_bd_addr_oui;
-        key[3].length = 1;
-        key[3].key    = &server_bd_addr_id;
-        key[4].length = 1;
-        key[4].key    = &handle;
-        key[5].length = 0;
-        key[5].key    = NULL;
-
-        while (handle > 0) {
-            sub_wmemtree = (wmem_tree_t *) wmem_tree_lookup32_array(handle_to_uuid, key);
-            handle_data = (sub_wmemtree) ? (handle_data_t *) wmem_tree_lookup32_le(sub_wmemtree, frame_number) : NULL;
-
-            if (handle_data) {
-                if ((handle_data->uuid.bt_uuid == UUID_GATT_INCLUDE_DECLARATION) ||
-                    (handle_data->uuid.bt_uuid == UUID_GATT_CHARACTERISTIC_DECLARATION)) {
-                    return handle;
-                }
-            }
-
-            handle -= 1;
-        }
-    }
+    if (find_declaration(pinfo, DECL_CHAR_DECL, handle, pinfo->p2p_dir, l2cap_data, &found))
+        return (uint16_t) found;
 
     return 0;
 }
@@ -4597,45 +4674,16 @@ static bluetooth_uuid_t
 get_service_uuid_from_handle(packet_info *pinfo, uint32_t handle, uint8_t opcode,
         btl2cap_data_t *l2cap_data)
 {
-    wmem_tree_key_t  key[6];
-    uint32_t         frame_number, direction, server_bd_addr_oui, server_bd_addr_id;
-    handle_data_t   *handle_data;
-    wmem_tree_t     *sub_wmemtree;
     bluetooth_uuid_t uuid;
+    handle_data_t   *handle_data;
+    uint32_t         found;
 
     memset(&uuid, 0, sizeof uuid);
 
-    if (l2cap_data) {
-        frame_number = pinfo->num;
-        direction = get_server_direction(opcode, pinfo->p2p_dir);
-
-        get_server_bdaddr_from_direction(l2cap_data, direction, &server_bd_addr_oui, &server_bd_addr_id);
-
-        key[0].length = 1;
-        key[0].key    = &l2cap_data->interface_id;
-        key[1].length = 1;
-        key[1].key    = &l2cap_data->adapter_id;
-        key[2].length = 1;
-        key[2].key    = &server_bd_addr_oui;
-        key[3].length = 1;
-        key[3].key    = &server_bd_addr_id;
-        key[4].length = 1;
-        key[4].key    = &handle;
-        key[5].length = 0;
-        key[5].key    = NULL;
-
-        while (handle > 0) {
-            sub_wmemtree = (wmem_tree_t *) wmem_tree_lookup32_array(handle_to_uuid, key);
-            handle_data = (sub_wmemtree) ? (handle_data_t *) wmem_tree_lookup32_le(sub_wmemtree, frame_number) : NULL;
-
-            if (handle_data && handle_data->type == ATTRIBUTE_TYPE_SERVICE) {
-                uuid = handle_data->uuid;
-                return uuid;
-            }
-
-            handle -= 1;
-        }
-    }
+    handle_data = find_declaration(pinfo, DECL_SERVICE, handle,
+            get_server_direction(opcode, pinfo->p2p_dir), l2cap_data, &found);
+    if (handle_data)
+        uuid = handle_data->uuid;
 
     return uuid;
 }
@@ -4644,48 +4692,16 @@ static bluetooth_uuid_t
 get_characteristic_uuid_from_handle(packet_info *pinfo, uint32_t handle, uint8_t opcode,
         btl2cap_data_t *l2cap_data)
 {
-    wmem_tree_key_t  key[6];
-    uint32_t         frame_number, direction, server_bd_addr_oui, server_bd_addr_id;
-    handle_data_t   *handle_data;
-    wmem_tree_t     *sub_wmemtree;
     bluetooth_uuid_t uuid;
+    handle_data_t   *handle_data;
+    uint32_t         found;
 
     memset(&uuid, 0, sizeof uuid);
 
-    if (l2cap_data) {
-        frame_number = pinfo->num;
-        direction = get_server_direction(opcode, pinfo->p2p_dir);
-
-        get_server_bdaddr_from_direction(l2cap_data, direction, &server_bd_addr_oui, &server_bd_addr_id);
-
-        key[0].length = 1;
-        key[0].key    = &l2cap_data->interface_id;
-        key[1].length = 1;
-        key[1].key    = &l2cap_data->adapter_id;
-        key[2].length = 1;
-        key[2].key    = &server_bd_addr_oui;
-        key[3].length = 1;
-        key[3].key    = &server_bd_addr_id;
-        key[4].length = 1;
-        key[4].key    = &handle;
-        key[5].length = 0;
-        key[5].key    = NULL;
-
-        while (handle > 0) {
-            sub_wmemtree = (wmem_tree_t *) wmem_tree_lookup32_array(handle_to_uuid, key);
-            handle_data = (sub_wmemtree) ? (handle_data_t *) wmem_tree_lookup32_le(sub_wmemtree, frame_number) : NULL;
-
-            if (handle_data && handle_data->type == ATTRIBUTE_TYPE_SERVICE)
-                return uuid;
-
-            if (handle_data && handle_data->type == ATTRIBUTE_TYPE_CHARACTERISTIC) {
-                uuid = handle_data->uuid;
-                return uuid;
-            }
-
-            handle -= 1;
-        }
-    }
+    handle_data = find_declaration(pinfo, DECL_SERVICE_CHAR, handle,
+            get_server_direction(opcode, pinfo->p2p_dir), l2cap_data, &found);
+    if (handle_data && handle_data->type == ATTRIBUTE_TYPE_CHARACTERISTIC)
+        uuid = handle_data->uuid;
 
     return uuid;
 }
@@ -4835,14 +4851,14 @@ btatt_call_dissector_by_dissector_name_with_data(const char *dissector_name,
 /*
     dissects attribute handle and takes care of reassembly:
     If sub-dissector sets pinfo->deseg_offset >0 && < pktlen the leftover bytes are stored and front-attached to the next packet
-    returns 0 if paket was not handled
+    returns 0 if packet was not handled
     returns #bytes consumed
 */
 static int
 btatt_dissect_with_reassmbly(uint16_t handle, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, btatt_data_t *att_data){
     /*
      * Cases
-     * 1) single paket: deseg_len=0 deseg_offset=pktlen oder 0??
+     * 1) single packet: deseg_len=0 deseg_offset=pktlen oder 0??
      * 2) start stream: deseg_len=MORE_BYTE   deseg_offset>-1<pktlen -> partially consumed, store fragment, finish
      * 3) cont stream:  deseg_len=MORE_BYTE   deseg_offset=-1 (due to header mismatch) -> not consumed, add previous fragment, run again
      * 4) end stream: deseg_len=0              deseg_offset=pktlen -> completely consumed, return pktlen
@@ -5010,7 +5026,7 @@ dissect_attribute_value(proto_tree *tree, proto_item *patron_item, packet_info *
     if (p_get_proto_data(pinfo->pool, pinfo, proto_btatt, PROTO_DATA_BTATT_HANDLE) == NULL) {
         uint16_t *value_data;
 
-        value_data = wmem_new(wmem_file_scope(), uint16_t);
+        value_data = wmem_new(pinfo->pool, uint16_t);
         *value_data = handle;
 
         p_add_proto_data(pinfo->pool, pinfo, proto_btatt, PROTO_DATA_BTATT_HANDLE, value_data);
@@ -5023,7 +5039,7 @@ dissect_attribute_value(proto_tree *tree, proto_item *patron_item, packet_info *
     if (p_get_proto_data(pinfo->pool, pinfo, proto_bluetooth, PROTO_DATA_BLUETOOTH_SERVICE_UUID) == NULL) {
         char *value_data;
 
-        value_data = wmem_strdup(wmem_file_scope(), print_numeric_bluetooth_uuid(pinfo->pool, &uuid));
+        value_data = wmem_strdup(pinfo->pool, print_numeric_bluetooth_uuid(pinfo->pool, &uuid));
 
         p_add_proto_data(pinfo->pool, pinfo, proto_bluetooth, PROTO_DATA_BLUETOOTH_SERVICE_UUID, value_data);
     }
@@ -5445,6 +5461,7 @@ dissect_attribute_value(proto_tree *tree, proto_item *patron_item, packet_info *
     case 0x2906: /* Valid Range */ {
         bluetooth_uuid_t     characteristic_uuid;
         const char          *characteristic_dissector_name;
+        const char          *characteristic_uuid_str;
         dissector_handle_t   characteristic_dissector;
 
         if (bluetooth_gatt_has_no_parameter(att_data->opcode))
@@ -5452,8 +5469,13 @@ dissect_attribute_value(proto_tree *tree, proto_item *patron_item, packet_info *
 
         characteristic_uuid = get_characteristic_uuid_from_handle(pinfo, handle, att_data->opcode, l2cap_data);
 
-        characteristic_dissector_name = wmem_strdup_printf(pinfo->pool, "btgatt.uuid0x%s", print_numeric_bluetooth_uuid(pinfo->pool, &characteristic_uuid));
-        characteristic_dissector = find_dissector(characteristic_dissector_name);
+        characteristic_uuid_str = print_numeric_bluetooth_uuid(pinfo->pool, &characteristic_uuid);
+        if (characteristic_uuid_str) {
+            characteristic_dissector_name = wmem_strdup_printf(pinfo->pool, "btgatt.uuid0x%s", characteristic_uuid_str);
+            characteristic_dissector = find_dissector(characteristic_dissector_name);
+        } else {
+            characteristic_dissector = NULL;
+        }
 
         sub_item = proto_tree_add_item(tree, hf_btatt_valid_range_lower_inclusive_value, tvb, offset, tvb_reported_length_remaining(tvb, offset) / 2, ENC_NA);
         sub_tree = proto_item_add_subtree(sub_item, ett_btatt_list);
@@ -5537,8 +5559,7 @@ dissect_attribute_value(proto_tree *tree, proto_item *patron_item, packet_info *
         if (bluetooth_gatt_has_no_parameter(att_data->opcode))
             break;
 
-        proto_tree_add_item(tree, hf_btatt_value_trigger_setting_condition, tvb, offset, 1, ENC_NA);
-        value = tvb_get_uint8(tvb, offset);
+        proto_tree_add_item_ret_uint(tree, hf_btatt_value_trigger_setting_condition, tvb, offset, 1, ENC_NA, &value);
         offset += 1;
 
         if (value >= 1 && value <= 3) {
@@ -6355,13 +6376,11 @@ dissect_attribute_value(proto_tree *tree, proto_item *patron_item, packet_info *
             list_length += 1;
             offset += 1;
 
-            proto_tree_add_item(sub_tree, hf_btatt_regulatory_certification_data_list_item_body_structure_type, tvb, offset, 1, ENC_NA);
-            item_type = tvb_get_uint8(tvb, offset);
+            proto_tree_add_item_ret_uint8(sub_tree, hf_btatt_regulatory_certification_data_list_item_body_structure_type, tvb, offset, 1, ENC_NA, &item_type);
             list_length += 1;
             offset += 1;
 
-            list_length_item = proto_tree_add_item(sub_tree, hf_btatt_regulatory_certification_data_list_item_body_structure_length, tvb, offset, 2, ENC_LITTLE_ENDIAN);
-            item_length = tvb_get_uint16(tvb, offset, ENC_LITTLE_ENDIAN);
+            list_length_item = proto_tree_add_item_ret_uint16(sub_tree, hf_btatt_regulatory_certification_data_list_item_body_structure_length, tvb, offset, 2, ENC_LITTLE_ENDIAN, &item_length);
             list_length += 2 + item_length;
             offset += 2;
 
@@ -7233,7 +7252,7 @@ dissect_attribute_value(proto_tree *tree, proto_item *patron_item, packet_info *
             proto_tree_add_item(tree, hf_btatt_sc_control_point_response_value, tvb, offset, 1, ENC_NA);
             offset += 1;
 
-            if (value == 0x04 && tvb_get_uint8(tvb, offset) == 0x01) { /* Request Supported Sensor Locations */
+            if (value == 0x04 && tvb_get_uint8(tvb, offset - 1) == 0x01) { /* Request Supported Sensor Locations */
                 while (tvb_captured_length_remaining(tvb, offset)) {
                     proto_tree_add_item(tree, hf_btatt_sensor_location, tvb, offset, 1, ENC_NA);
                     offset += 1;
@@ -10693,6 +10712,11 @@ btatt_dissect_attribute_handle(uint16_t handle, tvbuff_t *tvb, packet_info *pinf
     dissector_handle_t attribute_handler;
     const char* attribute_name;
 
+    /* Handle 0 is reserved, and is what dissect_btgatt() passes; looking
+     * it up would recurse without limit if Decode As maps it to BT GATT */
+    if (handle == 0)
+        return 0;
+
     attribute_handler = dissector_get_uint_handle(att_handle_dissector_table, handle);
     if (attribute_handler == NULL)
         return 0;
@@ -10719,6 +10743,10 @@ dissect_btgatt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data, 
     proto_tree  *main_tree;
     proto_item  *patron_item = NULL;
     bluetooth_uuid_t uuid;
+
+    /* An Exported PDU file can call the registered handles without data */
+    if (data == NULL)
+        return 0;
 
     main_item = proto_tree_add_item(tree, (int) GPOINTER_TO_UINT(wmem_list_frame_data(wmem_list_tail(pinfo->layers))), tvb, 0, tvb_captured_length(tvb), ENC_NA);
     main_tree = proto_item_add_subtree(main_item, ett_btgatt);
@@ -10844,6 +10872,12 @@ save_value_fragment(packet_info *pinfo, tvbuff_t *tvb, unsigned offset,
     uint32_t          frame_number, cid, chandle;
     fragment_data_t  *fragment_data;
 
+    /* An attribute value is at most BTATT_MAX_VALUE_LEN octets: a longer
+     * fragment chain can not be valid, and would make get_value() walk it. */
+    if (data_offset > BTATT_MAX_VALUE_LEN ||
+            tvb_captured_length_remaining(tvb, offset) > BTATT_MAX_VALUE_LEN - data_offset)
+        return;
+
     frame_number = pinfo->num;
     chandle = l2cap_data->chandle;
     cid = (l2cap_data->cid == BTL2CAP_FIXED_CID_ATT) ? l2cap_data->cid : l2cap_data->local_cid;
@@ -10910,6 +10944,8 @@ get_value(packet_info *pinfo, uint32_t handle, btl2cap_data_t *l2cap_data, unsig
 
             if (first) {
                 size = fragment_data->offset + fragment_data->length;
+                if (size > BTATT_MAX_VALUE_LEN)
+                    break;
                 data = (uint8_t *) wmem_alloc(pinfo->pool, size);
 
                 if (length)
@@ -10978,6 +11014,8 @@ dissect_btatt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
             col_set_str(pinfo->cinfo, COL_INFO, "UnknownDirection ");
             break;
     }
+
+    frame_save_count = 0;
 
     mtu = get_mtu(pinfo, l2cap_data);
     if (tvb_reported_length(tvb) > mtu)
@@ -11221,7 +11259,7 @@ dissect_btatt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
         offset += 2;
 
         proto_tree_add_item(main_tree, hf_btatt_uuid16, tvb, offset, 2, ENC_LITTLE_ENDIAN);
-        uuid = get_bluetooth_uuid(tvb, offset - 2, 2);
+        uuid = get_bluetooth_uuid(tvb, offset, 2);
         offset += 2;
 
         dissect_attribute_value(main_tree, NULL, pinfo, tvb, offset, tvb_captured_length_remaining(tvb, offset), 0, uuid, &att_data);
@@ -11312,10 +11350,13 @@ dissect_btatt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
         {
             uint8_t length = tvb_get_uint8(tvb, offset);
 
-            proto_tree_add_item(main_tree, hf_btatt_length, tvb, offset, 1, ENC_LITTLE_ENDIAN);
+            sub_item = proto_tree_add_item(main_tree, hf_btatt_length, tvb, offset, 1, ENC_LITTLE_ENDIAN);
             offset++;
 
-            if (length > 0) {
+            if (length > 0 && length < 2) {
+                /* Too short for the handle */
+                expert_add_info(pinfo, sub_item, &ei_btatt_invalid_length);
+            } else if (length > 0) {
                 col_append_fstr(pinfo->cinfo, COL_INFO, ", Attribute List Length: %u",
                                         tvb_reported_length_remaining(tvb, offset)/length);
 
@@ -11475,8 +11516,10 @@ dissect_btatt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
             union request_parameters_union  request_parameters;
 
             request_parameters.read_multiple.number_of_handles = (tvb_captured_length(tvb) - 1) / 2;
-            request_parameters.read_multiple.handle = (uint16_t *) tvb_memdup(wmem_file_scope(),
-                    tvb, 1, request_parameters.read_multiple.number_of_handles * 2);
+            request_parameters.read_multiple.handle = wmem_alloc_array(wmem_file_scope(), uint16_t,
+                    request_parameters.read_multiple.number_of_handles);
+            for (unsigned i = 0; i < request_parameters.read_multiple.number_of_handles; i++)
+                request_parameters.read_multiple.handle[i] = tvb_get_letohs(tvb, 1 + 2 * i);
 
             save_request(pinfo, opcode, request_parameters, l2cap_data);
         }
@@ -11493,9 +11536,8 @@ dissect_btatt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
                     offset = dissect_attribute_value(main_tree, NULL, pinfo, tvb, offset, tvb_captured_length_remaining(tvb, offset), request_data->parameters.read_multiple.handle[i_handle], uuid, &att_data);
                 }
             } else {
-                i_handle = 0;
                 /* Read Multiple Variable Response */
-                for (;;) {
+                for (i_handle = 0; i_handle < request_data->parameters.read_multiple.number_of_handles; i_handle += 1) {
                     int remain = tvb_reported_length_remaining(tvb, offset);
                     uint16_t length;
                     if (remain < 2)
@@ -11509,7 +11551,6 @@ dissect_btatt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
                     dissect_handle(main_tree, pinfo, hf_btatt_handle, tvb, offset, l2cap_data, &uuid, request_data->parameters.read_multiple.handle[i_handle], opcode, NULL);
                     dissect_attribute_value(main_tree, NULL, pinfo, tvb, offset, length, request_data->parameters.read_multiple.handle[i_handle], uuid, &att_data);
 
-                    i_handle++;
                     offset += length;
                 }
             }
@@ -11523,10 +11564,13 @@ dissect_btatt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
         {
             uint8_t length = tvb_get_uint8(tvb, offset);
 
-            proto_tree_add_item(main_tree, hf_btatt_length, tvb, offset, 1, ENC_LITTLE_ENDIAN);
+            sub_item = proto_tree_add_item(main_tree, hf_btatt_length, tvb, offset, 1, ENC_LITTLE_ENDIAN);
             offset++;
 
-            if (length > 0) {
+            if (length > 0 && length < 4) {
+                /* Too short for the handle and the group end handle */
+                expert_add_info(pinfo, sub_item, &ei_btatt_invalid_length);
+            } else if (length > 0) {
                 col_append_fstr(pinfo->cinfo, COL_INFO, ", Attribute List Length: %u", tvb_reported_length_remaining(tvb, offset)/length);
 
                 while (tvb_reported_length_remaining(tvb, offset) >= length) {
@@ -11599,15 +11643,15 @@ dissect_btatt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
         if (!pinfo->fd->visited && l2cap_data && opcode == 0x16) {
             union request_parameters_union  request_parameters;
 
-            request_parameters.data = NULL;
+            /* Keep the handle and offset for the response, and the
+             * fragment for the reassembly. */
+            request_parameters.read_write.handle = handle;
+            request_parameters.read_write.offset = tvb_get_uint16(tvb, offset - 2, ENC_LITTLE_ENDIAN);
 
             save_request(pinfo, opcode, request_parameters, l2cap_data);
+            save_value_fragment(pinfo, tvb, offset, handle,
+                    request_parameters.read_write.offset, l2cap_data);
         }
-        if (!pinfo->fd->visited && request_data && l2cap_data && opcode == 0x16)
-            save_value_fragment(pinfo, tvb, offset,
-                    tvb_get_uint16(tvb, offset - 4, ENC_LITTLE_ENDIAN),
-                    tvb_get_uint16(tvb, offset - 2, ENC_LITTLE_ENDIAN),
-                    l2cap_data);
 
         /* XXX: How to detect there is max data in frame and it is last fragment?
         (Execute Write Request/Response is good candidate, but there is no one handle) */
@@ -11665,7 +11709,7 @@ dissect_btatt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
 
     case 0xd2: /* Signed Write Command */
         {
-            uint8_t length;
+            unsigned length;
 
             offset = dissect_handle(main_tree, pinfo, hf_btatt_handle, tvb, offset, l2cap_data, &uuid, HANDLE_TVB, opcode, &handle);
 
@@ -13861,7 +13905,7 @@ proto_register_btatt(void)
         },
         {&hf_btatt_body_composition_feature_mass_measurement_resolution,
             {"Mass Measurement Resolution", "btatt.body_composition_feature.mass_measurement_resolution",
-            FT_UINT32, BASE_HEX, VALS(body_composition_feature_mass_measurement_resolution_vals), 0x00007800,
+            FT_UINT32, BASE_HEX, VALS(mass_measurement_resolution_vals), 0x00007800,
             NULL, HFILL}
         },
         {&hf_btatt_body_composition_feature_height,
@@ -13936,7 +13980,7 @@ proto_register_btatt(void)
         },
         {&hf_btatt_weight_scale_feature_weight_measurement_resolution,
             {"Mass Measurement Resolution", "btatt.weight_scale_feature.weight_measurement_resolution",
-            FT_UINT32, BASE_HEX, VALS(weight_scale_feature_weight_measurement_resolution_vals), 0x00000078,
+            FT_UINT32, BASE_HEX, VALS(mass_measurement_resolution_vals), 0x00000078,
             NULL, HFILL}
         },
         {&hf_btatt_weight_scale_feature_bmi,
@@ -17632,6 +17676,8 @@ proto_register_btatt(void)
     requests = wmem_tree_new_autoreset(wmem_epan_scope(), wmem_file_scope());
     fragments = wmem_tree_new_autoreset(wmem_epan_scope(), wmem_file_scope());
     handle_to_uuid = wmem_tree_new_autoreset(wmem_epan_scope(), wmem_file_scope());
+    for (int k = 0; k < DECL_KIND_COUNT; k++)
+        decl_handles[k] = wmem_tree_new_autoreset(wmem_epan_scope(), wmem_file_scope());
 
     module = prefs_register_protocol_subtree("Bluetooth", proto_btatt, NULL);
     prefs_register_static_text_preference(module, "att.version",
@@ -18101,7 +18147,7 @@ proto_register_btgatt(void)
 
     proto_btgatt = proto_register_protocol("Bluetooth GATT Attribute Protocol", "BT GATT", "btgatt");
 
-    btgatt_handle = register_dissector_with_data("btgatt", dissect_btgatt, proto_btgatt, NULL);
+    /* btgatt_handle = */ register_dissector_with_data("btgatt", dissect_btgatt, proto_btgatt, NULL);
 
     proto_register_field_array(proto_btgatt, hf, array_length(hf));
     proto_register_subtree_array(ett, array_length(ett));

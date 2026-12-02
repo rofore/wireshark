@@ -28,8 +28,12 @@
 #include <QUuid>
 
 class QAction;
+class QDialogButtonBox;
 class QFont;
+class QGroupBox;
+class QLabel;
 class QRect;
+class QWidget;
 
 #ifdef __cplusplus
 extern "C" {
@@ -92,12 +96,23 @@ QByteArray gchar_free_to_qbytearray(char *glib_string);
  */
 QByteArray gstring_free_to_qbytearray(GString *glib_gstring);
 
-/** Transfer ownership of a GbyteArray to a newly constructed QByteArray
+/** Transfer ownership of a GByteArray to a newly constructed QByteArray
  *
  * @param glib_array A GByteArray or NULL. Will be freed.
  * @return A QByteArray instance created from the input array.
  */
 QByteArray gbytearray_free_to_qbytearray(GByteArray *glib_array);
+
+/** Transfer ownership of a GBytes to a newly constructed QByteArray
+ *
+ * @param glib_bytes A GBytes or NULL. Will be freed.
+ * @return A QByteArray instance created from the input array.
+ *
+ * @note Do not call this if the GBytes has more than SSIZE_MAX bytes.
+ * QByteArray can store qsizetype (ssize_t), whereas QBytes can store size_t
+ * bytes. Cf. the warning on g_bytes_unref_to_array().
+ */
+QByteArray gbytes_free_to_qbytearray(GBytes *glib_bytes);
 
 /** Convert an integer to a formatted string representation.
  *
@@ -217,6 +232,32 @@ QString join_lines(const QString multiline_string);
 void smooth_font_size(QFont &font);
 
 /**
+ * Give a preferences section group box a bold title 2 points larger than
+ * the application font, and keep the font every widget inside it has.
+ * Call it after all child widgets exist and Qt::WA_MacSmallSize is set.
+ *
+ * @param box The group box.
+ */
+void set_section_title_font(QGroupBox *box);
+
+/**
+ * Commit an open item view cell editor when a button in the button box is
+ * clicked. Clicked buttons don't take focus on macOS, so the editor would
+ * otherwise keep its text when the dialog is accepted.
+ *
+ * @param button_box The button box.
+ */
+void commit_editor_on_click(QDialogButtonBox *button_box);
+
+/**
+ * Style a hint label: the application font in italic, drawn in the
+ * disabled window text color.
+ *
+ * @param label The hint label.
+ */
+void set_hint_label_style(QLabel *label);
+
+/**
  * Compare the text of two QActions. Useful for passing to std::sort.
  *
  * @param a1 First action
@@ -239,6 +280,17 @@ bool qStringCaseLessThan(const QString &s1, const QString &s2);
  * @param file_path Path to the file.
  */
 void desktop_show_in_folder(const QString file_path);
+
+/**
+ * Open a folder in the desktop file manager.  When the folder does not
+ * exist, ask whether to create it first.
+ *
+ * @param dir_path Path to the folder.
+ * @param parent Parent of the question and error message boxes.
+ * @return true if the folder exists and was handed to the desktop shell; false
+ *         for an empty path, which opens nothing.
+ */
+bool desktop_open_folder(const QString &dir_path, QWidget *parent);
 
 /**
  * Test to see if a rect is visible on screen.
@@ -308,6 +360,19 @@ void storeLastDir(QString dir);
  * @return true if the two paths refer to the same file.
  */
 bool filePathsMatch(const QString &path1, const QString &path2);
+
+/**
+ * Directory in which to create temporary files.
+ *
+ * The directory the user asked for - from --temp-dir, the Capture Options
+ * dialog, or the capture.temp_dir preference - and QDir::tempPath() when
+ * none of those chose one. Use this rather than QDir::tempPath() for any
+ * scratch file whose size follows the capture, so that a user who has
+ * pointed Wireshark at a roomier disk actually gets it.
+ *
+ * @return The directory, without a trailing separator.
+ */
+QString tempPath();
 
 #endif /* __QT_UI_UTILS__H__ */
 

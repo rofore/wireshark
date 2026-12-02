@@ -117,6 +117,8 @@ int mtp3_standard = ITU_STANDARD;
 bool mtp3_heuristic_standard;
 
 static int pref_mtp3_standard;
+/* true while mtp3_standard holds a heuristic result instead of the preference */
+static bool mtp3_standard_overridden;
 
 const value_string mtp3_standard_vals[] = {
   { ITU_STANDARD,         "ITU_STANDARD" },
@@ -704,6 +706,7 @@ static void
 reset_mtp3_standard(void)
 {
     mtp3_standard = pref_mtp3_standard;
+    mtp3_standard_overridden = false;
 }
 
 /* Code to actually dissect the packets */
@@ -720,7 +723,10 @@ dissect_mtp3(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_
   proto_item *mtp3_item = NULL, *gen_item;
   proto_tree *mtp3_tree;
 
-  pref_mtp3_standard = mtp3_standard;
+  /* Remember the preference, unless a surrounding MTP3 already replaced it
+   * with its heuristic result. */
+  if (!mtp3_standard_overridden)
+    pref_mtp3_standard = mtp3_standard;
 
   mtp3_item = proto_tree_add_item(tree, proto_mtp3, tvb, 0, -1, ENC_NA);
 
@@ -734,6 +740,7 @@ dissect_mtp3(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_
       gen_item = proto_tree_add_uint_format(tree, hf_mtp3_heuristic_standard, tvb, 0, 0, heuristic_standard,
                                             "%s", val_to_str_const(heuristic_standard, mtp3_standard_vals, "unknown"));
       mtp3_standard = heuristic_standard;
+      mtp3_standard_overridden = true;
 
       /* Register a frame-end routine to ensure mtp3_standard is set
        * back even if an exception is thrown.
@@ -785,6 +792,7 @@ dissect_mtp3(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_
   dissect_mtp3_payload(tvb, pinfo, tree);
 
   mtp3_standard = pref_mtp3_standard;
+  mtp3_standard_overridden = false;
   return tvb_captured_length(tvb);
 }
 
@@ -894,12 +902,12 @@ mtp3_stat_packet(void *tapdata, packet_info *pinfo, epan_dissect_t *edt _U_, con
 
     item_data = stat_tap_get_field_data(table, element, OPC_COLUMN);
     item_data->value.string_value = g_strdup(mtp3_addr_to_str_wmem(pinfo->pool, &m3tr->addr_opc));
-    item_data->user_data.ptr_value = g_memdup2(&m3tr->addr_opc, sizeof(mtp3_tap_rec_t));
+    item_data->user_data.ptr_value = g_memdup2(&m3tr->addr_opc, sizeof(mtp3_addr_pc_t));
     stat_tap_set_field_data(table, element, OPC_COLUMN, item_data);
 
     item_data = stat_tap_get_field_data(table, element, DPC_COLUMN);
     item_data->value.string_value = g_strdup(mtp3_addr_to_str_wmem(pinfo->pool, &m3tr->addr_dpc));
-    item_data->user_data.ptr_value = g_memdup2(&m3tr->addr_dpc, sizeof(mtp3_tap_rec_t));
+    item_data->user_data.ptr_value = g_memdup2(&m3tr->addr_dpc, sizeof(mtp3_addr_pc_t));
     stat_tap_set_field_data(table, element, DPC_COLUMN, item_data);
 
     sis = try_val_to_str(m3tr->mtp3_si_code, mtp3_service_indicator_code_short_vals);

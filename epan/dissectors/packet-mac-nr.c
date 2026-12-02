@@ -676,9 +676,29 @@ static value_string_ext dlsch_lcid_vals_ext = VALUE_STRING_EXT_INIT(dlsch_lcid_v
 #define PROVIDED_GUARD_SYMBOLS_ELCD                                                                 254
 #define TIMING_DELTA_ELCD                                                                           255
 
+/* Table 6.2.1-1b */
 static const value_string dlsch_elcid_vals[] =
 {
-//0 to 226	64 to 290	Reserved
+// 0 to 207	     64 to 271                          Reserved
+    { 208,                                          "On-demand SSB Activation/Deactivation (one octet Ci field)"},
+    { 209,                                          "On-demand SSB Activation/Deactivation (four octet Ci field)"},
+    { 210,                                          "SP CLI Measurement Resource Set Activation/Deactivation"},
+    { 211,                                          "UL Rate Control"},
+    { 212,                                          "Pathloss Offset Update"},
+    { 213,                                          "SP CSI-RS/CSI-IM Resource Set Activation/Deactivation for Candidate Cell"},
+    { 214,                                          "Enhanced LTM Cell Switch Command"},
+    { 215,                                          "LTM Candidate Timing Advance Command"},
+    { 216,                                          "Aggregated SP Positioning SRS Activation/Deactivation"},
+    { 217,                                          "Enhanced SP CSI reporting on PUCCH Activation/Deactivation"},
+    { 218,                                          "Cross-RRH TCI State Indication for UE-specific PDCCH"},
+    { 219,                                          "LTM Cell Switch Command"},
+    { 220,                                          "Candidate Cell TCI States Activation/Deactivation"},
+    { 221,                                          "PSI-Based SDU Discard Activation/Deactivation"},
+    { 222,                                          "Enhanced Unified TCI states Activation/Deactivation MAC CE for Joint TCI States"},
+    { 223,                                          "Enhanced Unified TCI states Activation/Deactivation MAC CE for Separate TCI States"},
+    { 224,                                          "NCR Access Link Beam Indication"},
+    { 225,                                          "NCR Downlink Backhaul Link Beam Indication"},
+    { 226,                                          "NCR Uplink Backhaul Link Beam Indication"},
     { 227,                                          "Serving Cell Set based SRS TCI State Indication"},
     { 228,                                          "SP/AP SRS TCI State Indication"},
     { 229,                                          "BFD-RS Indication"},
@@ -712,6 +732,7 @@ static const value_string dlsch_elcid_vals[] =
 };
 static value_string_ext dlsch_elcid_vals_ext = VALUE_STRING_EXT_INIT(dlsch_elcid_vals);
 
+/* Tan;e 6.2.1-2 */
 static const value_string ulsch_lcid_vals[] =
 {
     { CCCH_LCID,                            "CCCH (64 bits)"},
@@ -782,6 +803,7 @@ static const value_string ulsch_lcid_vals[] =
 };
 static value_string_ext ulsch_lcid_vals_ext = VALUE_STRING_EXT_INIT(ulsch_lcid_vals);
 
+/* TODO: add entries for 215-228 */
 #define ENHANCED_MULTIPLE_ENTRY_PHR_FOR_MULTIPLE_TRP_FOUR_OCTETS_CI      229
 #define ENHANCED_MULTIPLE_ENTRY_PHR_FOR_MULTIPLE_TRP_ONE_OCTETS_CI       230
 #define ENHANCED_SINGLE_ENTRY_PHR_FOR_MULTIPLE_TRP                       231
@@ -814,7 +836,21 @@ static const value_string ulsch_elcid_vals[] =
 {
 //Table 6.2.1-2b Values of one-octet eLCID for UL-SCH
 //Codepoint	Index	LCID values
-//0 to 228	64 to 292	Reserved
+// 0 to 214	        64 to 278                Reserved
+    { 215,                                   "Multiple Entry Delay Status Report"},
+    { 216,                                   "UL Rate Control"},
+    { 217,                                   "Event Triggered L1 Measurement Report"},
+    { 218,                                   "Truncated Event Triggered L1 Measurement Report"},
+    { 219,                                   "Enhanced Multiple Entry PHR for multiple TRP STx2P (four octets Ci)"},
+    { 220,                                   "Enhanced Multiple Entry PHR for multiple TRP STx2P (one octets Ci)"},
+    { 221,                                   "Enhanced Single Entry PHR for multiple TRP STx2P"},
+    { 222,                                   "SL LBT Failure"},
+    { 223,                                   "Multiple Entry PHR with assumed PUSCH (four octets Ci)"},
+    { 224,                                   "Multiple Entry PHR with assumed PUSCH (one octets Ci)"},
+    { 225,                                   "Single Entry PHR with assumed PUSCH"},
+    { 226,                                   "SL-PRS Resource Request"},
+    { 227,                                   "Refined Long BSR"},
+    { 228,                                   "Single Entry Delay Status Report"},
     { 229,                                   "Enhanced Multiple Entry PHR for multiple TRP(four octets Ci)"},
     { 230,                                   "Enhanced Multiple Entry PHR for multiple TRP(one octets Ci)"},
     { 231,                                   "Enhanced Single Entry PHR for multiple TRP"},
@@ -858,6 +894,7 @@ static const true_false_string rar_type_vals =
     "Backoff Indicator present"
 };
 
+/* Table 7.2-1 */
 static const value_string rar_bi_vals[] =
 {
     { 0,  "5ms"},
@@ -879,6 +916,7 @@ static const value_string rar_bi_vals[] =
     { 0, NULL }
 };
 
+/* Table 6.1.3.1-5 */
 static const value_string buffer_size_5bits_vals[] =
 {
     { 0,  "BS = 0"},
@@ -918,6 +956,7 @@ static const value_string buffer_size_5bits_vals[] =
 static value_string_ext buffer_size_5bits_vals_ext = VALUE_STRING_EXT_INIT(buffer_size_5bits_vals);
 
 
+/* Table 6.1.3.1-2 */
 static const value_string buffer_size_8bits_vals[] =
 {
     { 0,   "BS = 0"},
@@ -929,7 +968,7 @@ static const value_string buffer_size_8bits_vals[] =
     { 6,   "14 < BS <= 15"},
     { 7,   "15 < BS <= 16"},
     { 8,   "16 < BS <= 17"},
-    { 9,  "17 < BS <= 18"},
+    { 9,   "17 < BS <= 18"},
     { 10,  "18 < BS <= 19"},
     { 11,  "19 < BS <= 20"},
     { 12,  "20 < BS <= 22"},
@@ -1237,6 +1276,7 @@ static const true_false_string aper_csi_trigger_state_t_vals =
     "Not mapped to the codepoint of the DCI CSI request field"
 };
 
+/* Table 6.1.3.20-1 */
 static const value_string bit_rate_vals[] =
 {
     { 0, "no bit rate recommendation"},
@@ -1570,7 +1610,9 @@ static void dissect_rar(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree,
     }
 
     /* Update padding bytes in stats */
-    tap_info->padding_bytes += (p_mac_nr_info->length - offset);
+    if (offset <= p_mac_nr_info->length) {
+        tap_info->padding_bytes += (p_mac_nr_info->length - offset);
+    }
 }
 
 static void dissect_msgb(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree,
@@ -1689,7 +1731,9 @@ static void dissect_msgb(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree
     }
 
     /* Update padding bytes in stats */
-    tap_info->padding_bytes += (p_mac_nr_info->length - offset);
+    if (offset <= p_mac_nr_info->length) {
+        tap_info->padding_bytes += (p_mac_nr_info->length - offset);
+    }
 }
 
 
@@ -1735,6 +1779,48 @@ static bool is_fixed_sized_lcid(uint8_t lcid, uint8_t direction)
             default:
                 return false;
         }
+    }
+}
+
+/* Size in octets of the payload of the fixed-size eLCID control elements
+   whose size is documented below, or -1 if not known */
+static int fixed_elcid_size(uint8_t elcid, uint8_t direction)
+{
+    if (direction == DIRECTION_UPLINK) {
+        switch (elcid) {
+        case POSITIONING_MEASUREMENT_GAP_ACTIVATION_DEACTIVATION_REQUEST:
+            return 0;
+        case EXTENDED_SHORT_TRUNCATED_BSR:
+        case EXTENDED_SHORT_BSR:
+        case SIDELINK_CONFIGURED_GRANT_CONFIRMATION:
+            return 1;
+        case ENHANCED_SINGLE_ENTRY_PHR_FOR_MULTIPLE_TRP:
+        case DESIRED_GUARD_SYMBOLS:
+            return 3;
+        case MULTIPLE_ENTRY_CONFIGURED_GRANT_CONFIRMATION:
+            return 4;
+        default:
+            return -1;
+        }
+    }
+    switch (elcid) {
+    case DIFFERENTIAL_KOFFSET_ELCD:
+    case POSITIONING_MEASUREMENT_GAP_ACTIVATION_DEACTIVATION_COMMAND_ELCD:
+    case DUPLICATION_RLC_ACTIVATION_DEACTIVATION_ELCD:
+        return 1;
+    case CASE_7_TIMING_ADVANCE_OFFSET_ELCD:
+    case ABSOLUTE_TIMING_ADVANCE_COMMAND_ELCD:
+    case TIMING_DELTA_ELCD:
+        return 2;
+    case ENHANCED_TCI_STATES_INDICATION_FOR_UE_SPECIFIC_PDCCH_ELCD:
+    case PROVIDED_GUARD_SYMBOLS_FOR_CASE_6_TIMING_ELCD:
+    case PROVIDED_GUARD_SYMBOLS_FOR_CASE_7_TIMING_ELCD:
+    case SRS_PATHLOSS_REFERENCE_RS_UPDATE_ELCD:
+        return 3;
+    case PROVIDED_GUARD_SYMBOLS_ELCD:
+        return 4;
+    default:
+        return -1;
     }
 }
 
@@ -2092,7 +2178,8 @@ static unsigned dissect_ulsch_or_dlsch(tvbuff_t *tvb, packet_info *pinfo, proto_
         switch (lcid) {
             case TWO_OCTET_ELCID_FIELD:
                 elcid = tvb_get_uint16(tvb, offset+1, ENC_BIG_ENDIAN);
-                fixed_len = true;
+                /* Has an L field and a MAC SDU (TS 38.321, 6.1.2) */
+                fixed_len = false;
                 break;
             case ONE_OCTET_ELCID_FIELD:
                 elcid = tvb_get_uint8(tvb, offset+1);
@@ -2159,6 +2246,9 @@ static unsigned dissect_ulsch_or_dlsch(tvbuff_t *tvb, packet_info *pinfo, proto_
                 offset++;
             }
         }
+
+        unsigned ce_body_start = offset;
+        bool is_ce = false;
 
         if (lcid <= 32 || (p_mac_nr_info->direction == DIRECTION_UPLINK &&
                            (lcid == 35 || lcid == 36 || lcid == CCCH_48_BITS_LCID))) {
@@ -2297,6 +2387,7 @@ static unsigned dissect_ulsch_or_dlsch(tvbuff_t *tvb, packet_info *pinfo, proto_
         }
         else {
             /* UL Control Elements */
+            is_ce = true;
 
             /* Add some space to info column between entries */
             if (data_seen || ces_seen) {
@@ -2402,14 +2493,11 @@ static unsigned dissect_ulsch_or_dlsch(tvbuff_t *tvb, packet_info *pinfo, proto_
                 case TIMING_ADVANCE_REPORT_LCID:
                 {
                     /* Reserved (2 bits) */
-                    proto_tree_add_item(subheader_tree, hf_mac_nr_control_timing_advance_report_reserved,
-                        tvb, offset, 1, ENC_BIG_ENDIAN);
-                    /* Timing  Advance */
+                    proto_tree_add_item(subheader_tree, hf_mac_nr_control_timing_advance_report_reserved, tvb, offset, 1, ENC_BIG_ENDIAN);
+                    /* Timing  Advance (14 bits) */
                     uint32_t ta;
-                    proto_tree_add_item_ret_uint(subheader_tree, hf_mac_nr_control_timing_advance_report_ta,
-                        tvb, offset, 2, ENC_BIG_ENDIAN, &ta);
+                    proto_tree_add_item_ret_uint(subheader_tree, hf_mac_nr_control_timing_advance_report_ta, tvb, offset, 2, ENC_BIG_ENDIAN, &ta);
                     write_pdu_label_and_info(pdu_ti, subheader_ti, pinfo, "(Timing Advance Report TA=%u) ", ta);
-
                     offset += 2;
                     break;
                 }
@@ -2760,10 +2848,10 @@ static unsigned dissect_ulsch_or_dlsch(tvbuff_t *tvb, packet_info *pinfo, proto_
                         case DIFFERENTIAL_KOFFSET_ELCD:
                         {
                             uint32_t koffset;
-                            proto_tree_add_item(subheader_tree, hf_mac_nr_differential_koffset_reserved,
-                                tvb, offset, 1, ENC_BIG_ENDIAN);
-                            proto_tree_add_item_ret_uint(subheader_tree, hf_mac_nr_differential_koffset,
-                                tvb, offset, 1, ENC_BIG_ENDIAN, &koffset);
+                            /* Reserved (2 bits) */
+                            proto_tree_add_item(subheader_tree, hf_mac_nr_differential_koffset_reserved, tvb, offset, 1, ENC_BIG_ENDIAN);
+                            /* Differential Koffset (6 bits) */
+                            proto_tree_add_item_ret_uint(subheader_tree, hf_mac_nr_differential_koffset, tvb, offset, 1, ENC_BIG_ENDIAN, &koffset);
                             offset += 1;
                             write_pdu_label_and_info(pdu_ti, subheader_ti, pinfo,
                                 "(Differential Koffset %u) ", koffset);
@@ -3234,6 +3322,20 @@ static unsigned dissect_ulsch_or_dlsch(tvbuff_t *tvb, packet_info *pinfo, proto_
             }
         }
 
+        /* Skip to the end of the control element using its length, so that
+           the content is not parsed as further subheaders */
+        if (is_ce && lcid != PADDING_LCID) {
+            if (!fixed_len) {
+                offset = ce_body_start + SDU_length;
+            }
+            else if (lcid == ONE_OCTET_ELCID_FIELD) {
+                int fixed_size = fixed_elcid_size((uint8_t)elcid, p_mac_nr_info->direction);
+                if (fixed_size >= 0) {
+                    offset = ce_body_start + (unsigned)fixed_size;
+                }
+            }
+        }
+
         /* Set subheader extent here */
         proto_item_set_end(subheader_ti, tvb, offset);
 
@@ -3256,7 +3358,7 @@ static int dissect_mac_nr(tvbuff_t *tvb, packet_info *pinfo,
     struct mac_nr_info *p_mac_nr_info;
 
     /* Allocate and zero tap struct */
-    mac_3gpp_tap_info *tap_info = wmem_new0(wmem_file_scope(), mac_3gpp_tap_info);
+    mac_3gpp_tap_info *tap_info = wmem_new0(pinfo->pool, mac_3gpp_tap_info);
     tap_info->rat = MAC_RAT_NR;
 
     /* Set protocol name */
@@ -3432,6 +3534,7 @@ static bool dissect_mac_nr_heur(tvbuff_t *tvb, packet_info *pinfo,
         p_mac_nr_info = wmem_new0(wmem_file_scope(), mac_nr_info);
         /* Dissect the fields to populate p_mac_nr */
         if(!dissect_mac_nr_context_fields(p_mac_nr_info, tvb, pinfo, tree, &offset)){
+            wmem_free(wmem_file_scope(), p_mac_nr_info);
             return true;
         }
         /* Store info in packet */
@@ -3513,8 +3616,8 @@ bool dissect_mac_nr_context_fields(struct mac_nr_info  *p_mac_nr_info, tvbuff_t 
                     proto_tree_add_expert(subtree, pinfo, &ei_mac_nr_unknown_udp_framing_tag,
                                           tvb, offset-1, 1);
                 }
-                wmem_free(wmem_file_scope(), p_mac_nr_info);
-                return true;
+                /* Caller owns (and frees) the info struct */
+                return false;
         }
     } while (tag != MAC_NR_PAYLOAD_TAG);
 
@@ -5451,19 +5554,19 @@ void proto_register_mac_nr(void)
         },
         { &hf_mac_nr_control_timing_advance_report_ta,
             { "Timing Advance",
-              "mac-nr.control.ta-command.ta", FT_UINT16, BASE_DEC, NULL, 0x3f,
-              NULL, HFILL
+              "mac-nr.control.ta-command.ta", FT_UINT16, BASE_DEC, NULL, 0x3fff,
+              "Least number of slots, or possibly symbols", HFILL
             }
         },
         { &hf_mac_nr_differential_koffset,
             { "Differential Koffset",
-              "mac-nr.differential_koffset", FT_UINT8, BASE_DEC, NULL, 0x3f,
+              "mac-nr.differential-koffset", FT_UINT8, BASE_DEC, NULL, 0x3f,
               NULL, HFILL
             }
         },
         { &hf_mac_nr_differential_koffset_reserved,
             { "Reserved",
-              "mac-nr.differential_koffset.reserved", FT_UINT8, BASE_DEC, NULL, 0xc0,
+              "mac-nr.differential-koffset.reserved", FT_UINT8, BASE_DEC, NULL, 0xc0,
               NULL, HFILL
             }
         }, };

@@ -44,6 +44,9 @@
 /* Magic number size, for both 1.x and 2.x. */
 #define MAGIC_SIZE	4
 
+/* Size of the chunks in which to read the frame table */
+#define NETMON_FRAME_TABLE_CHUNK_SIZE	(64 * 1024)
+
 /* Magic number in Network Monitor 1.x files. */
 static const char netmon_1_x_magic[MAGIC_SIZE] = {
 	'R', 'T', 'S', 'S'
@@ -431,7 +434,8 @@ wtap_open_return_val netmon_open(wtap *wth, int *err, char **err_info)
 	uint32_t comment_table_size, process_info_table_count;
 	GHashTable *comment_table, *process_info_table;
 	struct netmonrec_comment* comment_rec;
-	int64_t file_size = wtap_file_size(wth, err);
+	int64_t file_size = -1;
+	uint32_t frame_table_read, frame_table_alloc;
 #if G_BYTE_ORDER == G_BIG_ENDIAN
 	unsigned int i;
 #endif
@@ -453,6 +457,18 @@ wtap_open_return_val netmon_open(wtap *wth, int *err, char **err_info)
 	/* Read the rest of the header. */
 	if (!wtap_read_bytes(wth->fh, &hdr, sizeof hdr, err, err_info))
 		return WTAP_OPEN_ERROR;
+
+	/*
+	 * If the file is neither compressed nor a pipe, its size is that
+	 * of its contents, and we check that the tables fit within it.
+	 * Otherwise, the size is unknown (-1); reads past the end of the
+	 * contents fail instead.
+	 */
+	if (!wth->ispipe && !file_iscompressed(wth->fh)) {
+		file_size = wtap_file_size(wth, err);
+		if (file_size == -1)
+			return WTAP_OPEN_ERROR;
+	}
 
 	switch (hdr.ver_major) {
 
@@ -566,7 +582,8 @@ wtap_open_return_val netmon_open(wtap *wth, int *err, char **err_info)
 	 * in it as the offsets of the frames.
 	 */
 	frame_table_length = pletohu32(&hdr.frametablelength);
-	if (frame_table_length > file_size || frame_table_offset > file_size - frame_table_length) {
+	if (file_size != -1 &&
+	    (frame_table_length > file_size || frame_table_offset > file_size - frame_table_length)) {
 		*err = WTAP_ERR_BAD_FILE;
 		*err_info = ws_strdup_printf("netmon: frame table is %u bytes at offset %u, which does not fit into a file of size %" PRIu64,
 		    frame_table_length, frame_table_offset, file_size);
@@ -630,7 +647,7 @@ wtap_open_return_val netmon_open(wtap *wth, int *err, char **err_info)
 			return WTAP_OPEN_ERROR;
 		}
 
-		if (comment_table_offset > file_size) {
+		if (file_size != -1 && comment_table_offset > file_size) {
 			*err = WTAP_ERR_BAD_FILE;
 			*err_info = ws_strdup_printf("netmon: comment table offset (%u) is larger than file",
 				comment_table_offset);
@@ -654,7 +671,7 @@ wtap_open_return_val netmon_open(wtap *wth, int *err, char **err_info)
 			return WTAP_OPEN_ERROR;
 		}
 
-		if (process_info_table_offset > file_size) {
+		if (file_size != -1 && process_info_table_offset > file_size) {
 			*err = WTAP_ERR_BAD_FILE;
 			*err_info = ws_strdup_printf("netmon: process info table offset (%u) is larger than file",
 				process_info_table_offset);
@@ -666,15 +683,36 @@ wtap_open_return_val netmon_open(wtap *wth, int *err, char **err_info)
 		return WTAP_OPEN_ERROR;
 	}
 
-	frame_table = (uint32_t *)g_try_malloc(frame_table_length);
-	if (frame_table_length != 0 && frame_table == NULL) {
-		*err = ENOMEM;	/* we assume we're out of memory */
-		return WTAP_OPEN_ERROR;
-	}
-	if (!wtap_read_bytes(wth->fh, frame_table, frame_table_length,
-	    err, err_info)) {
-		g_free(frame_table);
-		return WTAP_OPEN_ERROR;
+	/*
+	 * Read the frame table in chunks, growing the buffer as we go, so
+	 * that if we couldn't check its length against the file's size, a
+	 * bogus length in a short file doesn't make us allocate a huge
+	 * table before the read fails.
+	 */
+	frame_table = NULL;
+	frame_table_read = 0;
+	frame_table_alloc = 0;
+	while (frame_table_read < frame_table_length) {
+		uint32_t chunk = MIN(frame_table_length - frame_table_read, NETMON_FRAME_TABLE_CHUNK_SIZE);
+		if (frame_table_read + chunk > frame_table_alloc) {
+			uint32_t *new_table;
+
+			frame_table_alloc = (uint32_t)MIN(frame_table_length,
+			    MAX(frame_table_read + chunk, (uint64_t)frame_table_alloc * 2));
+			new_table = (uint32_t *)g_try_realloc(frame_table, frame_table_alloc);
+			if (new_table == NULL) {
+				g_free(frame_table);
+				*err = ENOMEM;	/* we assume we're out of memory */
+				return WTAP_OPEN_ERROR;
+			}
+			frame_table = new_table;
+		}
+		if (!wtap_read_bytes(wth->fh, (uint8_t *)frame_table + frame_table_read,
+		    chunk, err, err_info)) {
+			g_free(frame_table);
+			return WTAP_OPEN_ERROR;
+		}
+		frame_table_read += chunk;
 	}
 	netmon->frame_table_size = frame_table_size;
 	netmon->frame_table = frame_table;
@@ -743,6 +781,7 @@ wtap_open_return_val netmon_open(wtap *wth, int *err, char **err_info)
 			utf16_str = (uint8_t*)g_malloc(title_length);
 			if (!wtap_read_bytes(wth->fh, utf16_str, title_length,
 			    err, err_info)) {
+				g_free(utf16_str);
 				g_hash_table_destroy(comment_table);
 				return WTAP_OPEN_ERROR;
 			}
@@ -850,6 +889,7 @@ wtap_open_return_val netmon_open(wtap *wth, int *err, char **err_info)
 			utf16_str = (uint8_t*)g_malloc(path_size);
 			if (!wtap_read_bytes(wth->fh, utf16_str, path_size,
 			    err, err_info)) {
+				g_free(utf16_str);
 				g_free(process_info);
 				g_hash_table_destroy(process_info_table);
 				return WTAP_OPEN_ERROR;
@@ -864,7 +904,7 @@ wtap_open_return_val netmon_open(wtap *wth, int *err, char **err_info)
 
 			/* Read icon (currently not saved) */
 			if (!wtap_read_bytes(wth->fh, &tmp32, 4, err, err_info)) {
-				g_free(process_info);
+				netmonrec_process_info_destroy(process_info);
 				g_hash_table_destroy(process_info_table);
 				return WTAP_OPEN_ERROR;
 			}
@@ -873,14 +913,14 @@ wtap_open_return_val netmon_open(wtap *wth, int *err, char **err_info)
 
 			/* XXX - skip the icon for now */
 			if (file_seek(wth->fh, process_info->iconSize, SEEK_CUR, err) == -1) {
-				g_free(process_info);
+				netmonrec_process_info_destroy(process_info);
 				g_hash_table_destroy(process_info_table);
 				return WTAP_OPEN_ERROR;
 			}
 			process_info->iconSize = 0;
 
 			if (!wtap_read_bytes(wth->fh, &tmp32, 4, err, err_info)) {
-				g_free(process_info);
+				netmonrec_process_info_destroy(process_info);
 				g_hash_table_destroy(process_info_table);
 				return WTAP_OPEN_ERROR;
 			}
@@ -1036,7 +1076,7 @@ netmon_process_record(wtap *wth, FILE_T fh, wtap_rec *rec,
 		struct netmonrec_2_x_hdr hdr_2_x;
 	}	hdr;
 	int64_t	 delta = 0;	/* signed - frame times can be before the nominal start */
-	int64_t	 t;
+	int64_t	 t, q, r;
 	time_t	 secs;
 	int	 nsecs;
 	uint32_t packet_size = 0;
@@ -1156,43 +1196,40 @@ netmon_process_record(wtap *wth, FILE_T fh, wtap_rec *rec,
 		 * positive number-of-microseconds into a small
 		 * negative number-of-100-nanosecond-increments.
 		 */
-		delta = pletohu64(&hdr.hdr_2_x.ts_delta)*10;
+		if (ckd_mul(&delta, pletohu64(&hdr.hdr_2_x.ts_delta), 10)) {
+			// Allow wrap without UB
+		}
 
 		/*
 		 * OK, it's now a signed value in 100-nanosecond
 		 * units.  Now convert it to nanosecond units.
 		 */
-		delta *= 100;
+		if (ckd_mul(&delta, delta, 100)) {
+			/* More than 580 years */
+			*err = WTAP_ERR_BAD_FILE;
+			*err_info = ws_strdup_printf("netmon: timestamp outside supported range");
+			return FAILURE;
+		}
 		break;
 	}
-	secs = 0;
 	t = netmon->start_nsecs + delta;
-	while (t < 0) {
-		/*
-		 * Propagate a borrow into the seconds.
-		 * The seconds is a time_t, and can be < 0
-		 * (unlikely, as Windows didn't exist before
-		 * January 1, 1970, 00:00:00 UTC), while the
-		 * nanoseconds should be positive, as in
-		 * "nanoseconds since the instant of time
-		 * represented by the seconds".
-		 *
-		 * We do not want t to be negative, as, according
-		 * to the C90 standard, "if either operand [of /
-		 * or %] is negative, whether the result of the
-		 * / operator is the largest integer less than or
-		 * equal to the algebraic quotient or the smallest
-		 * greater than or equal to the algebraic quotient
-		 * is implementation-defined, as is the sign of
-		 * the result of the % operator", and we want
-		 * the result of the division and remainder
-		 * operations to be the same on all platforms.
-		 */
-		t += 1000000000;
-		secs--;
+	/*
+	 * C99 and C++11 guarantee that integer division rounds to zero,
+	 * so this is the same on all platforms.
+	 */
+	q = t / 1000000000;
+	r = t % 1000000000;
+	if (r < 0) {
+		r += 1000000000;
+		q--;
 	}
-	secs += (time_t)(t/1000000000);
-	nsecs = (int)(t%1000000000);
+	if (ckd_add(&secs, q, 0)) {
+		// 32-bit time_t?
+		*err = WTAP_ERR_BAD_FILE;
+		*err_info = ws_strdup_printf("netmon: timestamp outside supported range");
+		return FAILURE;
+	}
+	nsecs = (int)(r);
 	rec->presence_flags = WTAP_HAS_TS|WTAP_HAS_CAP_LEN;
 	rec->ts.secs = netmon->start_secs + secs;
 	rec->ts.nsecs = nsecs;
@@ -1904,7 +1941,7 @@ static bool netmon_dump_finish(wtap_dumper *wdh, int *err,
 	const char *magicp;
 	size_t magic_size;
 	struct tm *tm;
-	int64_t saved_bytes_dumped;
+	uint64_t saved_bytes_dumped;
 	bool success = false;
 
 	/* Write out the frame table.  "netmon->frame_table_index" is

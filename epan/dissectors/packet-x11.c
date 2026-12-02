@@ -130,8 +130,7 @@ typedef struct _x11_conv_data {
       unsigned     byte_order;       /* byte order of connection */
       bool      resync;           /* resynchronization of sequence number performed */
 
-      int       *keycodemap[256]; /* keycode to keysymvalue map. */
-      int       keysyms_per_keycode;
+      wmem_array_t *keycodemap[256]; /* keycode to keysymvalue map. */
       int       first_keycode;
       int       *modifiermap[array_length(modifiers)];/* modifier to keycode.*/
       int       keycodes_per_modifier;
@@ -1107,7 +1106,7 @@ static const value_string zero_is_none_vals[] = {
       proto_tree_add_uint_format(t, hf_x11_##name, tvb, offset, 1,    \
       keycode, "keycode: %d (%s)",                                    \
       keycode,  keycode2keysymString(pinfo->pool, state->keycodemap,  \
-      state->first_keycode, state->keysyms_per_keycode,               \
+      state->first_keycode,                                           \
       state->modifiermap, state->keycodes_per_modifier,               \
       keycode, mask));                                                \
       ++offset;                                                       \
@@ -1368,7 +1367,7 @@ static void colorFlags(tvbuff_t *tvb, packet_info* pinfo, int *offsetp, proto_tr
 static void listOfArc(tvbuff_t *tvb, int *offsetp, proto_tree *t, int hf,
                       int length, unsigned byte_order)
 {
-      proto_item *ti = proto_tree_add_item(t, hf, tvb, *offsetp, length * 8, byte_order);
+      proto_item *ti = proto_tree_add_item(t, hf, tvb, *offsetp, length * 12, byte_order);
       proto_tree *tt = proto_item_add_subtree(ti, ett_x11_list_of_arc);
       while(length--) {
             int16_t x = tvb_get_uint16(tvb, *offsetp, byte_order);
@@ -1387,13 +1386,13 @@ static void listOfArc(tvbuff_t *tvb, int *offsetp, proto_tree *t, int hf,
             *offsetp += 2;
             proto_tree_add_int(ttt, hf_x11_arc_y, tvb, *offsetp, 2, y);
             *offsetp += 2;
-            proto_tree_add_uint(ttt, hf_x11_arc_width, tvb, *offsetp, 2, y);
+            proto_tree_add_uint(ttt, hf_x11_arc_width, tvb, *offsetp, 2, width);
             *offsetp += 2;
-            proto_tree_add_uint(ttt, hf_x11_arc_height, tvb, *offsetp, 2, y);
+            proto_tree_add_uint(ttt, hf_x11_arc_height, tvb, *offsetp, 2, height);
             *offsetp += 2;
-            proto_tree_add_int(ttt, hf_x11_arc_angle1, tvb, *offsetp, 2, y);
+            proto_tree_add_int(ttt, hf_x11_arc_angle1, tvb, *offsetp, 2, angle1);
             *offsetp += 2;
-            proto_tree_add_int(ttt, hf_x11_arc_angle2, tvb, *offsetp, 2, y);
+            proto_tree_add_int(ttt, hf_x11_arc_angle2, tvb, *offsetp, 2, angle2);
             *offsetp += 2;
       }
 }
@@ -1542,7 +1541,7 @@ static void listOfDouble(tvbuff_t *tvb, int *offsetp, proto_tree *t, int hf,
 static void listOfColorItem(tvbuff_t *tvb, packet_info* pinfo, int *offsetp, proto_tree *t, int hf,
                             int length, unsigned byte_order)
 {
-      proto_item *ti = proto_tree_add_item(t, hf, tvb, *offsetp, length * 8, byte_order);
+      proto_item *ti = proto_tree_add_item(t, hf, tvb, *offsetp, length * 12, byte_order);
       proto_tree *tt = proto_item_add_subtree(ti, ett_x11_list_of_color_item);
       while(length--) {
             proto_item *tti;
@@ -1689,8 +1688,7 @@ XConvertCase(register int sym, int *lower, int *upper)
 }
 
 static const char *
-keycode2keysymString(wmem_allocator_t* allocator, int *keycodemap[256], int first_keycode,
-                     int keysyms_per_keycode,
+keycode2keysymString(wmem_allocator_t* allocator, wmem_array_t *keycodemap[256], int first_keycode,
                      int *modifiermap[array_length(modifiers)],
                      int keycodes_per_modifier,
                      uint32_t keycode, uint32_t bitmask)
@@ -1700,15 +1698,19 @@ keycode2keysymString(wmem_allocator_t* allocator, int *keycodemap[256], int firs
       int lockmod_is_capslock = 0, lockmod_is_shiftlock = 0;
       int lockmod_is_nosymbol = 1;
       int modifier, kc, keysym;
+      int keysyms_per_keycode;
 
-      if ((syms = keycodemap[keycode]) == NULL)
+      if ((keycodemap[keycode]) == NULL)
             return "<Unknown>";
 
-      for (kc = first_keycode, groupmodkc = numlockkc = -1; kc < 256; ++kc)
+      for (kc = first_keycode, groupmodkc = numlockkc = -1; kc < 256; ++kc) {
+            if (keycodemap[kc] == NULL) {
+                  continue;
+            }
+            keysyms_per_keycode = wmem_array_get_count(keycodemap[kc]);
+            syms = wmem_array_get_raw(keycodemap[kc]);
             for (keysym = 0; keysym < keysyms_per_keycode; ++keysym) {
-                  if (keycodemap[kc] == NULL)
-                        return "<Unknown>";
-                  switch (keycodemap[kc][keysym]) {
+                  switch (syms[keysym]) {
                         case 0xff7e:
                               groupmodkc = kc;
                               break;
@@ -1726,7 +1728,7 @@ keycode2keysymString(wmem_allocator_t* allocator, int *keycodemap[256], int firs
                               break;
                   }
             }
-
+      }
 
       /*
        * If we have not seen the modifiermap we don't know what the
@@ -1760,6 +1762,11 @@ keycode2keysymString(wmem_allocator_t* allocator, int *keycodemap[256], int firs
                   lockmod_is_capslock = lockmod_is_nosymbol = 0;
                   break;
             }
+
+      keysyms_per_keycode = wmem_array_get_count(keycodemap[keycode]);
+      if (keysyms_per_keycode == 0)
+            return "<Unknown>";
+      syms = wmem_array_get_raw(keycodemap[keycode]);
 
 #if 0
       /*
@@ -1809,7 +1816,7 @@ keycode2keysymString(wmem_allocator_t* allocator, int *keycodemap[256], int firs
 #else /* _XTranslateKey() based code. */
 
       while (keysyms_per_keycode > 2
-             && keycodemap[keysyms_per_keycode - 1] == NoSymbol)
+             && syms[keysyms_per_keycode - 1] == NoSymbol)
             --keysyms_per_keycode;
       if (keysyms_per_keycode > 2
           && (groupmod >= 0 && (modifiermask[groupmod] & bitmask))) {
@@ -1850,7 +1857,7 @@ keycode2keysymString(wmem_allocator_t* allocator, int *keycodemap[256], int firs
             int lsym, usym = 0;
 
             if (keysyms_per_keycode == 1
-                || (keysyms_per_keycode > 1 && syms[1] == NoSymbol))
+                || (keysym = syms[1]) == NoSymbol)
                   keysym = syms[0];
 
             XConvertCase(keysym, &lsym, &usym);
@@ -1870,24 +1877,7 @@ keycode2keysymString(wmem_allocator_t* allocator, int *keycodemap[256], int firs
 
 static const char *keysymString(uint32_t v)
 {
-#if 0  /* XXX: Use of GTree no longer needed; use value_string_ext */
-      static GTree *keysymTable = NULL;
-
-      void *res;
-      if (!keysymTable) {
-
-            /* This table is so big that we built it only if necessary */
-            const value_string *p = x11_keysym_vals_source;
-            keysymTable = g_tree_new(compareGuint32);
-            for(; p -> strptr; p++)
-                  g_tree_insert(keysymTable, GINT_TO_POINTER(p -> value), (void *) (p -> strptr) );
-      }
-      res = g_tree_lookup(keysymTable, GINT_TO_POINTER(v));
-      return res ? res : "<Unknown>";
-#endif
-
       return val_to_str_ext_const(v, &x11_keysym_vals_source_ext, "<Unknown>");
-
 }
 
 static void listOfKeycode(tvbuff_t *tvb, int *offsetp, proto_tree *t, int hf,
@@ -1898,7 +1888,11 @@ static void listOfKeycode(tvbuff_t *tvb, int *offsetp, proto_tree *t, int hf,
         (int)array_length(modifiers) * keycodes_per_modifier, ENC_NA);
       proto_tree *tt = proto_item_add_subtree(ti, ett_x11_list_of_keycode);
       size_t m;
+      int *newmap[array_length(modifiers)];
 
+      /* Build the arrays locally and commit them only when the whole
+       * list was read, so that modifiermap and the stored
+       * keycodes_per_modifier stay consistent if this throws. */
       for (m = 0; m < array_length(modifiers);
         ++m, *offsetp += keycodes_per_modifier) {
             proto_item *tikc;
@@ -1906,7 +1900,7 @@ static void listOfKeycode(tvbuff_t *tvb, int *offsetp, proto_tree *t, int hf,
 
             tikc = proto_tree_add_bytes_format(tt, hf_x11_keycodes_item, tvb,
                 *offsetp, keycodes_per_modifier, NULL, "item: ");
-            modifiermap[m] = (int *)
+            newmap[m] = (int *)
                 wmem_alloc(wmem_file_scope(), sizeof(*modifiermap[m]) * keycodes_per_modifier);
             for(i = 0; i < keycodes_per_modifier; ++i) {
                 unsigned char c = tvb_get_uint8(tvb, (*offsetp) + i);
@@ -1914,13 +1908,14 @@ static void listOfKeycode(tvbuff_t *tvb, int *offsetp, proto_tree *t, int hf,
                 if (c)
                     proto_item_append_text(tikc, " %s=%d", modifiers[m], c);
 
-                modifiermap[m][i] = c;
+                newmap[m][i] = c;
             }
       }
+      memcpy(modifiermap, newmap, sizeof(newmap));
 }
 
 static void listOfKeysyms(tvbuff_t *tvb, packet_info *pinfo, int *offsetp, proto_tree *t, int hf,
-                          int hf_item, int *keycodemap[256],
+                          int hf_item, wmem_array_t *keycodemap[256],
                           int keycode_first, int keycode_count,
                           int keysyms_per_keycode, unsigned byte_order)
 {
@@ -1928,10 +1923,13 @@ static void listOfKeysyms(tvbuff_t *tvb, packet_info *pinfo, int *offsetp, proto
       proto_tree *tt = proto_item_add_subtree(ti, ett_x11_list_of_keysyms);
       proto_item *tti;
       proto_tree *ttt;
+      int *syms;
       int i, keycode;
 
-      DISSECTOR_ASSERT(keycode_first >= 0);
-      DISSECTOR_ASSERT(keycode_count >= 0);
+      if (keycode_first < 0 || keycode_count < 0 || keysyms_per_keycode <= 0) {
+            expert_add_info(pinfo, ti, &ei_x11_keycode_value_out_of_range);
+            return;
+      }
 
       for (keycode = keycode_first; keycode_count > 0;
            ++keycode, --keycode_count) {
@@ -1947,8 +1945,15 @@ static void listOfKeysyms(tvbuff_t *tvb, packet_info *pinfo, int *offsetp, proto
             ttt = proto_item_add_subtree(tti, ett_x11_keysym);
 
             tvb_ensure_bytes_exist(tvb, *offsetp, 4 * keysyms_per_keycode);
+            /* XXX - To be more correct, this should be a tree that stores
+             * the lists at different frame numbers, so that nonsequential
+             * dissection on later passes works before and after a
+             * ChangeKeyboardMapping opcode. */
+            if (keycodemap[keycode]) {
+                  wmem_destroy_array(keycodemap[keycode]);
+            }
             keycodemap[keycode]
-                  =  (int *)wmem_alloc(wmem_file_scope(), sizeof(*keycodemap[keycode]) * keysyms_per_keycode);
+                  = wmem_array_sized_new(wmem_file_scope(), sizeof(int), keysyms_per_keycode);
 
             for(i = 0; i < keysyms_per_keycode; ++i) {
                   /* keysymvalue = byte3 * 256 + byte4. */
@@ -1960,33 +1965,34 @@ static void listOfKeysyms(tvbuff_t *tvb, packet_info *pinfo, int *offsetp, proto
                                              "keysym (keycode %d): 0x%08x (%s)",
                                              keycode, v, keysymString(v));
 
-                  keycodemap[keycode][i] = v;
+                  wmem_array_append_one(keycodemap[keycode], v);
                   *offsetp += 4;
             }
 
+            syms = wmem_array_get_raw(keycodemap[keycode]);
             for (i = 1; i < keysyms_per_keycode; ++i)
-                  if (keycodemap[keycode][i] != NoSymbol)
+                  if (syms[i] != NoSymbol)
                         break;
 
             if (i == keysyms_per_keycode) {
                   /* all but (possibly) first were NoSymbol. */
                   if (keysyms_per_keycode == 4) {
-                        keycodemap[keycode][1] = NoSymbol;
-                        keycodemap[keycode][2] = keycodemap[keycode][0];
-                        keycodemap[keycode][3] = NoSymbol;
+                        syms[1] = NoSymbol;
+                        syms[2] = syms[0];
+                        syms[3] = NoSymbol;
                   }
 
                   continue;
             }
 
             for (i = 2; i < keysyms_per_keycode; ++i)
-                  if (keycodemap[keycode][i] != NoSymbol)
+                  if (syms[i] != NoSymbol)
                         break;
             if (i == keysyms_per_keycode) {
                   /* all but (possibly) first two were NoSymbol. */
                   if (keysyms_per_keycode == 4) {
-                        keycodemap[keycode][2] = keycodemap[keycode][0];
-                        keycodemap[keycode][3] =  keycodemap[keycode][1];
+                        syms[2] = syms[0];
+                        syms[3] = syms[1];
                   }
 
                   continue;
@@ -2968,7 +2974,7 @@ static bool consistentWithOrder(int length, tvbuff_t *tvb, int offset, int encod
             {
                   int multiplier, type;
                   if (!tvb_bytes_exist(tvb, offset, 17)) return true;
-                  type = tvb_get_uint8(tvb, 16);
+                  type = tvb_get_uint8(tvb, offset + 16);
                   if (type != 8 && type != 16 && type != 32) return false;
                   multiplier = type == 8 ? 1 : type == 16 ? 2 : 4;
                   if (!tvb_bytes_exist(tvb, offset, 24)) return true;
@@ -3093,7 +3099,7 @@ static bool consistentWithOrder(int length, tvbuff_t *tvb, int offset, int encod
                   return length >= 2;
 
             case X_ChangeKeyboardMapping:
-                  return !tvb_bytes_exist(tvb, offset, 6) || length == 2 + tvb_get_uint8(tvb, 1) * tvb_get_uint8(tvb, 5);
+                  return !tvb_bytes_exist(tvb, offset, 6) || length == 2 + tvb_get_uint8(tvb, offset + 1) * tvb_get_uint8(tvb, offset + 5);
 
             case X_ChangeKeyboardControl:
                   return !tvb_bytes_exist(tvb, offset, 6) || length == 2 + numberOfBitSet(tvb, offset + 4, 2);
@@ -3102,10 +3108,10 @@ static bool consistentWithOrder(int length, tvbuff_t *tvb, int offset, int encod
                   return !tvb_bytes_exist(tvb, offset, 10) || length == 3 + tvb_get_uint16(tvb, offset + 8, encoding);
 
             case X_SetPointerMapping:
-                  return length == 1 + rounded4(tvb_get_uint8(tvb, 1));
+                  return length == 1 + rounded4(tvb_get_uint8(tvb, offset + 1));
 
             case X_SetModifierMapping:
-                  return length == 1 + tvb_get_uint8(tvb, 1) * 2;
+                  return length == 1 + tvb_get_uint8(tvb, offset + 1) * 2;
 
             case X_NoOperation:
                   return length >= 1;
@@ -4855,6 +4861,7 @@ static void dissect_x11_request(tvbuff_t *tvb, packet_info *pinfo,
             v8 = FIELD8(keycodes_per_modifier);
             requestLength(tvb, offsetp, t, byte_order);
             LISTofKEYCODE(state->modifiermap, keycodes, v8);
+            state->keycodes_per_modifier = v8;
             break;
 
       case X_GetModifierMapping:
@@ -4940,7 +4947,7 @@ static void dissect_x11_requests(tvbuff_t *tvb, packet_info *pinfo,
             /*
              * Get the opcode and length of the putative X11 request.
              */
-            opcode = tvb_get_uint8(tvb, 0);
+            opcode = tvb_get_uint8(tvb, offset);
             plen = tvb_get_uint16(tvb, offset + 2, byte_order);
 
             if (plen == 0) {
@@ -5156,7 +5163,7 @@ x11_stateinit(conversation_t *conversation)
       static x11_conv_data_t stateinit;
       int i;
 
-      state = wmem_new(wmem_file_scope(), x11_conv_data_t);
+      state = wmem_new0(wmem_file_scope(), x11_conv_data_t);
       *state = stateinit;
 
       /* initialise opcodes */
@@ -5680,23 +5687,24 @@ dissect_x11_reply(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
                   REPLYCONTENTS_COMMON();
                   break;
 
-            case X_GetKeyboardMapping:
+            case X_GetKeyboardMapping: {
                   state->first_keycode =
                         state->request.GetKeyboardMapping.first_keycode;
                   REPLY(reply);
-                  state->keysyms_per_keycode =
+                  int keysyms_per_keycode =
                         FIELD8(keysyms_per_keycode);
                   SEQUENCENUMBER_REPLY(sequencenumber);
-                  length = REPLYLENGTH(replylength);
+                  uint32_t nsyms = REPLYLENGTH(replylength);
                   proto_tree_add_item(t, hf_x11_unused, tvb, *offsetp, 24, ENC_NA);
                   *offsetp += 24;
                   LISTofKEYSYM(keysyms, state->keycodemap,
                                state->request.GetKeyboardMapping.first_keycode,
-                               /* XXX - length / state->keysyms_per_keycode can raise a division by zero,
+                               /* XXX - length / keysyms_per_keycode can raise a division by zero,
                                 * don't know if this is the *right* way to fix it ... */
-                               state->keysyms_per_keycode ? length / state->keysyms_per_keycode : 0,
-                               state->keysyms_per_keycode);
+                               keysyms_per_keycode ? (int)MIN(nsyms / keysyms_per_keycode, 256U) : 0,
+                               keysyms_per_keycode);
                   break;
+            }
 
             case X_GetKeyboardControl:
                   REPLYCONTENTS_COMMON();
@@ -5736,17 +5744,17 @@ dissect_x11_reply(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
                   REPLYCONTENTS_COMMON();
                   break;
 
-            case X_GetModifierMapping:
+            case X_GetModifierMapping: {
                   REPLY(reply);
-                  state->keycodes_per_modifier =
-                        FIELD8(keycodes_per_modifier);
+                  int kpm = FIELD8(keycodes_per_modifier);
                   SEQUENCENUMBER_REPLY(sequencenumber);
                   REPLYLENGTH(replylength);
                   proto_tree_add_item(t, hf_x11_unused, tvb, *offsetp, 24, ENC_NA);
                   *offsetp += 24;
-                  LISTofKEYCODE(state->modifiermap, keycodes,
-                                state->keycodes_per_modifier);
+                  LISTofKEYCODE(state->modifiermap, keycodes, kpm);
+                  state->keycodes_per_modifier = kpm;
                   break;
+            }
 
             case UNKNOWN_OPCODE:
                   REPLYCONTENTS_COMMON();

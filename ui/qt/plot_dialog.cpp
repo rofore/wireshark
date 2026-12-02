@@ -20,13 +20,18 @@
 #include <wsutil/report_message.h>
 #include <ui/preference_utils.h>
 #include <ui/qt/utils/qt_ui_utils.h>
+#include <ui/qt/utils/themes/themed_icon.h>
 #include <ui/qt/utils/color_utils.h>
-#include <ui/qt/utils/theme_manager.h>
+#include <ui/qt/utils/plot_theme.h>
 #include <ui/qt/widgets/resize_header_view.h>
 
 #include <ui/qt/widgets/qcp_spacer_legend_item.h>
 #include <ui/qt/widgets/qcp_string_legend_item.h>
 #include <ui/qt/widgets/copy_from_profile_button.h>
+#include <ui/qt/utils/hide_overridden_rows.h>
+#include <ui/qt/widgets/include_parent_check_box.h>
+#include <ui/qt/utils/inherit_selection.h>
+#include <ui/qt/widgets/list_edit_buttons.h>
 #include <ui/qt/widgets/wireshark_file_dialog.h>
 #include <ui/qt/main_window.h>
 
@@ -43,6 +48,8 @@
 // record_errors and dirty_records lists do not.
 static QPointer<UatModel> static_uat_model_;
 static uat_t* plot_uat_;
+// The configuration file of the plots
+static const char *const plot_uat_filename_ = "plots";
 static plot_settings_t* plot_settings_;
 static unsigned num_plots_;
 
@@ -102,9 +109,8 @@ extern "C" {
 } // extern "C"
 
 PlotDialog::PlotDialog(QWidget& parent, CaptureFile& cf) :
-    WiresharkDialog(parent, cf),
+    GraphDialog(parent, cf, plotColColor),
     ui(new Ui::PlotDialog),
-    uat_model_(nullptr),
     uat_delegate_(nullptr),
     base_graph_(nullptr),
     start_time_(qQNaN()),
@@ -117,27 +123,28 @@ PlotDialog::PlotDialog(QWidget& parent, CaptureFile& cf) :
     last_right_clicked_pos_(0.0)
 {
     ui->setupUi(this);
+    commit_editor_on_click(ui->leftButtonBox);
+    commit_editor_on_click(ui->rightButtonBox);
+
+    ListEditButtons::ToolTips tool_tips;
+    tool_tips.add = tr("Add a new plot.");
+    tool_tips.remove = tr("Remove the selected plots.");
+    tool_tips.copy = tr("Duplicate the selected plots.");
+    tool_tips.moveUp = tr("Move the selected plots upwards.");
+    tool_tips.moveDown = tr("Move the selected plots downwards.");
+    tool_tips.clear = tr("Clear all plots.");
+    ui->editButtons->setToolTips(tool_tips);
+    connect(ui->editButtons, &ListEditButtons::newClicked, this, &PlotDialog::newClicked);
+    connect(ui->editButtons, &ListEditButtons::deleteClicked, this, &PlotDialog::deleteClicked);
+    connect(ui->editButtons, &ListEditButtons::copyClicked, this, &PlotDialog::copyClicked);
+    connect(ui->editButtons, &ListEditButtons::moveUpClicked, ui->plotUat, &RowMoveTreeView::moveSelectedRowsUp);
+    connect(ui->editButtons, &ListEditButtons::moveDownClicked, ui->plotUat, &RowMoveTreeView::moveSelectedRowsDown);
+    connect(ui->editButtons, &ListEditButtons::clearClicked, this, &PlotDialog::clearClicked);
     ui->hintLabel->setSmallText();
     loadGeometry();
 
     setWindowSubtitle(tr("Plots"));
     setAttribute(Qt::WA_DeleteOnClose, true);
-
-    ui->newToolButton->setStockIcon("list-add");
-    ui->deleteToolButton->setStockIcon("list-remove");
-    ui->copyToolButton->setStockIcon("list-copy");
-    ui->clearToolButton->setStockIcon("list-clear");
-    ui->moveUpwardsToolButton->setStockIcon("list-move-up");
-    ui->moveDownwardsToolButton->setStockIcon("list-move-down");
-
-#ifdef Q_OS_MAC
-    ui->newToolButton->setAttribute(Qt::WA_MacSmallSize, true);
-    ui->deleteToolButton->setAttribute(Qt::WA_MacSmallSize, true);
-    ui->copyToolButton->setAttribute(Qt::WA_MacSmallSize, true);
-    ui->clearToolButton->setAttribute(Qt::WA_MacSmallSize, true);
-    ui->moveUpwardsToolButton->setAttribute(Qt::WA_MacSmallSize, true);
-    ui->moveDownwardsToolButton->setAttribute(Qt::WA_MacSmallSize, true);
-#endif
 
     QPushButton* save_bt = ui->rightButtonBox->button(QDialogButtonBox::Save);
     if (save_bt) save_bt->setText(tr("Save As…"));
@@ -145,12 +152,20 @@ PlotDialog::PlotDialog(QWidget& parent, CaptureFile& cf) :
     copy_bt_ = ui->rightButtonBox->addButton(tr("Copy"), QDialogButtonBox::ActionRole);
     connect(copy_bt_, SIGNAL(clicked()), this, SLOT(copyAsCsvClicked()));
 
-    copy_profile_bt_ = new CopyFromProfileButton(this, "plots", tr("Copy plots from another profile."));
+    copy_profile_bt_ = new CopyFromProfileButton(this, plot_uat_filename_, tr("Copy plots from another profile."));
     ui->rightButtonBox->addButton(copy_profile_bt_, QDialogButtonBox::ActionRole);
     connect(copy_profile_bt_, &CopyFromProfileButton::copyProfile, this, &PlotDialog::copyFromProfile);
 
-    connect(ThemeManager::instance(), &ThemeManager::themeChanged,
-            this, &PlotDialog::onThemeChanged);
+    // Whether the parent profiles are included, next to the button clearing them
+    include_parent_check_box_ = IncludeParentCheckBox::addNextTo(this, ui->horizontalLayout, ui->editButtons, plot_uat_filename_);
+    if (plot_uat_)
+        include_parent_check_box_->syncIncludeParent(uat_get_include_parent(plot_uat_));
+    connect(include_parent_check_box_, &IncludeParentCheckBox::includeParentChanged, this, &PlotDialog::includeParentChanged);
+    // The dialog stays open when switching to another profile
+    connect(mainApp, &MainApplication::profileNameChanged, this, [this]() {
+        copy_profile_bt_->setFilename(plot_uat_filename_);
+        include_parent_check_box_->setFilename(plot_uat_filename_);
+    });
 
     QPushButton* close_bt = ui->rightButtonBox->button(QDialogButtonBox::Close);
     if (close_bt) close_bt->setDefault(true);
@@ -232,7 +247,6 @@ PlotDialog::PlotDialog(QWidget& parent, CaptureFile& cf) :
     // Set the bottom margin to 0.
     plot->axisRect(0)->setAutoMargins(QCP::MarginSides(QCP::msAll).setFlag(QCP::msBottom, false));
     plot->axisRect(0)->setMargins(QMargins());
-    plot->axisRect(0)->setBackground(QBrush(QColor::fromRgb(162, 210, 255)));
     // And make sure it uses as little vertical space as possible.
     plot->axisRect(0)->setMinimumSize(0, 0);
     plot->axisRect(0)->setMaximumSize(QWIDGETSIZE_MAX, 0);
@@ -276,6 +290,19 @@ PlotDialog::PlotDialog(QWidget& parent, CaptureFile& cf) :
     rubber_band_ = new QRubberBand(QRubberBand::Rectangle, plot);
     rubber_band_->setVisible(false);
     tracer_ = new QCPItemTracer(plot);
+
+    // PlotTheme recolors every axis with the text color; with multiple
+    // y axes each value axis follows its graph instead.
+    PlotTheme::track(plot, [this]() {
+        ui->plot->applyMarkerColors();
+        if (!ui->actionEnableMultiYAxes->isChecked()) {
+            return;
+        }
+        for (int i = 0; i < ui->plot->graphCount(); i++) {
+            QCPGraph *graph = ui->plot->graph(i);
+            Plot::setAxisColor(graph->valueAxis(), graph->pen());
+        }
+    });
 }
 
 void PlotDialog::initialize(QWidget& parent, uat_field_t* plot_fields, bool show_default)
@@ -299,7 +326,7 @@ void PlotDialog::initialize(QWidget& parent, uat_field_t* plot_fields, bool show
     plot->setFocus();
     plot->rescaleAxes();
 
-    ui->clearToolButton->setEnabled(uat_model_->rowCount() != 0);
+    updateInheritWidgets();
 
     ui->splitter->setStretchFactor(0, 90);
     ui->splitter->setStretchFactor(1, 10);
@@ -336,7 +363,7 @@ void PlotDialog::loadProfileGraphs(uat_field_t* plot_fields)
     if (!plot_uat_) {
         plot_uat_ = uat_new("Plots",
             sizeof(plot_settings_t),
-            "plots",
+            plot_uat_filename_,
             true,
             &plot_settings_,
             &num_plots_,
@@ -350,6 +377,12 @@ void PlotDialog::loadProfileGraphs(uat_field_t* plot_fields)
             plot_fields);
 
         uat_set_default_values(plot_uat_, plot_uat_defaults_);
+
+        // A plot from a parent profile is identified by its name, and is
+        // not inherited if disabled there
+        const unsigned key_fields[] = { plotColName };
+        uat_set_key_fields(plot_uat_, key_fields, 1);
+        uat_set_enabled_field(plot_uat_, plotColEnabled);
 
         char* err = NULL;
         if (!uat_load(plot_uat_, NULL, application_configuration_environment_prefix(), &err)) {
@@ -370,11 +403,15 @@ void PlotDialog::loadProfileGraphs(uat_field_t* plot_fields)
         connect(mainApp, &MainApplication::profileChanging, PlotDialog::applyChanges);
     }
 
-    uat_model_ = static_uat_model_;
+    setUatModel(static_uat_model_);
+
     uat_delegate_ = new UatDelegate(ui->plotUat);
     ui->plotUat->setModel(uat_model_);
     ui->plotUat->setItemDelegate(uat_delegate_);
-    ui->plotUat->setSelectionMode(QAbstractItemView::ContiguousSelection);
+
+    // Not used plots can be hidden, which is not stored
+    connect(addHideNotUsedCheckBox(this, ui->horizontalLayout, include_parent_check_box_, ui->plotUat, uat_model_.data(), plotColEnabled),
+            &QCheckBox::toggled, this, &PlotDialog::updateInheritWidgets);
 
     ui->plotUat->setHeader(new ResizeHeaderView(Qt::Horizontal, ui->plotUat));
 
@@ -383,8 +420,40 @@ void PlotDialog::loadProfileGraphs(uat_field_t* plot_fields)
     connect(uat_model_, &UatModel::rowsInserted, this, &PlotDialog::modelRowsInserted);
     connect(uat_model_, &UatModel::rowsRemoved, this, &PlotDialog::modelRowsRemoved);
     connect(uat_model_, &UatModel::rowsMoved, this, &PlotDialog::modelRowsMoved);
+    connect(uat_model_, &UatModel::rowsMoved, this, &PlotDialog::updateInheritWidgets);
 
     connect(ui->plotUat->selectionModel(), &QItemSelectionModel::selectionChanged, this, &PlotDialog::plotUatSelectionChanged);
+}
+
+void PlotDialog::updateInheritWidgets()
+{
+    if (uat_model_ == nullptr)
+        return;
+
+    QModelIndexList selectedRows = ui->plotUat->selectionModel() ?
+                ui->plotUat->selectionModel()->selectedRows() : QModelIndexList();
+    InheritSelection sel = inheritSelection(uat_model_.data(), selectedRows, ui->plotUat);
+
+    // Inherited entries can be copied into the own entries, but not changed
+    ui->editButtons->setSelection(sel);
+}
+
+void PlotDialog::includeParentChanged(bool include_parent)
+{
+    if (!uat_model_)
+        return;
+
+    // This dialog saves as it goes, so the selection is saved as well,
+    // also if reading the inherited records failed
+    QString error;
+    if (!uat_model_->setIncludeParent(include_parent, error)) {
+        report_failure("%s", qPrintable(error));
+    }
+    error.clear();
+    if (!include_parent_check_box_->saveIncludeParent(error)) {
+        report_failure("%s", qPrintable(error));
+    }
+    updateInheritWidgets();
 }
 
 void PlotDialog::copyFromProfile(const QString& filename)
@@ -398,6 +467,7 @@ void PlotDialog::copyFromProfile(const QString& filename)
     // just add the new rows instead of resetting the information.
     if (uat_load(plot_uat_, filename.toUtf8().constData(), application_configuration_environment_prefix(), &err)) {
         plot_uat_->changed = true;
+        uat_model_->markOwnChanged();
         // uat_load calls the post update cb, which reloads the Uat.
         //uat_model_->reloadUat();
     }
@@ -482,6 +552,7 @@ QCPAxisRect* PlotDialog::getAxisRect(int idx) {
         {
             axis->setLayer("axes");
             axis->grid()->setLayer("grid");
+            PlotTheme::applyToAxis(axis);
         }
         axisRect->setAutoMargins(QCP::MarginSides(QCP::msLeft | QCP::msRight));
         axisRect->setMargins(QMargins());
@@ -524,7 +595,7 @@ void PlotDialog::syncPlotSettings(int row)
     QRgb color = uat_model_->data(uat_model_->index(row, plotColColor), Qt::DecorationRole).value<QColor>().rgb();
     plot->setColor(color);
     Plot::setAxisColor(plot->graph()->valueAxis(),
-        !ui->actionEnableMultiYAxes->isChecked() ? QPen(Qt::black) : QPen(color));
+        !ui->actionEnableMultiYAxes->isChecked() ? QPen(PlotTheme::textColor()) : QPen(color));
     QString data_str = uat_model_->data(uat_model_->index(row, plotColStyle)).toString();
     plot->setPlotStyle((Graph::PlotStyles)str_to_val(qUtf8Printable(data_str), plot_graph_style_vs, 0));
     plot->setYAxisFactor(uat_model_->data(uat_model_->index(row, plotColYAxisFactor)).toDouble());
@@ -543,38 +614,6 @@ void PlotDialog::syncPlotSettings(int row)
     scheduleReplot();
 }
 
-void PlotDialog::onThemeChanged()
-{
-    if (!uat_model_)
-        return;
-
-    ThemeManager *tm = ThemeManager::instance();
-    bool anyUpdated = false;
-    for (int row = 0; row < uat_model_->rowCount(); ++row) {
-        const QColor current = uat_model_->data(
-            uat_model_->index(row, plotColColor), Qt::DecorationRole
-        ).value<QColor>();
-
-        // Only refresh rows the user has not customized — i.e. rows whose
-        // current color still matches the theme default we last recorded.
-        if (!themeDefaultColors_.contains(row) ||
-            themeDefaultColors_.value(row) != current)
-            continue;
-
-        const QColor next = tm->graphColor(row);
-        if (next == current)
-            continue;
-
-        uat_model_->setData(uat_model_->index(row, plotColColor),
-                            next, Qt::DecorationRole);
-        themeDefaultColors_.insert(row, next);
-        syncPlotSettings(row);
-        anyUpdated = true;
-    }
-    if (anyUpdated)
-        scheduleReplot();
-}
-
 int PlotDialog::getLastPlotIdx()
 {
     int maxPlot = 0;
@@ -590,10 +629,11 @@ int PlotDialog::getLastPlotIdx()
 }
 
 void PlotDialog::addPlot(bool checked, const QString& name, const QString& dfilter,
-    QColor graphColor, Graph::PlotStyles style, const QString& yfield, double y_axis_factor)
+    Graph::PlotStyles style, const QString& yfield, double y_axis_factor)
 {
     if (!uat_model_) return;
 
+    const QColor graphColor = newGraphColor();
     QVariantList newRowData;
     newRowData.append(checked ? Qt::Checked : Qt::Unchecked);
     newRowData.append(getLastPlotIdx() + 1);
@@ -606,9 +646,6 @@ void PlotDialog::addPlot(bool checked, const QString& name, const QString& dfilt
 
     QModelIndex newIndex = uat_model_->appendEntry(newRowData);
     if (newIndex.isValid()) {
-        // Record the theme-derived default so onThemeChanged() can refresh
-        // it later without overwriting subsequent user customizations.
-        themeDefaultColors_.insert(newIndex.row(), graphColor);
         ui->plotUat->setCurrentIndex(newIndex);
     }
     else {
@@ -645,28 +682,27 @@ void PlotDialog::addPlot(bool checked, const QString& dfilter, const QString& yf
     else {
         graph_name = yfield;
     }
-    QColor graphColor = ThemeManager::instance()->graphColor(uat_model_->rowCount());
-    addPlot(checked, std::move(graph_name), dfilter, graphColor, Graph::psLine, yfield);
+    addPlot(checked, std::move(graph_name), dfilter, Graph::psLine, yfield);
 }
 
 void PlotDialog::addDefaultPlot(bool enabled, bool filtered)
 {
-    QColor graphColor = filtered ? ThemeManager::instance()->graphColor(0) : ThemeManager::instance()->graphDefaultColor();
     QString name = filtered ? tr("Seq. num.") : tr("Frame num.");
     QString dfilter = filtered ? "tcp.srcport == 80" : QString();
     QString yfield = filtered ? "tcp.seq" : "frame.number";
-    addPlot(enabled, name, dfilter, graphColor, filtered ? Graph::psDotStepLine : Graph::psLine, yfield);
+    addPlot(enabled, name, dfilter, filtered ? Graph::psDotStepLine : Graph::psLine, yfield);
 }
 
 void PlotDialog::captureFileClosing()
 {
-    ui->newToolButton->setEnabled(false);
-    ui->deleteToolButton->setEnabled(false);
-    ui->copyToolButton->setEnabled(false);
-    ui->moveUpwardsToolButton->setEnabled(false);
-    ui->moveDownwardsToolButton->setEnabled(false);
-    ui->clearToolButton->setEnabled(false);
+    ui->editButtons->newButton()->setEnabled(false);
+    ui->editButtons->deleteButton()->setEnabled(false);
+    ui->editButtons->copyButton()->setEnabled(false);
+    ui->editButtons->moveUpButton()->setEnabled(false);
+    ui->editButtons->moveDownButton()->setEnabled(false);
+    ui->editButtons->clearButton()->setEnabled(false);
     copy_profile_bt_->setEnabled(false);
+    include_parent_check_box_->setEnabled(false);
     copy_bt_->setEnabled(false);
     ctx_menu_.removeAction(ui->actionToggleTimeOrigin); // This action needs a recalc
 
@@ -679,7 +715,7 @@ void PlotDialog::captureFileClosing()
     // disabled, updating the model from elsewhere (e.g., other dialogs)
     // will still change it, so we'd need to copy the information into
     // a new model.
-    uat_model_ = nullptr;
+    setUatModel(nullptr);
     ui->plotUat->setModel(nullptr);
     ui->plotUat->setVisible(false);
 
@@ -745,6 +781,10 @@ void PlotDialog::modelDataChanged(const QModelIndex& topLeft, const QModelIndex&
 
 void PlotDialog::modelRowsReset()
 {
+    // The model is shared with other Plot dialogs, which may change whether it inherits
+    if (include_parent_check_box_ && uat_model_)
+        include_parent_check_box_->syncIncludeParent(uat_model_->includesParent());
+
     ui->plot->deleteMarkersElements();
     foreach(Plot * plot, plots_) {
         if (plot) delete plot;
@@ -758,9 +798,7 @@ void PlotDialog::modelRowsReset()
     removeExcessPlots();
     recreateMultiValueAxes();
 
-    ui->deleteToolButton->setEnabled(false);
-    ui->copyToolButton->setEnabled(false);
-    ui->clearToolButton->setEnabled(uat_model_->rowCount() != 0);
+    updateInheritWidgets();
     drawMarkers();
 }
 
@@ -796,21 +834,7 @@ void PlotDialog::modelRowsMoved(const QModelIndex& source, int sourceStart, int 
     // Either destinationRow < sourceStart, or destinationRow > sourceEnd.
     // When moving rows down the same parent, the rows are placed _before_
     // destinationRow, otherwise it's the row to which items are moved.
-    if (destinationRow < sourceStart) {
-        for (int i = 0; i <= sourceEnd - sourceStart; i++) {
-            // When moving up the same parent, moving an earlier
-            // item doesn't change the row.
-            plots_.move(sourceStart + i, destinationRow + i);
-        }
-    }
-    else {
-        for (int i = 0; i <= sourceEnd - sourceStart; i++) {
-            // When moving down the same parent, moving an earlier
-            // item means the next items move up (so all the moved
-            // rows are always at sourceStart.)
-            plots_.move(sourceStart, destinationRow - 1);
-        }
-    }
+    moveListRows(plots_, sourceStart, sourceEnd, destinationRow);
 
     // setting a QCPLayerable to its current layer moves it to the end
     // as though it were the last added. Do that for all the plottables
@@ -897,6 +921,9 @@ void PlotDialog::updateStatistics()
 bool PlotDialog::graphIsEnabled(int row) const
 {
     if (uat_model_) {
+        // An inherited plot is always enabled, and shows a lock instead of the check box
+        if (uat_model_->isInherited(row))
+            return true;
         Qt::CheckState state = static_cast<Qt::CheckState>(uat_model_->data(uat_model_->index(row, plotColEnabled), Qt::CheckStateRole).toInt());
         return state == Qt::Checked;
     }
@@ -1615,21 +1642,8 @@ void PlotDialog::selectedFrameChanged(const QList<int>& frames)
 
 void PlotDialog::plotUatSelectionChanged(const QItemSelection&, const QItemSelection&)
 {
-    QModelIndexList selectedRows = ui->plotUat->selectionModel()->selectedRows();
-    qsizetype num_selected = selectedRows.size();
-    if (num_selected > 0) {
-        std::sort(selectedRows.begin(), selectedRows.end());
-        ui->deleteToolButton->setEnabled(true);
-        ui->copyToolButton->setEnabled(true);
-        ui->moveUpwardsToolButton->setEnabled(selectedRows.first().row() > 0);
-        ui->moveDownwardsToolButton->setEnabled(selectedRows.last().row() < uat_model_->rowCount() - 1);
-    }
-    else {
-        ui->deleteToolButton->setEnabled(false);
-        ui->copyToolButton->setEnabled(false);
-        ui->moveUpwardsToolButton->setEnabled(false);
-        ui->moveDownwardsToolButton->setEnabled(false);
-    }
+    qsizetype num_selected = ui->plotUat->selectionModel()->selectedRows().size();
+    updateInheritWidgets();
     copy_bt_->setEnabled(num_selected == 1);    // We can export one plot at a time
     updateLegend(); // Update selected item in the legend
 }
@@ -1678,7 +1692,8 @@ void PlotDialog::on_automaticUpdateCheckBox_toggled(bool checked)
 
 void PlotDialog::on_plotUat_currentItemChanged(const QModelIndex& current, const QModelIndex&)
 {
-    ui->clearToolButton->setEnabled(current.isValid());
+    Q_UNUSED(current);
+    updateInheritWidgets();
     getGraphInfo();
     updateHint();
 }
@@ -1691,24 +1706,21 @@ void PlotDialog::on_actionGoToPacket_triggered()
     }
 }
 
-void PlotDialog::on_newToolButton_clicked()
+void PlotDialog::newClicked()
 {
     addDefaultPlot(false, false);
 }
 
-void PlotDialog::on_deleteToolButton_clicked()
+void PlotDialog::deleteClicked()
 {
     if (!uat_model_) return;
 
-    int topRow = uat_model_->rowCount();
+    const QList<int> rows = rowsLastFirst(ui->plotUat->selectionModel()->selectedRows());
+    int topRow = rows.isEmpty() ? uat_model_->rowCount() : rows.last();
 
-    for (const auto& range : ui->plotUat->selectionModel()->selection()) {
-        // Each QItemSelectionRange is contiguous
-        if (!range.isEmpty()) {
-            topRow = qMin(topRow, range.top());
-            if (!uat_model_->removeRows(range.top(), range.bottom() - range.top() + 1)) {
-                qDebug() << "Failed to remove rows " << range.top() << " to " << range.bottom();
-            }
+    for (int row : rows) {
+        if (!uat_model_->removeRows(row, 1)) {
+            qDebug() << "Failed to remove row " << row;
         }
     }
 
@@ -1720,21 +1732,27 @@ void PlotDialog::on_deleteToolButton_clicked()
     updateHint();
 }
 
-void PlotDialog::on_copyToolButton_clicked()
+void PlotDialog::copyClicked()
 {
     if (!uat_model_) return;
 
     QModelIndexList selectedRows = ui->plotUat->selectionModel()->selectedRows();
     if (selectedRows.size() > 0) {
         std::sort(selectedRows.begin(), selectedRows.end());
+        // A copy goes before the inherited rows, which moves them down
+        const QList<QPersistentModelIndex> rows(selectedRows.begin(), selectedRows.end());
 
         const int lastIdx = getLastPlotIdx();
 
-        for (const auto& idx : selectedRows) {
+        for (const QPersistentModelIndex &idx : rows) {
+            // A copy replaces an inherited plot, unless an own plot already does
+            bool replaces = uat_model_->isInherited(idx.row()) && !uat_model_->isOverridden(idx.row());
             QModelIndex copyIdx = uat_model_->copyRow(idx);
             if (copyIdx.isValid()) {
-                // Probably the user wants to edit the copy, so we disable it
-                uat_model_->setData(copyIdx.siblingAtColumn(plotColEnabled), false);
+                // Probably the user wants to edit the copy, so we disable it,
+                // unless it replaces an inherited plot
+                if (!replaces)
+                    uat_model_->setData(copyIdx.siblingAtColumn(plotColEnabled), false);
                 // And also move it to a new group to avoid overlaps
                 uat_model_->setData(copyIdx.siblingAtColumn(plotColIdx), lastIdx + 1);
                 ui->plotUat->setCurrentIndex(copyIdx);
@@ -1746,9 +1764,9 @@ void PlotDialog::on_copyToolButton_clicked()
     }
 }
 
-void PlotDialog::on_clearToolButton_clicked()
+void PlotDialog::clearClicked()
 {
-    if (uat_model_) uat_model_->clearAll();
+    if (uat_model_) removeVisibleOwnRows(ui->plotUat, uat_model_.data());
 
     tracer_->setVisible(false);
 
@@ -1757,45 +1775,7 @@ void PlotDialog::on_clearToolButton_clicked()
     getGraphInfo();
 }
 
-void PlotDialog::on_moveUpwardsToolButton_clicked()
-{
-    if (!uat_model_) return;
-
-    for (const auto& range : ui->plotUat->selectionModel()->selection()) {
-        // Each QItemSelectionRange is contiguous
-        if (!range.isEmpty() && range.top() > 0) {
-            // Swap range of rows with the row above the top
-            if (!uat_model_->moveRows(QModelIndex(), range.top(), range.bottom() - range.top() + 1, QModelIndex(), range.top() - 1)) {
-                qDebug() << "Failed to move up rows " << range.top() << " to " << range.bottom();
-            }
-            // Our moveRows implementation calls begin/endMoveRows(), so
-            // range.top() already has the new row number.
-            ui->moveUpwardsToolButton->setEnabled(range.top() > 0);
-            ui->moveDownwardsToolButton->setEnabled(true);
-        }
-    }
-}
-
-void PlotDialog::on_moveDownwardsToolButton_clicked()
-{
-    if (!uat_model_) return;
-
-    for (const auto& range : ui->plotUat->selectionModel()->selection()) {
-        // Each QItemSelectionRange is contiguous
-        if (!range.isEmpty() && range.bottom() + 1 < uat_model_->rowCount()) {
-            // Swap range of rows with the row below the top
-            if (!uat_model_->moveRows(QModelIndex(), range.top(), range.bottom() - range.top() + 1, QModelIndex(), range.bottom() + 1)) {
-                qDebug() << "Failed to move down rows " << range.top() << " to " << range.bottom();
-            }
-            // Our moveRows implementation calls begin/endMoveRows, so
-            // range.bottom() already has the new row number.
-            ui->moveUpwardsToolButton->setEnabled(true);
-            ui->moveDownwardsToolButton->setEnabled(range.bottom() < uat_model_->rowCount() - 1);
-        }
-    }
-}
-
-void PlotDialog::on_rightButtonBox_helpRequested()
+void PlotDialog::on_leftButtonBox_helpRequested()
 {
     mainApp->helpTopicAction(HELP_STATS_PLOT_DIALOG);
 }
@@ -1967,12 +1947,13 @@ void PlotDialog::on_actionEnableMultiYAxes_triggered(bool checked)
                 QCPAxis* y_axis = axisRect->addAxis(type);
                 y_axis->setLayer("axes");
                 y_axis->grid()->setLayer("grid");
+                PlotTheme::applyToAxis(y_axis);
                 graph->setValueAxis(y_axis);
                 axes << y_axis;
             } else {
                 graph->setValueAxis(defaultValueAxis);
             }
-            Plot::setAxisColor(graph->valueAxis(), !checked ? QPen(Qt::black) : graph->pen());
+            Plot::setAxisColor(graph->valueAxis(), !checked ? QPen(PlotTheme::textColor()) : graph->pen());
         }
         for (QCPAxis* axis : axisRect->axes(QCPAxis::atLeft | QCPAxis::atRight)) {
             if (!axes.contains(axis) && axis->visible() && axis != defaultValueAxis) { // keep the default y axis
@@ -1980,7 +1961,7 @@ void PlotDialog::on_actionEnableMultiYAxes_triggered(bool checked)
             }
         }
         if (graphs.isEmpty()) {
-            Plot::setAxisColor(defaultValueAxis, QPen(Qt::black));
+            Plot::setAxisColor(defaultValueAxis, QPen(PlotTheme::textColor()));
         }
         QList<QCPAxis*> bottomAxes = axisRect->axes(QCPAxis::atBottom);
         QList<QCPAxis*> leftRightAxes = axisRect->axes(QCPAxis::atLeft | QCPAxis::atRight);

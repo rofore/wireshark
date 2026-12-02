@@ -63,13 +63,11 @@ UPDATE_TOOLS = (
     },
     {
         "name": "TLS CT Log IDs",
-        "python_modules": ["requests"],
         "path": "tools/dissector_generators/generate-tls-ct-logids.py",
         "updated_files": ["epan/dissectors/packet-tls-utils.c"],
     },
     {
         "name": "Netlink NL80211 enums and fields",
-        "python_modules": ["requests"],
         "path": "tools/dissector_generators/generate-nl80211.py",
         "updated_files": ["epan/dissectors/packet-netlink-nl80211.c"],
     },
@@ -126,7 +124,6 @@ UPDATE_TOOLS = (
     },
     {
         "name": "Update VMware ESXi Releases",
-        "python_modules": ["requests"],
         "path": "tools/dissector_generators/generate-vmware-hb.py",
         "args": ["--quiet", "epan/dissectors/packet-vmware-hb.c"],
         "updated_files": [ "epan/dissectors/packet-vmware-hb.c"]
@@ -185,7 +182,7 @@ def main():
             except KeyError:
                 pass
             print(f"Running {tool['path']}.\n")
-            res = subprocess.run([sys.executable, tool["path"]] + tool.get("args", []), capture_output=True, encoding="UTF-8")
+            res = subprocess.run([sys.executable, tool["path"]] + tool.get("args", []), capture_output=True, encoding="UTF-8", check=False)
             print(res.stdout, end="")
             print(res.stderr, end="")
             if res.returncode == 0:

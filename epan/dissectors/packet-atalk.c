@@ -24,6 +24,7 @@
 #include <epan/address_types.h>
 #include <epan/to_str.h>
 #include <epan/expert.h>
+#include <epan/proto_data.h>
 #include "packet-llc.h"
 #include <epan/capture_dissectors.h>
 #include "packet-atalk.h"
@@ -50,6 +51,7 @@ static dissector_handle_t zip_ddp_handle;
 static dissector_handle_t rtmp_data_handle;
 static dissector_handle_t llap_handle;
 static capture_dissector_handle_t llap_cap_handle;
+static dissector_handle_t adsp_handle;
 
 
 static int proto_llap;
@@ -416,6 +418,127 @@ static value_string_ext pap_function_vals_ext = VALUE_STRING_EXT_INIT(pap_functi
 
 /* -------------------------------- */
 
+/* ADSP protocol cf. Inside AppleTalk chap. 12 */
+
+#define ADSP_HDRSIZE 13
+
+#define ADSP_CTRL_PROBE_ACK         0
+#define ADSP_CTRL_OPEN_REQ          1
+#define ADSP_CTRL_OPEN_ACK          2
+#define ADSP_CTRL_OPEN_REQACK       3
+#define ADSP_CTRL_OPEN_DENY         4
+#define ADSP_CTRL_CLOSE_ADVICE      5
+#define ADSP_CTRL_FORWARD_RESET     6
+#define ADSP_CTRL_FORWARD_RESET_ACK 7
+#define ADSP_CTRL_RETRANSMIT_ADVICE 8
+
+#define ADSP_FLAG_CONTROL   0x80
+#define ADSP_FLAG_ACK       0x40
+#define ADSP_FLAG_EOM       0x20
+#define ADSP_FLAG_ATTENTION 0x10
+
+static int proto_adsp;
+
+static int hf_adsp_connid;
+static int hf_adsp_first_byte_seq;
+static int hf_adsp_next_recv_seq;
+static int hf_adsp_recv_window;
+static int hf_adsp_descriptor;
+static int hf_adsp_flag_control;
+static int hf_adsp_flag_ack;
+static int hf_adsp_flag_eom;
+static int hf_adsp_flag_attn;
+static int hf_adsp_ctrl_code;
+static int hf_adsp_attn_code;
+static int hf_adsp_data;
+
+static int ett_adsp;
+static int ett_adsp_descriptor;
+
+/* Only meaningful when the Control flag (0x80) is set; a clear Control
+ * bit always means a Data packet regardless of these low bits (Inside
+ * AppleTalk ch. 12, Figure 12-2). */
+static const value_string adsp_ctrl_code_vals[] = {
+  { ADSP_CTRL_PROBE_ACK,         "Control (Probe/Ack)" },
+  { ADSP_CTRL_OPEN_REQ,          "Open Connection Request" },
+  { ADSP_CTRL_OPEN_ACK,          "Open Connection Ack" },
+  { ADSP_CTRL_OPEN_REQACK,       "Open Connection Req+Ack" },
+  { ADSP_CTRL_OPEN_DENY,         "Open Connection Deny" },
+  { ADSP_CTRL_CLOSE_ADVICE,      "Close Connection Advice" },
+  { ADSP_CTRL_FORWARD_RESET,     "Forward Reset" },
+  { ADSP_CTRL_FORWARD_RESET_ACK, "Forward Reset Ack" },
+  { ADSP_CTRL_RETRANSMIT_ADVICE, "Retransmit Advice" },
+  { 0, NULL }
+};
+
+static int
+dissect_adsp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
+{
+  proto_tree *adsp_tree;
+  proto_item *ti;
+  uint8_t     descriptor;
+  bool        is_control;
+  uint8_t     ctrl_code;
+  uint16_t    connid;
+  int         offset;
+
+  static int * const descriptor_flags[] = {
+    &hf_adsp_flag_control,
+    &hf_adsp_flag_ack,
+    &hf_adsp_flag_eom,
+    &hf_adsp_flag_attn,
+    NULL
+  };
+
+  col_set_str(pinfo->cinfo, COL_PROTOCOL, "ADSP");
+  col_clear(pinfo->cinfo, COL_INFO);
+
+  descriptor = tvb_get_uint8(tvb, 12);
+  is_control = (descriptor & ADSP_FLAG_CONTROL) != 0;
+  ctrl_code  = descriptor & 0x0F;
+  connid     = tvb_get_ntohs(tvb, 0);
+
+  ti = proto_tree_add_item(tree, proto_adsp, tvb, 0, ADSP_HDRSIZE, ENC_NA);
+  adsp_tree = proto_item_add_subtree(ti, ett_adsp);
+
+  proto_tree_add_item(adsp_tree, hf_adsp_connid,         tvb, 0, 2, ENC_BIG_ENDIAN);
+  proto_tree_add_item(adsp_tree, hf_adsp_first_byte_seq, tvb, 2, 4, ENC_BIG_ENDIAN);
+  proto_tree_add_item(adsp_tree, hf_adsp_next_recv_seq,  tvb, 6, 4, ENC_BIG_ENDIAN);
+  proto_tree_add_item(adsp_tree, hf_adsp_recv_window,    tvb, 10, 2, ENC_BIG_ENDIAN);
+
+  proto_tree_add_bitmask(adsp_tree, tvb, 12, hf_adsp_descriptor,
+                          ett_adsp_descriptor, descriptor_flags, ENC_NA);
+
+  if (is_control) {
+    proto_tree_add_item(adsp_tree, hf_adsp_ctrl_code, tvb, 12, 1, ENC_NA);
+    col_add_fstr(pinfo->cinfo, COL_INFO, "%s  ConnID: %u",
+                 val_to_str(pinfo->pool, ctrl_code, adsp_ctrl_code_vals, "Unknown control (0x%01x)"),
+                 connid);
+  } else {
+    col_add_fstr(pinfo->cinfo, COL_INFO, "Data  ConnID: %u  Seq: %u",
+                 connid, tvb_get_ntohl(tvb, 2));
+  }
+
+  offset = ADSP_HDRSIZE;
+
+  /* Attention Data: Control=0, Attention=1 carries a 2-byte attention
+   * code ahead of its payload. A Control+Attention packet (0x90) is an
+   * Attention Ack instead and carries no extra payload. */
+  if (!is_control && (descriptor & ADSP_FLAG_ATTENTION)) {
+    proto_tree_add_item(adsp_tree, hf_adsp_attn_code, tvb, offset, 2, ENC_BIG_ENDIAN);
+    offset += 2;
+  }
+
+  if (tvb_reported_length_remaining(tvb, offset) > 0) {
+    proto_tree_add_item(adsp_tree, hf_adsp_data, tvb, offset, -1, ENC_NA);
+    offset = tvb_reported_length(tvb);
+  }
+
+  return offset;
+}
+
+/* -------------------------------- */
+
 static dissector_table_t ddp_dissector_table;
 
 #define DDP_SHORT_HEADER_SIZE 5
@@ -632,7 +755,8 @@ dissect_rtmp_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* dat
      * not a tuple; the version number field may have the 0x80 bit set,
      * but it's not a 6-octet tuple.
      */
-    if (tvb_get_ntohs(tvb, offset) == 0) {
+    if (tvb_reported_length_remaining(tvb, offset) >= 2 &&
+        tvb_get_ntohs(tvb, offset) == 0) {
       proto_tree_add_item(rtmp_tree, hf_rtmp_version, tvb, offset+2, 1, ENC_BIG_ENDIAN);
       offset += 3;
     }
@@ -993,12 +1117,10 @@ dissect_pap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
     pap_tree = proto_item_add_subtree(ti, ett_pap);
   }
 
-  connID = tvb_get_uint8(tvb, offset);
-  proto_tree_add_item(pap_tree, hf_pap_connid, tvb, offset, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_item_ret_uint8(pap_tree, hf_pap_connid, tvb, offset, 1, ENC_BIG_ENDIAN, &connID);
   offset++;
 
-  fn = tvb_get_uint8(tvb, offset);
-  proto_tree_add_item(pap_tree, hf_pap_function, tvb, offset, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_item_ret_uint8(pap_tree, hf_pap_function, tvb, offset, 1, ENC_BIG_ENDIAN, &fn);
   offset++;
 
   col_add_fstr(pinfo->cinfo, COL_INFO, "%s  ID: %d",
@@ -1082,6 +1204,11 @@ get_transaction(tvbuff_t *tvb, packet_info *pinfo, struct atp_asp_dsi_info *atp_
   asp_request_val *request_val;
   uint8_t          fn;
 
+  /* The request/reply matching depends on the frames seen so far, so keep
+   * the result of the first pass for later passes over this frame. */
+  if (PINFO_FD_VISITED(pinfo))
+    return (asp_request_val *) p_get_proto_data(wmem_file_scope(), pinfo, proto_asp, 0);
+
   conversation = find_or_create_conversation(pinfo);
 
   request_key.conversation = conversation->conv_index;
@@ -1099,6 +1226,9 @@ get_transaction(tvbuff_t *tvb, packet_info *pinfo, struct atp_asp_dsi_info *atp_
 
     wmem_map_insert(asp_request_hash, new_request_key, request_val);
   }
+
+  if (request_val && !p_get_proto_data(wmem_file_scope(), pinfo, proto_asp, 0))
+    p_add_proto_data(wmem_file_scope(), pinfo, proto_asp, 0, request_val);
 
   return request_val;
 }
@@ -1123,13 +1253,13 @@ dissect_asp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
     return 0;
   }
 
-  col_set_str(pinfo->cinfo, COL_PROTOCOL, "ASP");
-  col_clear(pinfo->cinfo, COL_INFO);
-
   atp_asp_dsi_info = (struct atp_asp_dsi_info *)data;
   request_val = get_transaction(tvb, pinfo, atp_asp_dsi_info);
   if (!request_val)
      return 0;
+
+  col_set_str(pinfo->cinfo, COL_PROTOCOL, "ASP");
+  col_clear(pinfo->cinfo, COL_INFO);
 
   fn = (uint8_t) request_val->value;
 
@@ -1362,7 +1492,7 @@ dissect_atp_zip(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
       sub_tree = proto_item_add_subtree(ti, ett_zip_zones_list);
       for (i = 0; i < count; i++) {
         len = tvb_get_uint8(tvb, offset);
-        proto_tree_add_item(sub_tree, hf_zip_zone_name, tvb, offset, 1,ENC_ASCII|ENC_BIG_ENDIAN);
+        proto_tree_add_item(sub_tree, hf_zip_zone_name, tvb, offset, 1, ENC_ASCII|ENC_BIG_ENDIAN);
         offset += len +1;
       }
       break;
@@ -1428,11 +1558,10 @@ dissect_ddp_zip(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data 
     offset += 4;
 
     len = tvb_get_uint8(tvb, offset);
-    proto_tree_add_item(zip_tree, hf_zip_zone_name, tvb, offset, 1,ENC_ASCII|ENC_BIG_ENDIAN);
+    proto_tree_add_item(zip_tree, hf_zip_zone_name, tvb, offset, 1, ENC_ASCII|ENC_BIG_ENDIAN);
     offset += len +1;
 
-    len = tvb_get_uint8(tvb, offset);
-    proto_tree_add_item(zip_tree, hf_zip_multicast_length,tvb, offset, 1,ENC_BIG_ENDIAN);
+    proto_tree_add_item_ret_uint8(zip_tree, hf_zip_multicast_length,tvb, offset, 1, ENC_BIG_ENDIAN, &len);
     offset++;
     proto_tree_add_item(zip_tree, hf_zip_multicast_address,tvb, offset, len,ENC_NA);
     offset += len;
@@ -1451,7 +1580,7 @@ dissect_ddp_zip(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data 
       proto_tree_add_item(net_tree, hf_zip_network, tvb, offset, 2, ENC_BIG_ENDIAN);
       offset += 2;
       len = tvb_get_uint8(tvb, offset);
-      proto_tree_add_item(net_tree, hf_zip_zone_name, tvb, offset, 1,ENC_ASCII|ENC_BIG_ENDIAN);
+      proto_tree_add_item(net_tree, hf_zip_zone_name, tvb, offset, 1, ENC_ASCII|ENC_BIG_ENDIAN);
       offset += len +1;
       proto_item_set_len(ti, len+3);
     }
@@ -1462,7 +1591,7 @@ dissect_ddp_zip(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data 
     offset++;
     proto_tree_add_item(zip_tree, hf_zip_zero_value, tvb, offset, 4, ENC_NA);
     offset += 4;
-    proto_tree_add_item(zip_tree, hf_zip_zone_name, tvb, offset, 1,ENC_ASCII|ENC_BIG_ENDIAN);
+    proto_tree_add_item(zip_tree, hf_zip_zone_name, tvb, offset, 1, ENC_ASCII|ENC_BIG_ENDIAN);
     break;
 
   case 6 :  /* GetNetInfo reply */
@@ -1477,16 +1606,15 @@ dissect_ddp_zip(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data 
     offset += 2;
 
     len = tvb_get_uint8(tvb, offset);
-    proto_tree_add_item(zip_tree, hf_zip_zone_name, tvb, offset, 1,ENC_ASCII|ENC_BIG_ENDIAN);
+    proto_tree_add_item(zip_tree, hf_zip_zone_name, tvb, offset, 1, ENC_ASCII|ENC_BIG_ENDIAN);
     offset += len +1;
 
-    len = tvb_get_uint8(tvb, offset);
-    proto_tree_add_item(zip_tree, hf_zip_multicast_length,tvb, offset, 1,ENC_BIG_ENDIAN);
+    proto_tree_add_item_ret_uint8(zip_tree, hf_zip_multicast_length, tvb, offset, 1, ENC_BIG_ENDIAN, &len);
     offset++;
-    proto_tree_add_item(zip_tree, hf_zip_multicast_address,tvb, offset, len,ENC_NA);
+    proto_tree_add_item(zip_tree, hf_zip_multicast_address, tvb, offset, len,ENC_NA);
     offset += len;
     if ((flag & 0x80) != 0)
-      proto_tree_add_item(zip_tree, hf_zip_default_zone, tvb, offset, 1,ENC_ASCII|ENC_BIG_ENDIAN);
+      proto_tree_add_item(zip_tree, hf_zip_default_zone, tvb, offset, 1, ENC_ASCII|ENC_BIG_ENDIAN);
     break;
 
   default:
@@ -1558,8 +1686,8 @@ dissect_atp_macip(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree, void* dat
     offset += 4;
     proto_tree_add_item(macip_tree, hf_macip_other, tvb, offset, 4, ENC_BIG_ENDIAN);
     offset += 4;
-    /* Some MacIP servers (ex: macipgw) don't ouput the full list of IPs, so handle that here */
-    if (offset < captured) {
+    /* Some MacIP servers (ex: macipgw) don't output the full list of IPs, so handle that here */
+    if (fn != MACIP_ERROR && offset < captured) {
       proto_tree_add_item(macip_tree, hf_macip_other, tvb, offset, 4, ENC_BIG_ENDIAN);
       offset += 4;
       proto_tree_add_item(macip_tree, hf_macip_other, tvb, offset, 4, ENC_BIG_ENDIAN);
@@ -1569,7 +1697,7 @@ dissect_atp_macip(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree, void* dat
     }
     /* Variable length error messages are attached to the end of the reply block */
     if (fn == MACIP_ERROR) {
-      proto_tree_add_item(macip_tree, hf_macip_error, tvb, offset, -1, ENC_STRING);
+      proto_tree_add_item(macip_tree, hf_macip_error, tvb, offset, -1, ENC_ASCII);
     }
   }
   return tvb_captured_length(tvb);
@@ -1585,7 +1713,7 @@ typedef struct ddp_nodes
 static int
 dissect_ddp_short(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
 {
-  uint16_t               len;
+  uint32_t               len;
   uint8_t                dport;
   uint8_t                sport;
   uint8_t                type;
@@ -1596,6 +1724,9 @@ dissect_ddp_short(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* dat
   tvbuff_t              *new_tvb;
   ddp_nodes_t           *ddp_node = (ddp_nodes_t*)data;
 
+  if (ddp_node == NULL)
+    return 0;
+
   col_set_str(pinfo->cinfo, COL_PROTOCOL, "DDP");
   col_clear(pinfo->cinfo, COL_INFO);
 
@@ -1604,8 +1735,7 @@ dissect_ddp_short(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* dat
                              ENC_NA);
     ddp_tree = proto_item_add_subtree(ti, ett_ddp);
   }
-  len = tvb_get_ntohs(tvb, 0);
-  len_item = proto_tree_add_uint(ddp_tree, hf_ddp_len, tvb, 0, 2, len);
+  len_item = proto_tree_add_item_ret_uint(ddp_tree, hf_ddp_len, tvb, 0, 2, ENC_BIG_ENDIAN, &len);
   if (len < DDP_SHORT_HEADER_SIZE) {
     expert_add_info_format(pinfo, len_item, &ei_ddp_len_invalid,
                            "Length field is shorter than the DDP header size");
@@ -1646,10 +1776,10 @@ dissect_ddp_short(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* dat
 
   if (tree) {
     hidden_item = proto_tree_add_string(ddp_tree, hf_ddp_src, tvb,
-                                        4, 3, address_to_str(pinfo->pool, &pinfo->src));
+                                        3, 1, address_to_str(pinfo->pool, &pinfo->src));
     proto_item_set_hidden(hidden_item);
     hidden_item = proto_tree_add_string(ddp_tree, hf_ddp_dst, tvb,
-                                        6, 3, address_to_str(pinfo->pool, &pinfo->dst));
+                                        2, 1, address_to_str(pinfo->pool, &pinfo->dst));
     proto_item_set_hidden(hidden_item);
 
     proto_tree_add_uint(ddp_tree, hf_ddp_type, tvb, 4, 1, type);
@@ -1680,14 +1810,6 @@ dissect_ddp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
 
   ti = proto_tree_add_item(tree, proto_ddp, tvb, 0, DDP_HEADER_SIZE, ENC_NA);
   ddp_tree = proto_item_add_subtree(ti, ett_ddp);
-
-  hidden_item = proto_tree_add_string(ddp_tree, hf_ddp_src, tvb,
-                                        4, 3, address_to_str(pinfo->pool, &pinfo->src));
-  proto_item_set_hidden(hidden_item);
-
-  hidden_item = proto_tree_add_string(ddp_tree, hf_ddp_dst, tvb,
-                                        6, 3, address_to_str(pinfo->pool, &pinfo->dst));
-  proto_item_set_hidden(hidden_item);
 
   proto_tree_add_item(ddp_tree, hf_ddp_hopcount,   tvb, 0, 2, ENC_BIG_ENDIAN);
   len_item = proto_tree_add_item_ret_uint(ddp_tree, hf_ddp_len, tvb, 0, 2, ENC_BIG_ENDIAN, &len);
@@ -1725,6 +1847,14 @@ dissect_ddp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
   copy_address_shallow(&pinfo->src, &pinfo->net_src);
   set_address(&pinfo->net_dst, atalk_address_type, sizeof(struct atalk_ddp_addr), dst);
   copy_address_shallow(&pinfo->dst, &pinfo->net_dst);
+
+  hidden_item = proto_tree_add_string(ddp_tree, hf_ddp_src, tvb,
+                                        4, 3, address_to_str(pinfo->pool, &pinfo->src));
+  proto_item_set_hidden(hidden_item);
+
+  hidden_item = proto_tree_add_string(ddp_tree, hf_ddp_dst, tvb,
+                                        6, 3, address_to_str(pinfo->pool, &pinfo->dst));
+  proto_item_set_hidden(hidden_item);
 
   new_tvb = tvb_new_subset_remaining(tvb, DDP_HEADER_SIZE);
 
@@ -2190,6 +2320,57 @@ proto_register_atalk(void)
 
   };
 
+  static hf_register_info hf_adsp[] = {
+    { &hf_adsp_connid,
+      { "Connection ID", "adsp.connid", FT_UINT16, BASE_HEX, NULL, 0x0,
+        NULL, HFILL }},
+
+    { &hf_adsp_first_byte_seq,
+      { "First Byte Sequence", "adsp.first_byte_seq", FT_UINT32, BASE_DEC, NULL, 0x0,
+        NULL, HFILL }},
+
+    { &hf_adsp_next_recv_seq,
+      { "Next Receive Sequence", "adsp.next_recv_seq", FT_UINT32, BASE_DEC, NULL, 0x0,
+        NULL, HFILL }},
+
+    { &hf_adsp_recv_window,
+      { "Receive Window", "adsp.recv_window", FT_UINT16, BASE_DEC, NULL, 0x0,
+        NULL, HFILL }},
+
+    { &hf_adsp_descriptor,
+      { "Descriptor", "adsp.descriptor", FT_UINT8, BASE_HEX, NULL, 0x0,
+        NULL, HFILL }},
+
+    { &hf_adsp_flag_control,
+      { "Control", "adsp.control", FT_BOOLEAN, 8, NULL, ADSP_FLAG_CONTROL,
+        "Set for control packets; clear for data packets", HFILL }},
+
+    { &hf_adsp_flag_ack,
+      { "Ack Request", "adsp.ackreq", FT_BOOLEAN, 8, NULL, ADSP_FLAG_ACK,
+        NULL, HFILL }},
+
+    { &hf_adsp_flag_eom,
+      { "End Of Message", "adsp.eom", FT_BOOLEAN, 8, NULL, ADSP_FLAG_EOM,
+        NULL, HFILL }},
+
+    { &hf_adsp_flag_attn,
+      { "Attention", "adsp.attention", FT_BOOLEAN, 8, NULL, ADSP_FLAG_ATTENTION,
+        NULL, HFILL }},
+
+    { &hf_adsp_ctrl_code,
+      { "Control Code", "adsp.ctrl_code", FT_UINT8, BASE_DEC, VALS(adsp_ctrl_code_vals), 0x0F,
+        NULL, HFILL }},
+
+    { &hf_adsp_attn_code,
+      { "Attention Code", "adsp.attn_code", FT_UINT16, BASE_DEC, NULL, 0x0,
+        NULL, HFILL }},
+
+    { &hf_adsp_data,
+      { "Data", "adsp.data", FT_BYTES, BASE_NONE, NULL, 0x0,
+        NULL, HFILL }},
+
+  };
+
   static hf_register_info hf_macip[] = {
 
   { &hf_macip_version,
@@ -2205,7 +2386,7 @@ proto_register_atalk(void)
         NULL, HFILL}},
 
   { &hf_macip_dns,
-      { "DNS Server", "macip.address", FT_IPv4,  BASE_NONE, NULL, 0x0,
+      { "DNS Server", "macip.dns", FT_IPv4,  BASE_NONE, NULL, 0x0,
         NULL, HFILL}},
 
   { &hf_macip_broadcast,
@@ -2221,7 +2402,7 @@ proto_register_atalk(void)
         NULL, HFILL}},
 
   { &hf_macip_error,
-      { "Error",    "macip.error",FT_STRINGZ, BASE_SHOW_ASCII_PRINTABLE, NULL, 0x0,
+      { "Error",    "macip.error",FT_STRINGZ, BASE_NONE, NULL, 0x0,
         "Error Message", HFILL}},
 
   { &hf_macip_pad,
@@ -2257,6 +2438,9 @@ proto_register_atalk(void)
     &ett_zip_network_list,
 
     &ett_macip,
+
+    &ett_adsp,
+    &ett_adsp_descriptor,
   };
   module_t *atp_module;
   expert_module_t *expert_ddp;
@@ -2295,6 +2479,10 @@ proto_register_atalk(void)
   proto_pap = proto_register_protocol("Printer Access Protocol", "PrAP", "prap");
   proto_register_field_array(proto_pap, hf_pap, array_length(hf_pap));
   pap_handle = register_dissector("prap", dissect_pap, proto_pap);
+
+  proto_adsp = proto_register_protocol("AppleTalk Data Stream Protocol", "ADSP", "adsp");
+  proto_register_field_array(proto_adsp, hf_adsp, array_length(hf_adsp));
+  adsp_handle = register_dissector("adsp", dissect_adsp, proto_adsp);
 
   proto_macip = proto_register_protocol("MacIP", "MacIP", "macip");
   proto_macip_atp = proto_register_protocol("MacIP Gateway Protocol", "MacIP GP", "macip.atp");
@@ -2345,6 +2533,7 @@ proto_reg_handoff_atalk(void)
   dissector_add_uint("ddp.type", DDP_RTMPDATA, rtmp_data_handle);
   dissector_add_uint("ddp.type", DDP_ZIP, zip_ddp_handle);
   dissector_add_uint("ddp.type", DDP_MACIP, macip_handle);
+  dissector_add_uint("ddp.type", DDP_ADSP, adsp_handle);
 
   dissector_add_uint("wtap_encap", WTAP_ENCAP_LOCALTALK, llap_handle);
   /*

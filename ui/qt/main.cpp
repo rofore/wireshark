@@ -60,6 +60,7 @@
 /* general (not Qt specific) */
 #include "file.h"
 #include "epan/color_filters.h"
+#include "epan/tag_rules.h"
 
 #include "epan/rtd_table.h"
 #include "epan/srt_table.h"
@@ -82,6 +83,7 @@
 
 #include "ui/qt/conversation_dialog.h"
 #include "ui/qt/utils/theme_manager.h"
+#include "ui/qt/utils/font_manager.h"
 #include "ui/qt/coloring_rules_dialog.h"
 #include "ui/qt/endpoint_dialog.h"
 #include "ui/qt/glib_mainloop_on_qeventloop.h"
@@ -109,7 +111,7 @@
 #include "epan/crypt/dot11decrypt_ws.h"
 
 /* Handle the addition of View menu items without request */
-#if defined(Q_OS_MAC)
+#if defined(Q_OS_MACOS)
 #include <ui/macosx/cocoa_bridge.h>
 #endif
 
@@ -216,7 +218,7 @@ wireshark_cmdarg_err_cont(const char *fmt, va_list ap)
 }
 
 void
-gather_wireshark_qt_compiled_info(feature_list l)
+gather_application_qt_compiled_info(feature_list l)
 {
 #ifdef QT_VERSION
     with_feature(l, "Qt %s", QT_VERSION_STR);
@@ -239,13 +241,13 @@ gather_wireshark_qt_compiled_info(feature_list l)
 #else
     without_feature(l, "QtMultimedia");
 #endif
-#if !defined(Q_OS_WIN) && !defined(Q_OS_MAC)
+#if !defined(Q_OS_WIN) && !defined(Q_OS_MACOS)
 #ifdef QT_DBUS_LIB
     with_feature(l, "QtDBus");
 #else
     without_feature(l, "QtDBus");
 #endif
-#endif /* !Q_OS_WIN && !Q_OS_MAC */
+#endif /* !Q_OS_WIN && !Q_OS_MACOS */
 
     QString update_info = SoftwareUpdate::info();
     if (!update_info.isEmpty()) {
@@ -257,7 +259,7 @@ gather_wireshark_qt_compiled_info(feature_list l)
 }
 
 void
-gather_wireshark_runtime_info(feature_list l)
+gather_application_runtime_info(feature_list l)
 {
     with_feature(l, "Qt %s", qVersion());
 #ifdef HAVE_LIBPCAP
@@ -505,7 +507,7 @@ int main(int argc, char *qt_argv[])
     ws_log_console_open = LOG_CONSOLE_OPEN_ALWAYS;
 #endif /* DEBUG_STARTUP_TIME */
 
-#if defined(Q_OS_MAC)
+#if defined(Q_OS_MACOS)
     /* Disable automatic addition of tab menu entries in view menu */
     CocoaBridge::cleanOSGeneratedMenuItems();
 #endif
@@ -571,8 +573,8 @@ int main(int argc, char *qt_argv[])
 #endif /* _WIN32 */
 
     /* Get the compile-time version information string */
-    ws_init_version_info("Wireshark", application_flavor_name_proper(), application_get_vcs_version_info, gather_wireshark_qt_compiled_info,
-                         gather_wireshark_runtime_info);
+    ws_init_version_info("Wireshark", application_flavor_name_proper(), application_get_vcs_version_info,
+                         gather_application_qt_compiled_info, gather_application_runtime_info);
 
     init_report_alert_box("Wireshark");
 
@@ -636,6 +638,22 @@ int main(int argc, char *qt_argv[])
     win32_reset_library_path();
 #endif
 
+    /* The Qt Windows platform plugin provides the ability to detect the AltGr key.
+     * Without this, AltGr maps to Ctrl+Alt on Windows which may triggers shortcuts instead of
+     * entering special characters into text fields.
+     *
+     * Enabling the AltGr detection by setting the QT_QPA_PLATFORM environment variable.
+     * This setting can still be overridden by specifying the `-platform` command line parameter. */
+#ifdef _WIN32
+     g_setenv("QT_QPA_PLATFORM", "windows:altgr", 0);
+#endif
+
+    /* Set the desktop file name before creating the application. On Linux and
+     * other desktops with an XDG desktop portal, the theme manager makes a
+     * portal request when initialized in the MainApplication base class, so
+     * setting the name in the WiresharkApplication constructor is too late. */
+    QGuiApplication::setDesktopFileName(QStringLiteral("org.wireshark.Wireshark"));
+
     /* Create The Wireshark app */
     WiresharkApplication ws_app(argc, qt_argv);
 
@@ -669,6 +687,7 @@ int main(int argc, char *qt_argv[])
         g_free(rf_path);
     }
     wsApp->applyCustomColorsFromRecent();
+    FontManager::instance()->restoreZoomLevel();
 
     // Initialize our language
     read_language_prefs(application_configuration_environment_prefix());
@@ -793,10 +812,21 @@ int main(int argc, char *qt_argv[])
      * preferences to the capture options.
      */
     commandline_override_prefs(argc, argv, true);
+    // A -o gui.zoom_level:N override lands in the recent settings only now.
+    FontManager::instance()->restoreZoomLevel();
 
     /* Register the extcap preferences. We do this after seeing if the
      * capture_no_extcap preference is set in the configuration file
-     * or command line. This will re-read the extcap specific preferences.
+     * or command line. Unless that preference is set, this will load
+     * the extcap interface list and read the extcap specific preferences
+     * from "extcap.cfg".
+     *
+     * XXX - Note that even if prefs.capture_no_interface_load is set the
+     * extcaps are still loaded here, so long as capture_no_extcap isn't set.
+     * Maybe they shouldn't be? (Although we'd want to at least make sure
+     * that the configuration file is registered, so that it is properly
+     * copied if the profile is copied, at least so long as the extcap
+     * configuration file is per-profile.)
      */
 #ifdef DEBUG_STARTUP_TIME
     ws_log(LOG_DOMAIN_MAIN, LOG_LEVEL_INFO, "Calling extcap_register_preferences, elapsed time %" PRIu64 " us \n", g_get_monotonic_time() - start_time);
@@ -805,7 +835,8 @@ int main(int argc, char *qt_argv[])
     extcap_register_preferences(splash_update, NULL);
 
     /* Apply the extcap command line options now that the extcap preferences
-     * are loaded.
+     * are loaded. (If they weren't loaded, there would be an error about
+     * unknown preferences.)
      */
     commandline_options_apply_extcap();
 
@@ -820,7 +851,7 @@ int main(int argc, char *qt_argv[])
     /* Now get our remaining args */
 
     /* XXX: Processing interface options on the command line might retrieve
-     * interface list. We don't yet know if we will need to retrieve the
+     * the interface list. We don't yet know if we will need to retrieve the
      * interface capabilities as well (e.g. are we printing capabilities,
      * or loading the interface list?) until we parse other options, like
      * whether we have a capture file.
@@ -833,6 +864,16 @@ int main(int argc, char *qt_argv[])
      */
 
     commandline_other_options(&global_capture_opts, argc, argv, &commandline_app_data, true);
+
+#ifdef HAVE_LIBPCAP
+    /*
+     * The preference for process information was applied before the
+     * command line, which may have asked for a pcap file, in which there is
+     * no room for it; a capture must not fail because of a preference.
+     */
+    if (!global_capture_opts.use_pcapng)
+        global_capture_opts.process_info = PROCESS_INFO_NONE;
+#endif
 
     /* Convert some command-line parameters to QStrings */
     cf_name = QString(commandline_get_cf_name());
@@ -923,13 +964,20 @@ int main(int argc, char *qt_argv[])
     splash_update(RA_INTERFACES, NULL, NULL);
 
     if (cf_name.isEmpty() && !prefs.capture_no_interface_load) {
-        // Enumerate synchronously: the capture_device auto-select below reads
-        // global_capture_opts.all_ifaces immediately, before the event loop runs.
-        // The manager is created unconditionally in the MainWindow ctor, so its
-        // absence here is a broken invariant, not a runtime condition.
+        // If we're not loading a capture file, then schedule loading the
+        // interfaces unless the "don't load the interfaces at startup"
+        // preference is set.
+        // Enumerate synchronously; even if we put it on the event loop,
+        // it would still execute right away at the next splash_update
+        // below (but with the wrong splash message).
+        // The manager is created unconditionally in the MainWindow ctor, so
+        // its absence here is a broken invariant, not a runtime condition.
         InterfaceListManager *if_mgr = main_w->interfaceListManager();
         ws_assert(if_mgr);
-        if_mgr->refreshNow();
+        // We just scanned the extcaps above when registering their prefs or
+        // if an interface option was on the command line; don't clear them
+        // and re-scan them, that's time-consuming, especially on Windows.
+        if_mgr->refreshNow(false);
     }
 
     capture_opts_trim_snaplen(&global_capture_opts, MIN_PACKET_SIZE);
@@ -945,22 +993,6 @@ int main(int argc, char *qt_argv[])
     splash_update(RA_PREFERENCES_APPLY, NULL, NULL);
     prefs_apply_all();
     wsApp->emitAppSignal(WiresharkApplication::PreferencesChanged);
-
-#ifdef HAVE_LIBPCAP
-    if ((global_capture_opts.num_selected == 0) &&
-            (prefs.capture_device != NULL)) {
-        unsigned i;
-        interface_t *device;
-        for (i = 0; i < global_capture_opts.all_ifaces->len; i++) {
-            device = &g_array_index(global_capture_opts.all_ifaces, interface_t, i);
-            if (!device->hidden && strcmp(device->display_name, prefs.capture_device) == 0) {
-                device->selected = true;
-                global_capture_opts.num_selected++;
-                break;
-            }
-        }
-    }
-#endif
 
     /*
      * Enabled and disabled protocols and heuristic dissectors as per
@@ -982,6 +1014,8 @@ int main(int argc, char *qt_argv[])
         simple_dialog(ESD_TYPE_ERROR, ESD_BTN_OK, "%s", err_msg);
         g_free(err_msg);
     }
+
+    tag_rules_init();
 
     /* allSystemsGo() emits appInitialized(), which signals the WelcomePage to
      * delete the splash overlay. However, it doesn't get redrawn until
@@ -1082,6 +1116,7 @@ int main(int argc, char *qt_argv[])
     // loaded when the dialog is shown.  Register them here.
     profile_register_persconffile("io_graphs");
     profile_register_persconffile("plots");
+    profile_register_persconffile("profile_settings");
     profile_register_persconffile("import_hexdump.json");
     profile_register_persconffile("remote_hosts.json");
     profile_register_persconffile("lua_debugger.json");

@@ -130,17 +130,10 @@ ltp_frame_info_new(const packet_info *pinfo)
 	return obj;
 }
 
-/** Function to match the GCompareFunc signature.
- */
-static int
-ltp_frame_info_find_pinfo(const void *a, const void *b)
-{
-	const ltp_frame_info_t *aobj = a;
-	const packet_info *bobj = b;
-	if (aobj->frame_num < bobj->num) return -1;
-	if (aobj->frame_num > bobj->num) return 1;
-	return 0;
-}
+/** Most references listed per segment item, and most first-seen
+ * intervals kept per session; they bound the work done per frame. */
+#define LTP_MAX_REFS 64
+#define LTP_MAX_INTERVALS 256
 
 /// A session is an LTP conversation
 typedef struct {
@@ -168,6 +161,8 @@ typedef struct {
 	wmem_map_t *cancels;
 	/** Map from cancel segment type (uint64_t) to wmem_list_t of frame info (ltp_frame_info_t*) */
 	wmem_map_t *cancel_acks;
+	/** Number of intervals and interval trees kept in data_segs and rpt_segs */
+	unsigned intervals;
 } ltp_session_data_t;
 
 /// Tap info for single segment
@@ -178,7 +173,7 @@ typedef struct {
 	uint8_t seg_type;
 	/// Session ID
 	ltp_session_id_t sess_id;
-	/// Text form of session name, scoped to file
+	/// Text form of session name, scoped to the packet
 	const char *sess_name;
 	/// Full segment size
 	unsigned seg_size;
@@ -293,7 +288,6 @@ static int hf_ltp_reassembled_in;
 static int hf_ltp_reassembled_length;
 
 static expert_field ei_ltp_mal_reception_claim;
-static expert_field ei_ltp_sdnv_length;
 static expert_field ei_ltp_sno_larger_than_ccsds;
 static expert_field ei_ltp_report_async;
 static expert_field ei_ltp_data_chkp_norpt;
@@ -306,6 +300,8 @@ static expert_field ei_ltp_cancel_ack_nocancel;
 static expert_field ei_ltp_block_partial_decode;
 static expert_field ei_csid1_concat;
 static expert_field ei_csid2_recurse;
+static expert_field ei_ltp_refs_truncated;
+static expert_field ei_ltp_value_too_large;
 
 static dissector_handle_t bundle_handle;
 static dissector_handle_t bpv7_handle;
@@ -417,7 +413,36 @@ static const fragment_items ltp_frag_items = {
 	"LTP fragments"
 };
 
+/** Reserve room for one more interval (or interval tree) in the session.
+ * Only called on the first pass; later passes see the same trees.
+ * @param session The session to check.
+ * @return false when the session already keeps LTP_MAX_INTERVALS of them.
+ */
+static bool
+ltp_session_interval_room(ltp_session_data_t *session)
+{
+	if (session->intervals >= LTP_MAX_INTERVALS)
+	{
+		return false;
+	}
+	session->intervals++;
+	return true;
+}
+
+/** Note that a list of references was cut short.
+ * @param pinfo The packet to add the expert info to.
+ * @param tree The tree holding the shown references.
+ */
+static void
+ltp_refs_truncated(packet_info *pinfo, proto_tree *tree)
+{
+	expert_add_info_format(pinfo, proto_tree_get_parent(tree), &ei_ltp_refs_truncated,
+		"Only the first %u references are shown, more exist", LTP_MAX_REFS);
+}
+
 /** Add a cross-reference value source.
+ * Frames are seen in order on the first pass, so only the tail of the list
+ * can hold this frame. Later passes keep the list as it is.
  * @param map The map to add to.
  * @param ref_num The cross-reference value.
  * @param pinfo The source frame of the value.
@@ -425,6 +450,10 @@ static const fragment_items ltp_frag_items = {
 static void
 ltp_ref_src(wmem_map_t *map, uint64_t ref_num, const packet_info *pinfo)
 {
+	if (PINFO_FD_VISITED(pinfo))
+	{
+		return;
+	}
 	wmem_list_t *found = wmem_map_lookup(map, &ref_num);
 	if (!found)
 	{
@@ -434,7 +463,8 @@ ltp_ref_src(wmem_map_t *map, uint64_t ref_num, const packet_info *pinfo)
 		wmem_map_insert(map, key, found);
 	}
 
-	if (wmem_list_find_custom(found, pinfo, ltp_frame_info_find_pinfo))
+	wmem_list_frame_t *tail = wmem_list_tail(found);
+	if (tail && ((const ltp_frame_info_t *)wmem_list_frame_data(tail))->frame_num == pinfo->num)
 	{
 		return;
 	}
@@ -465,6 +495,7 @@ ltp_ref_use(wmem_map_t *map, uint64_t ref_num, packet_info *pinfo, proto_tree *t
 		return;
 	}
 
+	unsigned shown = 0;
 	for (wmem_list_frame_t *it = wmem_list_head(found); it != NULL;
 		it = wmem_list_frame_next(it))
 	{
@@ -472,6 +503,11 @@ ltp_ref_use(wmem_map_t *map, uint64_t ref_num, packet_info *pinfo, proto_tree *t
 		if (frame_refd->frame_num == pinfo->num)
 		{
 			continue;
+		}
+		if (shown++ >= LTP_MAX_REFS)
+		{
+			ltp_refs_truncated(pinfo, tree);
+			break;
 		}
 		PROTO_ITEM_SET_GENERATED(
 			proto_tree_add_uint(tree, hf_ref, NULL, 0, 0, frame_refd->frame_num)
@@ -502,14 +538,11 @@ ltp_ref_use(wmem_map_t *map, uint64_t ref_num, packet_info *pinfo, proto_tree *t
 }
 
 static proto_item *
-add_sdnv64_to_tree(proto_tree *tree, tvbuff_t *tvb, packet_info* pinfo, int offset, int hf_sdnv, uint64_t *retval, int *lenretval)
+add_sdnv64_to_tree(proto_tree *tree, tvbuff_t *tvb, int offset, int hf_sdnv, uint64_t *retval, unsigned *lenretval)
 {
 	proto_item *ti;
 	ti = proto_tree_add_item_ret_varint(tree, hf_sdnv, tvb, offset, -1, ENC_VARINT_SDNV, retval, lenretval);
 
-	if (*lenretval <= 0) {
-		expert_add_info(pinfo, ti, &ei_ltp_sdnv_length);
-	}
 	return ti;
 }
 
@@ -523,13 +556,15 @@ typedef struct {
 	uint64_t data_fst;
 	/// The last offset of this segment
 	uint64_t data_lst;
+	/// Number of reports shown so far
+	unsigned shown;
 } ltp_data_seg_info_t;
 
 static void
 ltp_data_seg_find_report(void *key _U_, void *value, void *user_data)
 {
 	wmem_itree_t *rpt_clms = value;
-	const ltp_data_seg_info_t *data_seg = user_data;
+	ltp_data_seg_info_t *data_seg = user_data;
 	if (!(data_seg->data_fst <= data_seg->data_lst))
 	{
 		return;
@@ -545,6 +580,16 @@ ltp_data_seg_find_report(void *key _U_, void *value, void *user_data)
 		{
 			continue;
 		}
+		if (data_seg->shown >= LTP_MAX_REFS)
+		{
+			if (data_seg->shown == LTP_MAX_REFS)
+			{
+				data_seg->shown++;
+				ltp_refs_truncated(data_seg->pinfo, data_seg->ltp_data_tree);
+			}
+			return;
+		}
+		data_seg->shown++;
 		PROTO_ITEM_SET_GENERATED(
 			proto_tree_add_uint(data_seg->ltp_data_tree, hf_ltp_data_clm_rpt, NULL, 0, 0, frame->frame_num)
 		);
@@ -576,7 +621,7 @@ dissect_data_segment(proto_tree *ltp_tree, tvbuff_t *tvb,packet_info *pinfo,int 
 
 	unsigned segment_size = 0;
 
-	int sdnv_length;
+	unsigned sdnv_length;
 
 	proto_tree *ltp_data_tree;
 	proto_item *ti;
@@ -589,32 +634,40 @@ dissect_data_segment(proto_tree *ltp_tree, tvbuff_t *tvb,packet_info *pinfo,int 
 	ltp_data_tree = proto_tree_add_subtree(ltp_tree, tvb, frame_offset, tvb_captured_length_remaining(tvb, frame_offset), ett_data_segm, NULL, "Data Segment");
 
 	/* Client ID - 1 = Bundle Protocol, 2 = CCSDS LTP Service Data Aggregation according to RFC-7116 */
-	add_sdnv64_to_tree(ltp_data_tree, tvb, pinfo, frame_offset, hf_ltp_data_clid, &client_service_id, &sdnv_length);
+	add_sdnv64_to_tree(ltp_data_tree, tvb, frame_offset, hf_ltp_data_clid, &client_service_id, &sdnv_length);
 	frame_offset += sdnv_length;
 	segment_size += sdnv_length;
 
 	col_append_sep_fstr(pinfo->cinfo, COL_INFO, NULL, "CSID=%" PRIu64, client_service_id);
 
 	/* data segment offset */
-	add_sdnv64_to_tree(ltp_data_tree, tvb, pinfo, frame_offset, hf_ltp_data_offset, &data_offset, &sdnv_length);
+	ti = add_sdnv64_to_tree(ltp_data_tree, tvb, frame_offset, hf_ltp_data_offset, &data_offset, &sdnv_length);
 	if (sdnv_length > 0) {
 		frame_offset += sdnv_length;
 		segment_size += sdnv_length;
 	} else {
+		return 0;
+	}
+	if (data_offset > UINT32_MAX) {
+		/* Reassembly and the lengths below only handle 32 bits */
+		expert_add_info(pinfo, ti, &ei_ltp_value_too_large);
 		return 0;
 	}
 
 	/* data segment length */
-	add_sdnv64_to_tree(ltp_data_tree, tvb, pinfo, frame_offset, hf_ltp_data_length, &data_length, &sdnv_length);
+	ti = add_sdnv64_to_tree(ltp_data_tree, tvb, frame_offset, hf_ltp_data_length, &data_length, &sdnv_length);
 	if (sdnv_length > 0) {
 		frame_offset += sdnv_length;
 		segment_size += sdnv_length;
-
-		/* add in the data length also */
-		segment_size += (unsigned int) data_length;
 	} else {
 		return 0;
 	}
+	if (data_length > INT32_MAX) {
+		expert_add_info(pinfo, ti, &ei_ltp_value_too_large);
+		return 0;
+	}
+	/* add in the data length also */
+	segment_size += (unsigned int) data_length;
 	*data_len = (int) data_length;
 
 	const uint64_t data_fst = data_offset;
@@ -622,24 +675,31 @@ dissect_data_segment(proto_tree *ltp_tree, tvbuff_t *tvb,packet_info *pinfo,int 
 	bool newdata = true;
 	if (ltp_analyze_sequence && session)
 	{
-		if (data_fst <= data_lst)
+		if (data_length > 0)
 		{
+			unsigned shown = 0;
 			wmem_list_t *found = wmem_itree_find_intervals(session->data_segs, pinfo->pool, data_fst, data_lst);
 			for (wmem_list_frame_t *it = wmem_list_head(found); it != NULL;
 				it = wmem_list_frame_next(it))
 			{
 				const ltp_frame_info_t *frame = wmem_list_frame_data(it);
-				if (frame->frame_num == pinfo->num)
+				/* only earlier frames hold the first-seen data */
+				if (frame->frame_num >= pinfo->num)
 				{
 					continue;
+				}
+				newdata = false;
+				if (shown++ >= LTP_MAX_REFS)
+				{
+					ltp_refs_truncated(pinfo, ltp_data_tree);
+					break;
 				}
 				PROTO_ITEM_SET_GENERATED(
 					proto_tree_add_uint(ltp_data_tree, hf_ltp_data_retrans, NULL, 0, 0, frame->frame_num)
 				);
-				newdata = false;
 			}
 
-			if (newdata)
+			if (newdata && !PINFO_FD_VISITED(pinfo) && ltp_session_interval_room(session))
 			{
 				ltp_frame_info_t *val = ltp_frame_info_new(pinfo);
 				wmem_itree_insert(session->data_segs, data_fst, data_lst, val);
@@ -651,7 +711,11 @@ dissect_data_segment(proto_tree *ltp_tree, tvbuff_t *tvb,packet_info *pinfo,int 
 		data_seg_info.ltp_data_tree = ltp_data_tree;
 		data_seg_info.data_fst = data_fst;
 		data_seg_info.data_lst = data_lst;
-		wmem_map_foreach(session->rpt_segs, ltp_data_seg_find_report, &data_seg_info);
+		data_seg_info.shown = 0;
+		if (data_length > 0)
+		{
+			wmem_map_foreach(session->rpt_segs, ltp_data_seg_find_report, &data_seg_info);
+		}
 
 	}
 	tap->corr_orig = newdata;
@@ -659,7 +723,7 @@ dissect_data_segment(proto_tree *ltp_tree, tvbuff_t *tvb,packet_info *pinfo,int 
 	if (ltp_type != 0 && ltp_type < 4)
 	{
 		/* checkpoint serial number - 32 bits per CCSDS */
-		ti = add_sdnv64_to_tree(ltp_data_tree, tvb, pinfo, frame_offset, hf_ltp_data_chkp, &chkp_sno, &sdnv_length);
+		ti = add_sdnv64_to_tree(ltp_data_tree, tvb, frame_offset, hf_ltp_data_chkp, &chkp_sno, &sdnv_length);
 		if (sdnv_length > 0) {
 			frame_offset += sdnv_length;
 			segment_size += sdnv_length;
@@ -679,7 +743,7 @@ dissect_data_segment(proto_tree *ltp_tree, tvbuff_t *tvb,packet_info *pinfo,int 
 		}
 
 		/* report serial number - 32 bits per CCSDS */
-		ti = add_sdnv64_to_tree(ltp_data_tree, tvb, pinfo, frame_offset, hf_ltp_data_rpt, &rpt_sno, &sdnv_length);
+		ti = add_sdnv64_to_tree(ltp_data_tree, tvb, frame_offset, hf_ltp_data_rpt, &rpt_sno, &sdnv_length);
 		if (sdnv_length > 0) {
 			frame_offset += sdnv_length;
 			segment_size += sdnv_length;
@@ -700,7 +764,7 @@ dissect_data_segment(proto_tree *ltp_tree, tvbuff_t *tvb,packet_info *pinfo,int 
 	const bool is_green = (ltp_type >= 4) && (ltp_type <= 7);
 	const bool is_eorp = (ltp_type == 2) || (ltp_type == 3);
 	const bool is_eob = (ltp_type == 3) || (ltp_type == 7);
-	if (session)
+	if (session && !PINFO_FD_VISITED(pinfo))
 	{
 		if ((is_green && (data_offset == 0)) && !(session->red_size))
 		{
@@ -773,8 +837,11 @@ dissect_data_segment(proto_tree *ltp_tree, tvbuff_t *tvb,packet_info *pinfo,int 
 			);
 		}
 
-		DISSECTOR_ASSERT(client_service_id < UINT32_MAX);
-		dissector_handle_t dissector = dissector_get_uint_handle(ltp_client_service, (uint32_t)client_service_id);
+		dissector_handle_t dissector = NULL;
+		if (client_service_id <= UINT32_MAX)
+		{
+			dissector = dissector_get_uint_handle(ltp_client_service, (uint32_t)client_service_id);
+		}
 		proto_tree *root_tree = proto_tree_get_root(block_tree);
 		int sublen;
 		if (dissector)
@@ -819,6 +886,11 @@ static int
 ltp_dissect_client_service_id_1(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data) {
 	ltp_client_service_data_t *csd = data;
 
+	/* Exported PDU calls this without client service data */
+	if (!csd) {
+		return 0;
+	}
+
 	uint64_t data_count = 0;
 	int parse_offset = 0;
 	int parse_length = tvb_reported_length(tvb);
@@ -855,6 +927,10 @@ static int
 ltp_dissect_client_service_id_2(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data) {
 	ltp_client_service_data_t *csd = data;
 
+	if (!csd) {
+		return 0;
+	}
+
 	if (csd->depth > 0) {
 		// disallow recursion on this service ID
 		expert_add_info(pinfo, proto_tree_get_parent(tree), &ei_csid2_recurse);
@@ -870,11 +946,15 @@ ltp_dissect_client_service_id_2(tvbuff_t *tvb, packet_info *pinfo, proto_tree *t
 	while(parse_offset < parse_length)
 	{
 		uint64_t sda_client_id = 0;
-		int sdnv_length;
+		unsigned sdnv_length;
 
-		add_sdnv64_to_tree(tree, tvb, pinfo, parse_offset, hf_ltp_data_sda_clid, &sda_client_id, &sdnv_length);
+		proto_item *sda_item = add_sdnv64_to_tree(tree, tvb, parse_offset, hf_ltp_data_sda_clid, &sda_client_id, &sdnv_length);
 		parse_offset += sdnv_length;
 		if (sdnv_length <= 0) {
+			return 0;
+		}
+		if (sda_client_id > UINT32_MAX) {
+			expert_add_info(pinfo, sda_item, &ei_ltp_value_too_large);
 			return 0;
 		}
 
@@ -897,8 +977,12 @@ ltp_dissect_client_service_id_2(tvbuff_t *tvb, packet_info *pinfo, proto_tree *t
 }
 
 static int
-ltp_dissect_client_service_id_4(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_) {
+ltp_dissect_client_service_id_4(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data) {
 	ltp_client_service_data_t *csd = data;
+
+	if (!csd) {
+		return 0;
+	}
 
 	uint64_t data_count = 0;
 	int parse_offset = 0;
@@ -933,10 +1017,10 @@ static void
 ltp_check_reception_gap(proto_tree *ltp_rpt_tree, packet_info *pinfo,
 		ltp_session_data_t *session, uint64_t prec_lst, uint64_t next_fst,
 		int *gap_count, uint64_t *gap_total) {
-	const uint64_t gap_len = next_fst - (prec_lst + 1);
-	if (gap_len <= 0) {
+	if (prec_lst == UINT64_MAX || next_fst <= prec_lst + 1) {
 		return;
 	}
+	const uint64_t gap_len = next_fst - (prec_lst + 1);
 	proto_item *gap_item = proto_tree_add_uint64_format_value(ltp_rpt_tree, hf_ltp_rpt_gap, NULL, 0, 0, gap_len,
 		"%" PRIu64 "-%" PRIu64 " (%" PRIu64 " bytes)",
 		prec_lst + 1, next_fst - 1, gap_len
@@ -958,6 +1042,7 @@ ltp_check_reception_gap(proto_tree *ltp_rpt_tree, packet_info *pinfo,
 			proto_tree_add_uint64(gap_tree, hf_ltp_rpt_gap_lst, NULL, 0, 0, gap_lst)
 		);
 
+		unsigned shown = 0;
 		wmem_list_t *found = wmem_itree_find_intervals(session->data_segs, pinfo->pool, gap_fst, gap_lst);
 		for (wmem_list_frame_t *it = wmem_list_head(found); it != NULL;
 			it = wmem_list_frame_next(it))
@@ -966,6 +1051,11 @@ ltp_check_reception_gap(proto_tree *ltp_rpt_tree, packet_info *pinfo,
 			if (frame->frame_num > pinfo->num)
 			{
 				continue;
+			}
+			if (shown++ >= LTP_MAX_REFS)
+			{
+				ltp_refs_truncated(pinfo, gap_tree);
+				break;
 			}
 			PROTO_ITEM_SET_GENERATED(
 				proto_tree_add_uint(gap_tree, hf_ltp_rpt_gap_ref, NULL, 0, 0, frame->frame_num)
@@ -987,13 +1077,13 @@ dissect_report_segment(tvbuff_t *tvb, packet_info *pinfo, proto_tree *ltp_tree, 
 	uint64_t length;
 	uint64_t clm_fst, clm_lst;
 
-	int rpt_sno_size;
-	int chkp_sno_size;
-	int upper_bound_size;
-	int lower_bound_size;
-	int rcpt_clm_cnt_size;
-	int offset_size;
-	int length_size;
+	unsigned rpt_sno_size;
+	unsigned chkp_sno_size;
+	unsigned upper_bound_size;
+	unsigned lower_bound_size;
+	unsigned rcpt_clm_cnt_size;
+	unsigned offset_size;
+	unsigned length_size;
 
 	int segment_offset = 0;
 	int gap_count = 0;
@@ -1011,7 +1101,7 @@ dissect_report_segment(tvbuff_t *tvb, packet_info *pinfo, proto_tree *ltp_tree, 
 	ltp_rpt_tree = proto_tree_add_subtree(ltp_tree, tvb, frame_offset, -1, ett_rpt_segm, &ltp_rpt_item, "Report Segment");
 
 	/* Extract the report segment info */
-	item_rpt_sno = add_sdnv64_to_tree(ltp_rpt_tree, tvb, pinfo, frame_offset + segment_offset, hf_ltp_rpt_sno, &rpt_sno, &rpt_sno_size);
+	item_rpt_sno = add_sdnv64_to_tree(ltp_rpt_tree, tvb, frame_offset + segment_offset, hf_ltp_rpt_sno, &rpt_sno, &rpt_sno_size);
 	segment_offset += rpt_sno_size;
 	if (ltp_analyze_sequence && session)
 	{
@@ -1021,7 +1111,7 @@ dissect_report_segment(tvbuff_t *tvb, packet_info *pinfo, proto_tree *ltp_tree, 
 		ltp_ref_use(session->rpt_datas, rpt_sno, pinfo, tree_rpt_sno, hf_ltp_rpt_sno_data_ref, NULL, hf_ltp_rpt_sno_data_time, NULL);
 	}
 
-	item_chkp_sno = add_sdnv64_to_tree(ltp_rpt_tree, tvb, pinfo, frame_offset + segment_offset, hf_ltp_rpt_chkp, &chkp_sno, &chkp_sno_size);
+	item_chkp_sno = add_sdnv64_to_tree(ltp_rpt_tree, tvb, frame_offset + segment_offset, hf_ltp_rpt_chkp, &chkp_sno, &chkp_sno_size);
 	segment_offset += chkp_sno_size;
 	if (ltp_analyze_sequence && session)
 	{
@@ -1037,10 +1127,10 @@ dissect_report_segment(tvbuff_t *tvb, packet_info *pinfo, proto_tree *ltp_tree, 
 		}
 	}
 
-	add_sdnv64_to_tree(ltp_rpt_tree, tvb, pinfo, frame_offset + segment_offset, hf_ltp_rpt_ub, &upper_bound, &upper_bound_size);
+	add_sdnv64_to_tree(ltp_rpt_tree, tvb, frame_offset + segment_offset, hf_ltp_rpt_ub, &upper_bound, &upper_bound_size);
 	segment_offset += upper_bound_size;
 
-	add_sdnv64_to_tree(ltp_rpt_tree, tvb, pinfo, frame_offset + segment_offset, hf_ltp_rpt_lb, &lower_bound, &lower_bound_size);
+	add_sdnv64_to_tree(ltp_rpt_tree, tvb, frame_offset + segment_offset, hf_ltp_rpt_lb, &lower_bound, &lower_bound_size);
 	segment_offset += lower_bound_size;
 
 	PROTO_ITEM_SET_GENERATED(
@@ -1058,7 +1148,7 @@ dissect_report_segment(tvbuff_t *tvb, packet_info *pinfo, proto_tree *ltp_tree, 
 
 		// All segments for a single report ID
 		wmem_itree_t *rpt = wmem_map_lookup(session->rpt_segs, &rpt_sno);
-		if (!rpt)
+		if (!rpt && !PINFO_FD_VISITED(pinfo) && ltp_session_interval_room(session))
 		{
 			uint64_t *key = wmem_new(wmem_file_scope(), uint64_t);
 			*key = rpt_sno;
@@ -1066,23 +1156,29 @@ dissect_report_segment(tvbuff_t *tvb, packet_info *pinfo, proto_tree *ltp_tree, 
 			wmem_map_insert(session->rpt_segs, key, rpt);
 		}
 
-		if (data_fst <= data_lst) {
+		if (rpt && data_fst <= data_lst) {
+			unsigned shown = 0;
 			wmem_list_t *found = wmem_itree_find_intervals(rpt, pinfo->pool, data_fst, data_lst);
 			for (wmem_list_frame_t *it = wmem_list_head(found); it != NULL;
 				it = wmem_list_frame_next(it))
 			{
 				const ltp_frame_info_t *frame = wmem_list_frame_data(it);
-				if (frame->frame_num == pinfo->num)
+				if (frame->frame_num >= pinfo->num)
 				{
 					continue;
+				}
+				newdata = false;
+				if (shown++ >= LTP_MAX_REFS)
+				{
+					ltp_refs_truncated(pinfo, ltp_rpt_tree);
+					break;
 				}
 				PROTO_ITEM_SET_GENERATED(
 					proto_tree_add_uint(ltp_rpt_tree, hf_ltp_rpt_retrans, NULL, 0, 0, frame->frame_num)
 				);
-				newdata = false;
 			}
 
-			if (newdata)
+			if (newdata && !PINFO_FD_VISITED(pinfo) && ltp_session_interval_room(session))
 			{
 				ltp_frame_info_t *val = ltp_frame_info_new(pinfo);
 				wmem_itree_insert(rpt, data_fst, data_lst, val);
@@ -1091,7 +1187,7 @@ dissect_report_segment(tvbuff_t *tvb, packet_info *pinfo, proto_tree *ltp_tree, 
 	}
 	tap->corr_orig = newdata;
 
-	ltp_rpt_clm_cnt = add_sdnv64_to_tree(ltp_rpt_tree, tvb, pinfo, frame_offset + segment_offset, hf_ltp_rpt_clm_cnt, &rcpt_clm_cnt, &rcpt_clm_cnt_size);
+	ltp_rpt_clm_cnt = add_sdnv64_to_tree(ltp_rpt_tree, tvb, frame_offset + segment_offset, hf_ltp_rpt_clm_cnt, &rcpt_clm_cnt, &rcpt_clm_cnt_size);
 	segment_offset += rcpt_clm_cnt_size;
 	/* Each reception claim is at least 2 bytes, so if the count is larger than the
 	 * max number of claims we can possibly squeeze into the remaining tvbuff, then
@@ -1115,10 +1211,10 @@ dissect_report_segment(tvbuff_t *tvb, packet_info *pinfo, proto_tree *ltp_tree, 
 
 		ltp_rpt_clm_tree = proto_tree_add_subtree(ltp_rpt_tree, tvb, frame_offset + segment_offset, -1, ett_rpt_clm, &ltp_rpt_clm_item, "Reception claim");
 
-		add_sdnv64_to_tree(ltp_rpt_clm_tree, tvb, pinfo, frame_offset + segment_offset, hf_ltp_rpt_clm_off, &offset, &offset_size);
+		add_sdnv64_to_tree(ltp_rpt_clm_tree, tvb, frame_offset + segment_offset, hf_ltp_rpt_clm_off, &offset, &offset_size);
 		segment_offset += offset_size;
 
-		add_sdnv64_to_tree(ltp_rpt_clm_tree, tvb, pinfo, frame_offset + segment_offset, hf_ltp_rpt_clm_len, &length, &length_size);
+		add_sdnv64_to_tree(ltp_rpt_clm_tree, tvb, frame_offset + segment_offset, hf_ltp_rpt_clm_len, &length, &length_size);
 		segment_offset += length_size;
 
 		PROTO_ITEM_SET_GENERATED(
@@ -1137,6 +1233,7 @@ dissect_report_segment(tvbuff_t *tvb, packet_info *pinfo, proto_tree *ltp_tree, 
 
 		if (ltp_analyze_sequence && session && (clm_fst <= clm_lst))
 		{
+			unsigned shown = 0;
 			wmem_list_t *found = wmem_itree_find_intervals(session->data_segs, pinfo->pool, clm_fst, clm_lst);
 			for (wmem_list_frame_t *it = wmem_list_head(found); it != NULL;
 				it = wmem_list_frame_next(it))
@@ -1145,6 +1242,11 @@ dissect_report_segment(tvbuff_t *tvb, packet_info *pinfo, proto_tree *ltp_tree, 
 				if (frame->frame_num > pinfo->num)
 				{
 					continue;
+				}
+				if (shown++ >= LTP_MAX_REFS)
+				{
+					ltp_refs_truncated(pinfo, ltp_rpt_clm_tree);
+					break;
 				}
 				PROTO_ITEM_SET_GENERATED(
 					proto_tree_add_uint(ltp_rpt_clm_tree, hf_ltp_rpt_clm_ref, NULL, 0, 0, frame->frame_num)
@@ -1168,8 +1270,8 @@ static int
 dissect_report_ack_segment(proto_tree *ltp_tree, tvbuff_t *tvb, packet_info *pinfo, int frame_offset, ltp_tap_info_t *tap){
 	ltp_session_data_t *session = tap->session;
 	uint64_t rpt_sno;
-	int rpt_sno_size;
-	int segment_offset = 0;
+	unsigned rpt_sno_size;
+	unsigned segment_offset = 0;
 
 	proto_item *ltp_rpt_ack_item, *item_rpt_sno;
 	proto_tree *ltp_rpt_ack_tree;
@@ -1179,7 +1281,7 @@ dissect_report_ack_segment(proto_tree *ltp_tree, tvbuff_t *tvb, packet_info *pin
 												ett_rpt_ack_segm, &ltp_rpt_ack_item, "Report Ack Segment");
 
 	/* Extracting receipt serial number info */
-	item_rpt_sno = add_sdnv64_to_tree(ltp_rpt_ack_tree, tvb, pinfo, frame_offset + segment_offset, hf_ltp_rpt_ack_sno, &rpt_sno, &rpt_sno_size);
+	item_rpt_sno = add_sdnv64_to_tree(ltp_rpt_ack_tree, tvb, frame_offset + segment_offset, hf_ltp_rpt_ack_sno, &rpt_sno, &rpt_sno_size);
 	segment_offset += rpt_sno_size;
 
 	proto_item_set_end(ltp_rpt_ack_item, tvb, frame_offset + segment_offset);
@@ -1238,9 +1340,9 @@ dissect_cancel_ack_segment(proto_tree *ltp_tree, tvbuff_t *tvb, packet_info *pin
 }
 
 static int
-dissect_header_extn(proto_tree *ltp_tree, tvbuff_t *tvb, packet_info *pinfo, int frame_offset,int hdr_extn_cnt){
+dissect_header_extn(proto_tree *ltp_tree, tvbuff_t *tvb, int frame_offset,int hdr_extn_cnt){
 	uint64_t length;
-	int length_size;
+	unsigned length_size;
 
 	int extn_offset = 0;
 
@@ -1257,7 +1359,7 @@ dissect_header_extn(proto_tree *ltp_tree, tvbuff_t *tvb, packet_info *pinfo, int
 		proto_tree_add_item(ltp_hdr_extn_tree, hf_ltp_hdr_extn_tag, tvb, frame_offset + extn_offset, 1, ENC_NA);
 		extn_offset += 1;
 
-		add_sdnv64_to_tree(ltp_hdr_extn_tree, tvb, pinfo, frame_offset + extn_offset, hf_ltp_hdr_extn_len, &length, &length_size);
+		add_sdnv64_to_tree(ltp_hdr_extn_tree, tvb, frame_offset + extn_offset, hf_ltp_hdr_extn_len, &length, &length_size);
 		extn_offset += length_size;
 
 		THROW_ON(length > (uint64_t)INT_MAX, ReportedBoundsError);
@@ -1270,9 +1372,9 @@ dissect_header_extn(proto_tree *ltp_tree, tvbuff_t *tvb, packet_info *pinfo, int
 }
 
 static int
-dissect_trailer_extn(proto_tree *ltp_tree, tvbuff_t *tvb, packet_info *pinfo, int frame_offset,int trl_extn_cnt){
+dissect_trailer_extn(proto_tree *ltp_tree, tvbuff_t *tvb, int frame_offset,int trl_extn_cnt){
 	uint64_t length;
-	int length_size;
+	unsigned length_size;
 
 	int extn_offset = 0;
 
@@ -1283,14 +1385,14 @@ dissect_trailer_extn(proto_tree *ltp_tree, tvbuff_t *tvb, packet_info *pinfo, in
 
 	for(int ix = 0; ix < trl_extn_cnt; ix++){
 		proto_tree_add_item(ltp_trl_extn_tree, hf_ltp_trl_extn_tag, tvb, frame_offset + extn_offset, 1, ENC_NA);
-		frame_offset += 1;
+		extn_offset += 1;
 
-		add_sdnv64_to_tree(ltp_trl_extn_tree, tvb, pinfo, frame_offset + extn_offset, hf_ltp_hdr_extn_len, &length, &length_size);
-		frame_offset += length_size;
+		add_sdnv64_to_tree(ltp_trl_extn_tree, tvb, frame_offset + extn_offset, hf_ltp_trl_extn_len, &length, &length_size);
+		extn_offset += length_size;
 
 		THROW_ON(length > (uint64_t)INT_MAX, ReportedBoundsError);
 		proto_tree_add_item(ltp_trl_extn_tree, hf_ltp_trl_extn_val, tvb, frame_offset + extn_offset, (int)length, ENC_NA);
-		frame_offset += (int)length;
+		extn_offset += (int)length;
 	}
 
 	proto_item_set_end(ltp_trl_extn_item, tvb, frame_offset + extn_offset);
@@ -1312,8 +1414,8 @@ dissect_ltp_segment(tvbuff_t *tvb, int offset, packet_info *pinfo, proto_tree *t
 	int     hdr_extn_cnt;
 	int     trl_extn_cnt;
 
-	int engine_id_size;
-	int session_num_size;
+	unsigned engine_id_size;
+	unsigned session_num_size;
 	const char *sess_name;
 	ltp_session_data_t *session = NULL;
 
@@ -1337,8 +1439,8 @@ dissect_ltp_segment(tvbuff_t *tvb, int offset, packet_info *pinfo, proto_tree *t
 	ltp_header_tree = proto_tree_add_subtree(ltp_tree, tvb, frame_offset, 0, ett_ltp_hdr, NULL, "LTP Header");
 	ltp_header_item = proto_tree_get_parent(ltp_header_tree);
 
-	proto_tree_add_bits_ret_val(ltp_header_tree, hf_ltp_version, tvb, frame_offset, 4, &bitsval, ENC_BIG_ENDIAN);
-	proto_tree_add_bits_ret_val(ltp_header_tree, hf_ltp_type, tvb, frame_offset+4, 4, &bitsval, ENC_BIG_ENDIAN);
+	proto_tree_add_bits_ret_val(ltp_header_tree, hf_ltp_version, tvb, 8*frame_offset, 4, &bitsval, ENC_BIG_ENDIAN);
+	proto_tree_add_bits_ret_val(ltp_header_tree, hf_ltp_type, tvb, 8*frame_offset+4, 4, &bitsval, ENC_BIG_ENDIAN);
 	ltp_type = (int)bitsval;
 	tap->seg_type = ltp_type;
 	frame_offset++;
@@ -1347,16 +1449,16 @@ dissect_ltp_segment(tvbuff_t *tvb, int offset, packet_info *pinfo, proto_tree *t
 	ltp_session_tree = proto_tree_add_subtree(ltp_header_tree, tvb, frame_offset, 0, ett_hdr_session, NULL, "Session ID");
 	ltp_session_item = proto_tree_get_parent(ltp_session_tree);
 
-	add_sdnv64_to_tree(ltp_session_tree, tvb, pinfo, frame_offset, hf_ltp_session_orig, &(tap->sess_id.orig_eng_id), &engine_id_size);
+	add_sdnv64_to_tree(ltp_session_tree, tvb, frame_offset, hf_ltp_session_orig, &(tap->sess_id.orig_eng_id), &engine_id_size);
 	frame_offset += engine_id_size;
 
-	add_sdnv64_to_tree(ltp_session_tree, tvb, pinfo, frame_offset, hf_ltp_session_no, &(tap->sess_id.sess_num), &session_num_size);
+	add_sdnv64_to_tree(ltp_session_tree, tvb, frame_offset, hf_ltp_session_no, &(tap->sess_id.sess_num), &session_num_size);
 	frame_offset += session_num_size;
 
 	proto_item_set_end(ltp_session_item, tvb, frame_offset);
 
 	sess_name = wmem_strdup_printf(
-		wmem_file_scope(),
+		pinfo->pool,
 		"%" PRId64 "/%" PRIu64,
 		tap->sess_id.orig_eng_id, tap->sess_id.sess_num
 	);
@@ -1370,7 +1472,7 @@ dissect_ltp_segment(tvbuff_t *tvb, int offset, packet_info *pinfo, proto_tree *t
 	proto_item_append_text(ti,", Session: %s", sess_name);
 	p_add_proto_data(pinfo->pool, pinfo, proto_ltp, pinfo->curr_layer_num, (void *)sess_name);
 
-	if (tree && ltp_analyze_sequence)
+	if (ltp_analyze_sequence)
 	{
 		// LTP sessions exist independently of network addresses and transport ports
 		conversation_element_t *conv_key = wmem_alloc_array(pinfo->pool, conversation_element_t, 3);
@@ -1419,7 +1521,7 @@ dissect_ltp_segment(tvbuff_t *tvb, int offset, packet_info *pinfo, proto_tree *t
 	/* Check if there are any header extensions */
 	if(hdr_extn_cnt > 0)
 	{
-		int hdr_extn_offset = dissect_header_extn(ltp_tree, tvb, pinfo, frame_offset,hdr_extn_cnt);
+		int hdr_extn_offset = dissect_header_extn(ltp_tree, tvb, frame_offset,hdr_extn_cnt);
 		frame_offset += hdr_extn_offset;
 	}
 
@@ -1461,7 +1563,7 @@ dissect_ltp_segment(tvbuff_t *tvb, int offset, packet_info *pinfo, proto_tree *t
 	const int trl_start = frame_offset;
 	if(trl_extn_cnt > 0)
 	{
-		int trl_length = dissect_trailer_extn(ltp_tree, tvb, pinfo, frame_offset,trl_extn_cnt);
+		int trl_length = dissect_trailer_extn(ltp_tree, tvb, frame_offset,trl_extn_cnt);
 		frame_offset += trl_length;
 	}
 
@@ -1707,7 +1809,7 @@ static const char* st_str_engs = "Segment Addr (by Engine ID)";
 static const char* st_str_blks = "Block Size (by Engine ID)";
 static int st_node_segs = -1;
 static int st_node_red = -1;
-static int st_node_green = -1;
+//static int st_node_green = -1;
 static int st_node_rpt = -1;
 static int st_node_engs = -1;
 static int st_node_blks = -1;
@@ -1719,7 +1821,7 @@ ltp_stats_tree_init(stats_tree *st)
 	st_node_red = stats_tree_create_node(st, st_str_red, st_node_segs, STAT_DT_INT, true);
 	stats_tree_create_node(st, st_str_corr_orig, st_node_red, STAT_DT_INT, false);
 	stats_tree_create_node(st, st_str_corr_ret, st_node_red, STAT_DT_INT, false);
-	st_node_green = stats_tree_create_node(st, st_str_green, st_node_segs, STAT_DT_INT, false);
+	/* st_node_green = */ stats_tree_create_node(st, st_str_green, st_node_segs, STAT_DT_INT, false);
 	st_node_rpt = stats_tree_create_node(st, st_str_rpt, st_node_segs, STAT_DT_INT, true);
 	stats_tree_create_node(st, st_str_corr_orig, st_node_rpt, STAT_DT_INT, false);
 	stats_tree_create_node(st, st_str_corr_ret, st_node_rpt, STAT_DT_INT, false);
@@ -2142,7 +2244,6 @@ proto_register_ltp(void)
 
 	static ei_register_info ei[] = {
 		{ &ei_ltp_mal_reception_claim, { "ltp.mal_reception_claim", PI_MALFORMED, PI_ERROR, "Reception claim count impossibly large", EXPFILL }},
-		{ &ei_ltp_sdnv_length, { "ltp.sdnv_length_invalid", PI_PROTOCOL, PI_ERROR, "SDNV length error", EXPFILL }},
 		{ &ei_ltp_sno_larger_than_ccsds, { "ltp.serial_number_too_large", PI_PROTOCOL, PI_WARN, "Serial number larger than CCSDS specification", EXPFILL }},
 		{ &ei_ltp_report_async, { "ltp.report_async", PI_SEQUENCE, PI_CHAT, "Report segment not sent in response to a data checkpoint", EXPFILL }},
 		{ &ei_ltp_data_chkp_norpt, { "ltp.data_chkp_norpt", PI_SEQUENCE, PI_CHAT, "Data with checkpoint has no corresponding report segment", EXPFILL }},
@@ -2154,7 +2255,9 @@ proto_register_ltp(void)
 		{ &ei_ltp_cancel_ack_nocancel, { "ltp.cancel_ack_nocancel", PI_SEQUENCE, PI_CHAT, "Cancel acknowledgement has no corresponding cancel segment", EXPFILL }},
 		{ &ei_ltp_block_partial_decode, { "ltp.block_partial_decode", PI_MALFORMED, PI_ERROR, "Client service data failed to fully decode", EXPFILL }},
 		{ &ei_csid1_concat, { "ltp.client_service_1_concat", PI_PROTOCOL, PI_WARN, "Non-interoperable concatenation of bundles for Client Service ID 1", EXPFILL }},
-		{ &ei_csid2_recurse, { "ltp.client_service_2_recurse", PI_PROTOCOL, PI_ERROR, "SDA recursion is disallowed", EXPFILL }}
+		{ &ei_csid2_recurse, { "ltp.client_service_2_recurse", PI_PROTOCOL, PI_ERROR, "SDA recursion is disallowed", EXPFILL }},
+		{ &ei_ltp_refs_truncated, { "ltp.refs_truncated", PI_SEQUENCE, PI_NOTE, "Reference list truncated", EXPFILL }},
+		{ &ei_ltp_value_too_large, { "ltp.value_too_large", PI_MALFORMED, PI_ERROR, "Value does not fit in 32 bits", EXPFILL }}
 	};
 
 	expert_module_t* expert_ltp;

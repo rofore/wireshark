@@ -18,8 +18,8 @@ def generate_header(git_rev):
 * See tools/asterix/README.md for details.
 *
 """
-    ret += """* Data source: {}
-""".format(git_rev)
+    ret += f"""* Data source: {git_rev}
+"""
     ret += """*
 * Generated definitions for ASTERIX dissector
 *
@@ -198,7 +198,7 @@ def parse_group(db, group, var_name, bits_offset, sub_tree_name = "sub_tree", ad
                 if item_nonspare[1] != "":
                     description += " : " + item_nonspare[1]
                 rule_content = reverse_lookup(db.ruleContent, variation[1][2])
-                name = add_field_array(db, description, data_field_name, rule_content[1], size = int(math.ceil(variation[1][1] / 8)))
+                name = add_field_array(db, description, data_field_name, rule_content[1], size = math.ceil(variation[1][1] / 8))
                 if add_sub_tree:
                     items += data_field_add_element(db, variation, group_name, name, False, bits_offset)
                 else:
@@ -246,9 +246,9 @@ def add_bit_mask(variable_name, byte_start_bits_mask, bits, byte_end_bit_mask):
         ret += "  " + variable_name + " = " + variable_name + " >> " + str(byte_end_bit_mask) + ";\n"
     if byte_start_bits_mask > 0:
         bit_mask = "0b"
-        for i in range(0, byte_start_bits_mask):
+        for i in range(byte_start_bits_mask):
             bit_mask += "0"
-        for i in range(0, bits):
+        for i in range(bits):
             bit_mask += "1"
         ret += "  " + variable_name + " = " + variable_name + " & " + bit_mask + ";\n"
     return ret
@@ -587,9 +587,8 @@ def generate_uap_data_field_function(db, cat, ed_major, ed_minor, data_field, ua
 def get_fs_len(db, cat):
     latest = None
     for asterix in db.asterix:
-        if asterix[0] == 'AsterixExpansion':
-            if str(asterix[1][0]) == cat:
-                latest = str(asterix[1][2])
+        if asterix[0] == 'AsterixExpansion' and str(asterix[1][0]) == cat:
+            latest = str(asterix[1][2])
     return latest
 
 def generate_uap(db, cat, uap, ed_major, ed_minor):

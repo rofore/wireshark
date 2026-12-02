@@ -86,7 +86,6 @@
 #include <wiretap/libpcap.h>
 #include <wiretap/pcap-encap.h>
 
-#include <cli_main.h>
 #include <wsutil/version_info.h>
 
 #include "capture/capture-pcap-util.h"
@@ -127,7 +126,6 @@ typedef enum {
 } output_action_e;
 
 static bool line_buffered;
-static print_format_e print_format = PR_FMT_TEXT;
 
 static bool want_pcap_pkthdr;
 
@@ -539,8 +537,6 @@ main(int argc, char *argv[])
 
     cap_file_init(&cfile);
 
-    /* Print format defaults to this. */
-    print_format = PR_FMT_TEXT;
 
     /* Initialize our encapsulation type */
     encap = WTAP_ENCAP_UNKNOWN;
@@ -947,6 +943,7 @@ raw_pipe_read(wtap_rec *rec, int *err, char **err_info, int64_t *data_offset) {
         bytes_needed -= (unsigned int)bytes_read;
         *data_offset += bytes_read;
         ptr += bytes_read;
+        ws_buffer_increase_length(&rec->data, bytes_read);
     }
     return true;
 }
@@ -1446,6 +1443,13 @@ raw_epan_new(capture_file *cf)
         cap_file_provider_get_end_ts,
         cap_file_provider_get_interface_name,
         cap_file_provider_get_interface_description,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
         NULL,
         NULL,
         NULL,

@@ -136,20 +136,20 @@ public:
      * @brief Common routine to add a "Play call" button to a QDialogButtonBox.
      * @param button_box Caller's QDialogButtonBox.
      * @param dialog The dialog the button belongs to.
-     * @return Pointer to the new "Play call" QToolButton.
+     * @return Pointer to the new "Play Streams" button.
      */
-    static QToolButton *addPlayerButton(QDialogButtonBox *button_box, QDialog *dialog);
+    static QPushButton *addPlayerButton(QDialogButtonBox *button_box, QDialog *dialog);
 
 #ifdef QT_MULTIMEDIA_LIB
     /**
      * @brief Accepts the dialog, generally closing it.
      */
-    void accept();
+    void accept() override;
 
     /**
      * @brief Rejects the dialog, generally closing it without taking action.
      */
-    void reject();
+    void reject() override;
 
     /**
      * @brief Sets playback markers on the graph.
@@ -221,19 +221,19 @@ public slots:
     /**
      * @brief Slot to handle replacing RTP streams for analysis.
      */
-    void rtpAnalysisReplace();
+    void rtpAnalysisReplace() override;
 
     /**
      * @brief Slot to handle adding RTP streams for analysis.
      */
-    void rtpAnalysisAdd();
+    void rtpAnalysisAdd() override;
 
     /**
      * @brief Slot to handle removing RTP streams from analysis.
      */
-    void rtpAnalysisRemove();
+    void rtpAnalysisRemove() override;
 
-#endif
+#endif // QT_MULTIMEDIA_LIB
 protected:
     /**
      * @brief Constructs an RtpPlayerDialog. Protected to enforce singleton pattern.
@@ -251,13 +251,13 @@ protected:
     /**
      * @brief Handles the show event for the dialog.
      */
-    virtual void showEvent(QShowEvent *);
+    virtual void showEvent(QShowEvent *) override;
 
     /**
      * @brief Handles the context menu event.
      * @param event The context menu event.
      */
-    void contextMenuEvent(QContextMenuEvent *event);
+    void contextMenuEvent(QContextMenuEvent *event) override;
 
     /**
      * @brief Filters events for objects installed with this event filter.
@@ -265,7 +265,7 @@ protected:
      * @param event The intercepted event.
      * @return True if the event was handled, false otherwise.
      */
-    bool eventFilter(QObject *obj, QEvent *event);
+    bool eventFilter(QObject *obj, QEvent *event) override;
 
 private slots:
     /** Retap the capture file, reading RTP packets that match the
@@ -292,7 +292,7 @@ private slots:
     /**
      * @brief Updates widget states based on current data and selections.
      */
-    void updateWidgets();
+    void updateWidgets() override;
 
     /**
      * @brief Handles an item being entered (e.g. mouse hover).
@@ -495,6 +495,11 @@ private slots:
      * @brief Inverts the mute state for the selected stream.
      */
     void on_actionAudioRoutingMuteInvert_triggered();
+
+    /**
+     * @brief Unmutes the selected streams and mutes all other streams.
+     */
+    void on_actionAudioRoutingSolo_triggered();
 
     /**
      * @brief Handles selection changes in the stream tree widget.
@@ -701,10 +706,10 @@ private:
     QPushButton *read_btn_;
 
     /** @brief Toolbar button for filtering inaudible streams. */
-    QToolButton *inaudible_btn_;
+    QPushButton *inaudible_btn_;
 
     /** @brief Toolbar button for triggering analysis functions. */
-    QToolButton *analyze_btn_;
+    QPushButton *analyze_btn_;
 
     /** @brief Push button to prepare display filters. */
     QPushButton *prepare_btn_;

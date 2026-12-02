@@ -14,6 +14,7 @@
 
 #include <epan/packet.h>
 #include <epan/prefs.h>
+#include <epan/proto_data.h>
 #include "packet-tcp.h"
 
 void proto_register_gadu_gadu(void);
@@ -409,11 +410,25 @@ static struct gadu_gadu_conv_data *
 gadu_gadu_get_conversation_data(packet_info *pinfo)
 {
 	conversation_t *conv;
+	struct gadu_gadu_conv_data *gg_conv, *gg_fd;
+
+	/* The UIN is known from the login frame on. Remember per frame what
+	 * was known when the frame was first dissected, so that a later pass
+	 * does not show the UIN in frames before the login. */
+	gg_fd = (struct gadu_gadu_conv_data *)p_get_proto_data(wmem_file_scope(), pinfo, proto_gadu_gadu, 0);
+	if (gg_fd || PINFO_FD_VISITED(pinfo))
+		return gg_fd;
 
 	conv = find_conversation_pinfo(pinfo, 0);
-	if (conv)
-		return (struct gadu_gadu_conv_data *)conversation_get_proto_data(conv, proto_gadu_gadu);
-	return NULL;
+	if (!conv)
+		return NULL;
+	gg_conv = (struct gadu_gadu_conv_data *)conversation_get_proto_data(conv, proto_gadu_gadu);
+	if (!gg_conv)
+		return NULL;
+	gg_fd = wmem_new(wmem_file_scope(), struct gadu_gadu_conv_data);
+	gg_fd->uin = gg_conv->uin;
+	p_add_proto_data(wmem_file_scope(), pinfo, proto_gadu_gadu, 0, gg_fd);
+	return gg_fd;
 }
 
 static bool
@@ -436,7 +451,7 @@ gadu_gadu_strsize(tvbuff_t *tvb, const int abs_offset)
 
 	len = tvb_strnlen(tvb, abs_offset, -1);
 	if (len == -1) {
-		len = tvb_captured_length(tvb);
+		len = tvb_captured_length_remaining(tvb, abs_offset);
 	} else {
 		len++; // Include the NUL
 	}
@@ -457,16 +472,13 @@ dissect_gadu_gadu_stringz_cp1250(tvbuff_t *tvb, int hfindex, proto_tree *tree, c
 static unsigned
 dissect_gadu_gadu_uint32_string_utf8(tvbuff_t *tvb, int hfindex, proto_tree *tree, unsigned offset)
 {
-	const unsigned org_offset = offset;
-
 	uint32_t len;
 
 	len = tvb_get_letohl(tvb, offset);
 	offset += 4;
 
+	proto_tree_add_item(tree, hfindex, tvb, offset, len, ENC_UTF_8 | ENC_NA);
 	offset += len;
-
-	proto_tree_add_item(tree, hfindex, tvb, org_offset, offset - org_offset, ENC_UTF_8 | ENC_NA);
 
 	return offset;
 }
@@ -1821,6 +1833,9 @@ get_gadu_gadu_pdu_len(packet_info *pinfo _U_, tvbuff_t *tvb,
 {
 	uint32_t len = tvb_get_letohl(tvb, offset + 4);
 
+	/* Do not wrap around */
+	if (len > UINT32_MAX - 8)
+		return UINT32_MAX;
 	return len + 8;
 }
 

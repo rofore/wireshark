@@ -39,6 +39,7 @@ static int ett_gsmrlp;
 static int ett_gsmrlp_xid;
 
 static expert_field ei_gsmrlp_fcs_bad;
+static expert_field ei_gsmrlp_too_short;
 
 static dissector_handle_t l2rcop_handle;
 static bool decode_as_l2rcop = true;
@@ -189,7 +190,7 @@ dissect_gsmrlp_xid(tvbuff_t *tvb, int offset, packet_info *pinfo _U_, proto_tree
 		proto_tree_add_item(xid_tree, hf_gsmrlp_xid_p_type, tvb, cur, 1, ENC_BIG_ENDIAN);
 		proto_tree_add_item(xid_tree, hf_gsmrlp_xid_p_len, tvb, cur, 1, ENC_BIG_ENDIAN);
 		if (len)
-			proto_tree_add_item(xid_tree, hf_gsmrlp_xid_p_val, tvb, cur + 1, len, ENC_BIG_ENDIAN);
+			proto_tree_add_item(xid_tree, hf_gsmrlp_xid_p_val, tvb, cur + 1, len, ENC_NA);
 		cur += 1 + len;
 		if (type == XID_P_DELIMITER)
 			break;
@@ -218,6 +219,12 @@ dissect_gsmrlp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _
 	ti = proto_tree_add_protocol_format(tree, proto_gsmrlp, tvb, 0, reported_len,
 					    "GSM RLP");
 	rlp_tree = proto_item_add_subtree(ti, ett_gsmrlp);
+
+	/* 2 bytes of header and 3 bytes of FCS */
+	if (reported_len < 5) {
+		expert_add_info(pinfo, ti, &ei_gsmrlp_too_short);
+		return tvb_captured_length(tvb);
+	}
 
 	proto_tree_add_item(rlp_tree, hf_gsmrlp_cr, tvb, 0, 1, ENC_BIG_ENDIAN);
 	proto_tree_add_item(rlp_tree, hf_gsmrlp_pf, tvb, 1, 1, ENC_BIG_ENDIAN);
@@ -304,7 +311,7 @@ proto_register_gsmrlp(void)
 	      { "XID Parameter Length", "gsm_rlp.xid.param_len", FT_UINT8, BASE_DEC,
 		NULL, 0x0f, NULL, HFILL }},
 	    { &hf_gsmrlp_xid_p_val,
-	      { "XID Parameter Value", "gsm_rlp.xid.param_value", FT_UINT8, BASE_DEC,
+	      { "XID Parameter Value", "gsm_rlp.xid.param_value", FT_BYTES, BASE_NONE,
 		NULL, 0, NULL, HFILL }},
 	};
 	static int *ett[] = {
@@ -313,6 +320,7 @@ proto_register_gsmrlp(void)
 	};
 	static ei_register_info ei[] = {
 		{ &ei_gsmrlp_fcs_bad, { "gsm_rlp.fcs_bad", PI_CHECKSUM, PI_ERROR, "Bad checksum" , EXPFILL }},
+		{ &ei_gsmrlp_too_short, { "gsm_rlp.too_short", PI_MALFORMED, PI_ERROR, "Frame shorter than the 5 byte minimum" , EXPFILL }},
 	};
 	module_t *rlp_module;
 	expert_module_t *expert_gsmrlp;

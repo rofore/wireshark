@@ -60,7 +60,7 @@ struct expert_field;
 /** Make a const val64_string[] look like a _val64_string pointer, used to set header_field_info.strings */
 #define VALS64(x)   (cast_same(const struct _val64_string*, (x)))
 
-/** Something to satisfy checkAPIs when you have a pointer to a value_string_ext (e.g., one built with value_string_ext_new()) */
+/** Something to satisfy check_apis when you have a pointer to a value_string_ext (e.g., one built with value_string_ext_new()) */
 #define VALS_EXT_PTR(x) (cast_same(value_string_ext*, (x)))
 
 /** Make a const time_value_string[] look like a _value_string pointer, used to set header_field_info.strings */
@@ -98,6 +98,11 @@ struct _protocol;
 
 /** Structure for information about a protocol */
 typedef struct _protocol protocol_t;
+
+/** Function to get the group name of a protocol group
+ * @param protocol the protocol in question
+*/
+WS_DLL_PUBLIC const char* proto_get_group_name(const protocol_t* protocol);
 
 /** Function used for reporting errors in dissectors; it throws a
  * DissectorError exception, with a string generated from the format
@@ -601,8 +606,12 @@ void proto_report_dissector_bug(const char *format, ...)
  *  ENC_TIME_MP4_FILE_SECS - 4-8 bytes, representing a count of seconds since
  *  January 1, 1904, 00:00:00 UTC.
  *
- *  ENC_TIME_ZBEE_ZCL - 4-8 bytes, representing a count of seconds  since
+ *  ENC_TIME_ZBEE_ZCL - 4-8 bytes, representing a count of seconds since
  *  January 1, 2000, 00:00:00  UTC.
+ *
+ *  ENC_TIME_WINDOWS - 8 bytes, representing a count of 100-nanosecond intervals
+ *  since January 1, 1601, 00:00:00 UTC. (I.e., a Windows FILETIME struct, with
+ *  the low 32 bits first and the high 32 bits second, even when big-endian.)
  */
 #define ENC_TIME_SECS_NSECS          0x00000000
 #define ENC_TIME_TIMESPEC            0x00000000 /* for backwards source compatibility */
@@ -623,6 +632,7 @@ void proto_report_dissector_bug(const char *format, ...)
 #define ENC_TIME_NSECS               0x00000028
 #define ENC_TIME_USECS               0x00000030
 #define ENC_TIME_ZBEE_ZCL            0x00000032
+#define ENC_TIME_WINDOWS             0x00000034
 
 /*
  * For cases where a string encoding contains a timestamp, use one
@@ -1463,7 +1473,7 @@ proto_tree_add_item(proto_tree *tree, int hfindex, tvbuff_t *tvb,
  @return the newly created item, and *lenretval is set to the item length */
 WS_DLL_PUBLIC proto_item *
 proto_tree_add_item_new_ret_length(proto_tree *tree, header_field_info *hfinfo, tvbuff_t *tvb,
-    const unsigned start, int length, const unsigned encoding, int *lenretval);
+    const unsigned start, int length, const unsigned encoding, unsigned *lenretval);
 
 /**
  * @brief Add an item to a protocol tree and return the length of the parsed field.
@@ -1479,7 +1489,7 @@ proto_tree_add_item_new_ret_length(proto_tree *tree, header_field_info *hfinfo, 
  */
 WS_DLL_PUBLIC proto_item *
 proto_tree_add_item_ret_length(proto_tree *tree, int hfindex, tvbuff_t *tvb,
-    const unsigned start, int length, const unsigned encoding, int *lenretval);
+    const unsigned start, int length, const unsigned encoding, unsigned *lenretval);
 
 /** Add an integer data item to a proto_tree, using the text label registered to that item.
 The item is extracted from the tvbuff handed to it, and the retrieved
@@ -1507,14 +1517,14 @@ with the _ret_uint64 function; Boolean values of 8, 16, 24, 32, 40, 48,
 @param hfindex field
 @param tvb the tv buffer of the current data
 @param start start of data in tvb (cannot be negative)
-@param length length of data in tvb (for strings can be -1 for remaining)
+@param length length of data in tvb
 @param encoding data encoding (e.g, ENC_LITTLE_ENDIAN, ENC_BIG_ENDIAN, ENC_ASCII|ENC_STRING, etc.)
 @param[out] retval points to a int32_t or uint32_t which will be set to the value
 @return the newly created item, and *retval is set to the decoded value masked/shifted according to bitmask
 */
 WS_DLL_PUBLIC proto_item *
 proto_tree_add_item_ret_int(proto_tree *tree, int hfindex, tvbuff_t *tvb,
-    const unsigned start, int length, const unsigned encoding, int32_t *retval);
+    const unsigned start, unsigned length, const unsigned encoding, int32_t *retval);
 
 /**
  * @brief Add an FT_INT64 item to the protocol tree and return its value.
@@ -1530,7 +1540,7 @@ proto_tree_add_item_ret_int(proto_tree *tree, int hfindex, tvbuff_t *tvb,
  */
 WS_DLL_PUBLIC proto_item *
 proto_tree_add_item_ret_int64(proto_tree *tree, int hfindex, tvbuff_t *tvb,
-    const unsigned start, int length, const unsigned encoding, int64_t *retval);
+    const unsigned start, unsigned length, const unsigned encoding, int64_t *retval);
 
 /**
  * @brief Add an FT_UINT32 (or compatible uint) item to the protocol tree
@@ -1547,7 +1557,7 @@ proto_tree_add_item_ret_int64(proto_tree *tree, int hfindex, tvbuff_t *tvb,
  */
 WS_DLL_PUBLIC proto_item *
 proto_tree_add_item_ret_uint(proto_tree *tree, int hfindex, tvbuff_t *tvb,
-    const unsigned start, int length, const unsigned encoding, uint32_t *retval);
+    const unsigned start, unsigned length, const unsigned encoding, uint32_t *retval);
 
 /**
  * @brief Add an FT_UINT32 item to the protocol tree and return its value.
@@ -1566,7 +1576,7 @@ proto_tree_add_item_ret_uint(proto_tree *tree, int hfindex, tvbuff_t *tvb,
  */
 WS_DLL_PUBLIC proto_item *
 proto_tree_add_item_ret_uint32(proto_tree *tree, int hfindex, tvbuff_t *tvb,
-    const unsigned start, int length, const unsigned encoding, uint32_t *retval);
+    const unsigned start, unsigned length, const unsigned encoding, uint32_t *retval);
 
 /**
  * @brief Add an FT_UINT8 item to the protocol tree and return its value.
@@ -1582,7 +1592,7 @@ proto_tree_add_item_ret_uint32(proto_tree *tree, int hfindex, tvbuff_t *tvb,
  */
 WS_DLL_PUBLIC proto_item *
 proto_tree_add_item_ret_uint8(proto_tree *tree, int hfindex, tvbuff_t *tvb,
-    const unsigned start, int length, const unsigned encoding, uint8_t *retval);
+    const unsigned start, unsigned length, const unsigned encoding, uint8_t *retval);
 
 /**
  * @brief Add an FT_UINT16 item to the protocol tree and return its value.
@@ -1598,7 +1608,7 @@ proto_tree_add_item_ret_uint8(proto_tree *tree, int hfindex, tvbuff_t *tvb,
  */
 WS_DLL_PUBLIC proto_item *
 proto_tree_add_item_ret_uint16(proto_tree *tree, int hfindex, tvbuff_t *tvb,
-    const unsigned start, int length, const unsigned encoding, uint16_t *retval);
+    const unsigned start, unsigned length, const unsigned encoding, uint16_t *retval);
 
 /**
  * @brief Add an FT_UINT64 item to the protocol tree and return its value.
@@ -1614,33 +1624,34 @@ proto_tree_add_item_ret_uint16(proto_tree *tree, int hfindex, tvbuff_t *tvb,
  */
 WS_DLL_PUBLIC proto_item *
 proto_tree_add_item_ret_uint64(proto_tree *tree, int hfindex, tvbuff_t *tvb,
-    const unsigned start, int length, const unsigned encoding, uint64_t *retval);
+    const unsigned start, unsigned length, const unsigned encoding, uint64_t *retval);
 
 /**
  * @brief Add a variable-length integer item to the protocol tree and return
  * its value and consumed byte count.
  *
  * Decodes a varint (e.g. Protocol Buffers base-128 or QUIC variable-length
- * integer) from @p tvb starting at @p start. Up to @p length bytes are
- * consumed; the actual number of bytes read is stored in @p lenretval.
+ * integer) from @p tvb starting at @p start. Up to the minimum of @p length
+ * and FT_VARINT_MAX_LEN (10) bytes are consumed; the actual number of bytes
+ * read is stored in @p lenretval. Throws an exception on failure.
  *
  * @param tree      The protocol tree to add the item to.
  * @param hfindex   The header field index (must be an FT_UINT* type).
  * @param tvb       The packet buffer containing the field data.
  * @param start     Offset in @p tvb at which the varint begins.
- * @param length    Maximum number of bytes to read, or -1 to read to end of
- *                  @p tvb.
+ * @param length    Maximum number of bytes to read; no greater than
+ *                  FT_VARINT_MAX_LEN (10) will be read in any case.
  * @param encoding  Varint encoding variant (e.g. ENC_VARINT_PROTOBUF,
  *                  ENC_VARINT_QUIC).
- * @param retval    Receives the decoded uint64_t value on success; NULL to
- *                  ignore.
- * @param lenretval Receives the number of bytes consumed on success; NULL to
- *                  ignore.
+ * @param retval    Receives the decoded uint64_t value on success, or 0
+ *                  on failure; NULL to ignore.
+ * @param lenretval Receives the number of bytes consumed on success; NULL
+ *                  to ignore.
  * @return The newly created proto_item leaf node.
  */
 WS_DLL_PUBLIC proto_item *
 proto_tree_add_item_ret_varint(proto_tree *tree, int hfindex, tvbuff_t *tvb,
-    const unsigned start, int length, const unsigned encoding, uint64_t *retval, int *lenretval);
+    const unsigned start, unsigned length, const unsigned encoding, uint64_t *retval, unsigned *lenretval);
 
 /**
  * @brief Add an FT_BOOLEAN item to the protocol tree and return its value.
@@ -1656,7 +1667,7 @@ proto_tree_add_item_ret_varint(proto_tree *tree, int hfindex, tvbuff_t *tvb,
  */
 WS_DLL_PUBLIC proto_item *
 proto_tree_add_item_ret_boolean(proto_tree *tree, int hfindex, tvbuff_t *tvb,
-    const unsigned start, int length, const unsigned encoding, bool *retval);
+    const unsigned start, unsigned length, const unsigned encoding, bool *retval);
 
 /**
  * @brief Add an FT_IPv4 item to the protocol tree and return its value.
@@ -1673,7 +1684,7 @@ proto_tree_add_item_ret_boolean(proto_tree *tree, int hfindex, tvbuff_t *tvb,
  */
 WS_DLL_PUBLIC proto_item *
 proto_tree_add_item_ret_ipv4(proto_tree *tree, int hfindex, tvbuff_t *tvb,
-    const unsigned start, int length, const unsigned encoding, ws_in4_addr *retval);
+    const unsigned start, unsigned length, const unsigned encoding, ws_in4_addr *retval);
 
 /**
  * @brief Parse an ipv6 address from the buffer and add it to the tree,
@@ -1691,7 +1702,7 @@ proto_tree_add_item_ret_ipv4(proto_tree *tree, int hfindex, tvbuff_t *tvb,
  */
 WS_DLL_PUBLIC proto_item *
 proto_tree_add_item_ret_ipv6(proto_tree *tree, int hfindex, tvbuff_t *tvb,
-    const unsigned start, int length, const unsigned encoding, ws_in6_addr *retval);
+    const unsigned start, unsigned length, const unsigned encoding, ws_in6_addr *retval);
 
 /**
  * @brief Parse an ethernet address from the buffer and add it to the tree,
@@ -1709,7 +1720,7 @@ proto_tree_add_item_ret_ipv6(proto_tree *tree, int hfindex, tvbuff_t *tvb,
  */
 WS_DLL_PUBLIC proto_item *
 proto_tree_add_item_ret_ether(proto_tree *tree, int hfindex, tvbuff_t *tvb,
-    const unsigned start, int length, const unsigned encoding, uint8_t *retval);
+    const unsigned start, unsigned length, const unsigned encoding, uint8_t *retval);
 
 /**
  * @brief Parse a float from the buffer and add it to the tree,
@@ -1726,7 +1737,7 @@ proto_tree_add_item_ret_ether(proto_tree *tree, int hfindex, tvbuff_t *tvb,
  */
 WS_DLL_PUBLIC proto_item *
 proto_tree_add_item_ret_float(proto_tree *tree, int hfindex, tvbuff_t *tvb,
-                                const unsigned start, int length,
+                                const unsigned start, unsigned length,
                                 const unsigned encoding, float *retval);
 
 /**
@@ -1744,7 +1755,7 @@ proto_tree_add_item_ret_float(proto_tree *tree, int hfindex, tvbuff_t *tvb,
  */
 WS_DLL_PUBLIC proto_item *
 proto_tree_add_item_ret_double(proto_tree *tree, int hfindex, tvbuff_t *tvb,
-                                const unsigned start, int length,
+                                const unsigned start, unsigned length,
                                 const unsigned encoding, double *retval);
 
 /** Add an string item to a proto_tree, using the text label registered to
@@ -1779,7 +1790,7 @@ and *lenretval is set to the item length
 WS_DLL_PUBLIC proto_item *
 proto_tree_add_item_ret_string_and_length(proto_tree *tree, int hfindex,
     tvbuff_t *tvb, const unsigned start, int length, const unsigned encoding,
-    wmem_allocator_t *scope, const uint8_t **retval, int *lenretval);
+    wmem_allocator_t *scope, const uint8_t **retval, unsigned *lenretval);
 
 /** Add an string item to a proto_tree, using the text label registered to
 that item.
@@ -1837,7 +1848,7 @@ WS_DLL_PUBLIC proto_item *
 proto_tree_add_item_ret_display_string_and_length(proto_tree *tree, int hfindex,
     tvbuff_t *tvb,
     const unsigned start, int length, const unsigned encoding,
-    wmem_allocator_t *scope, char **retval, int *lenretval);
+    wmem_allocator_t *scope, char **retval, unsigned *lenretval);
 
 /** Add an string or byte array item to a proto_tree, using the
 text label registered to that item.
@@ -1892,7 +1903,7 @@ proto_tree_add_item_ret_time_string(proto_tree *tree, int hfindex,
  @param ... printf like parameters
  @return the newly created item */
 proto_item *
-proto_tree_add_text_internal(proto_tree *tree, tvbuff_t *tvb, unsigned start, int length, const char *format,
+proto_tree_add_text_internal(proto_tree *tree, tvbuff_t *tvb, unsigned start, unsigned length, const char *format,
     ...) G_GNUC_PRINTF(5,6);
 
 /** (INTERNAL USE ONLY) Add a text-only node to a proto_tree using a variable argument list.
@@ -1905,7 +1916,7 @@ proto_tree_add_text_internal(proto_tree *tree, tvbuff_t *tvb, unsigned start, in
  @return the newly created item */
 proto_item *
 proto_tree_add_text_valist_internal(proto_tree *tree, tvbuff_t *tvb, unsigned start,
-    int length, const char *format, va_list ap) G_GNUC_PRINTF(5, 0);
+    unsigned length, const char *format, va_list ap) G_GNUC_PRINTF(5, 0);
 
 /** Add a text-only node that creates a subtree underneath.
  @param tree the tree to append this item to
@@ -1936,11 +1947,11 @@ proto_tree_add_subtree_format(proto_tree *tree, tvbuff_t *tvb, unsigned start, i
 
 /** Add a text-only node to a proto_tree with tvb_format_text() string. */
 WS_DLL_PUBLIC proto_item *
-proto_tree_add_format_text(proto_tree *tree, tvbuff_t *tvb, unsigned start, int length);
+proto_tree_add_format_text(proto_tree *tree, tvbuff_t *tvb, unsigned start, unsigned length);
 
 /** Add a text-only node to a proto_tree with tvb_format_text_wsp() string. */
 WS_DLL_PUBLIC proto_item *
-proto_tree_add_format_wsp_text(proto_tree *tree, tvbuff_t *tvb, unsigned start, int length);
+proto_tree_add_format_wsp_text(proto_tree *tree, tvbuff_t *tvb, unsigned start, unsigned length);
 
 /** Add a FT_NONE field to a proto_tree.
  @param tree the tree to append this item to
@@ -3159,6 +3170,15 @@ WS_DLL_PUBLIC bool proto_is_protocol_enabled_by_default(const protocol_t *protoc
 /** Is this a protocol in name only (i.e. not a real one)?
  @return true if helper, false if not */
 WS_DLL_PUBLIC bool proto_is_pino(const protocol_t *protocol);
+
+/** Is this a protocol in name only registered with a FT_BYTES?
+ * That means that the bytes are not highlighted in the packet bytes
+ * like a protocol and the name is not added to the list of protocols
+ * in the the frame. This is usually for protocols in name only that
+ * are registered for the purpose of being called in one of their parent
+ * protocol's dissector tables.
+ @return true if a bytes-type PINO, false if not */
+extern bool proto_is_bytes_pino(const protocol_t *protocol);
 
 /** Get a protocol's filter name by its item number.
  @param proto_id protocol id (0-indexed)

@@ -32,10 +32,13 @@ import os.path
 import re
 import shlex
 import shutil
-import sys
 import subprocess
-
+import sys
 from enum import Enum
+
+
+class MakeVersionError(Exception):
+    pass
 
 Flavor = Enum('Flavor', ['Wireshark', 'Stratoshark'])
 
@@ -163,30 +166,6 @@ def update_docinfo_asciidoc(src_dir, repo_data):
             print(doc_path + " has been updated.")
 
 
-def update_cmake_lib_releases(src_dir, repo_data):
-    # Read CMakeLists.txt for each library, then write back out an updated version.
-    dir_paths = []
-    dir_paths += [os.path.join(src_dir, 'epan')]
-    dir_paths += [os.path.join(src_dir, 'wiretap')]
-
-    for dir_path in dir_paths:
-        cmakelists_filepath = os.path.join(dir_path, "CMakeLists.txt")
-        with open(cmakelists_filepath, encoding='utf-8') as fh:
-            cmakelists_contents = fh.read()
-
-        # Sample line (without quotes; note leading tab: "    VERSION "0.0.0" SOVERSION 0")
-        VERSION_PATTERN = r'^(\s*VERSION\s+"\d+\.\d+\.)\d+'
-        replacement_text = f"\\g<1>{repo_data['ws_version_patch']}"
-        new_cmakelists_contents = re.sub(VERSION_PATTERN,
-                                         replacement_text,
-                                         cmakelists_contents,
-                                         flags=re.MULTILINE)
-
-        with open(cmakelists_filepath, mode='w', encoding='utf-8') as fh:
-            fh.write(new_cmakelists_contents)
-            print(cmakelists_filepath + " has been updated.")
-
-
 # Update distributed files that contain any version information
 def update_versioned_files(src_dir, set_version, repo_data):
     update_cmakelists_txt(src_dir, set_version, repo_data)
@@ -194,7 +173,6 @@ def update_versioned_files(src_dir, set_version, repo_data):
     if set_version:
         update_attributes_asciidoc(src_dir, repo_data)
         update_docinfo_asciidoc(src_dir, repo_data)
-        update_cmake_lib_releases(src_dir, repo_data)
 
 
 def generate_version_h(repo_data):
@@ -301,11 +279,11 @@ def get_version(cmakelists_file_data, flavor):
     patch_match = re.search(PATCH_PATTERN, cmakelists_file_data, re.MULTILINE)
 
     if not major_match:
-        raise Exception(f"Couldn't get {flavor.name} major version")
+        raise MakeVersionError(f"Couldn't get {flavor.name} major version")
     if not minor_match:
-        raise Exception(f"Couldn't get {flavor.name} minor version")
+        raise MakeVersionError(f"Couldn't get {flavor.name} minor version")
     if not patch_match:
-        raise Exception(f"Couldn't get {flavor.name} patch version")
+        raise MakeVersionError(f"Couldn't get {flavor.name} patch version")
 
     major_version = major_match.groups()[0]
     minor_version = minor_match.groups()[0]
@@ -461,7 +439,7 @@ def read_repo_info(src_dir, tagged_version_extra, untagged_version_extra):
     elif os.path.exists(src_dir + os.sep + '.git') and not os.path.exists(os.path.join(src_dir, '.git', 'svn')):
         repo_data = read_git_repo(src_dir, tagged_version_extra, untagged_version_extra)
     else:
-        raise Exception(src_dir + " does not appear to be a git repo or git archive!")
+        raise MakeVersionError(src_dir + " does not appear to be a git repo or git archive!")
 
     return repo_data
 

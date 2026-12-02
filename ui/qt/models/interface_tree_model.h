@@ -9,8 +9,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-#ifndef INTERFACE_TREE_MODEL_H
-#define INTERFACE_TREE_MODEL_H
+#pragma once
 
 #include <config.h>
 #include <wireshark.h>
@@ -57,6 +56,7 @@ enum InterfaceTreeColumns
     IFTREE_COL_SNAPLEN,         /**< Snapshot length (in bytes) applied to each captured packet */
     IFTREE_COL_BUFFERLEN,       /**< Kernel capture buffer size in megabytes */
     IFTREE_COL_MONITOR_MODE,    /**< Whether 802.11 monitor mode is enabled (wireless interfaces only) */
+    IFTREE_COL_OPTIMIZE,        /**< Whether the capture filter is compiled with optimization enabled */
     IFTREE_COL_CAPTURE_FILTER,  /**< BPF capture filter string applied to this interface */
     IFTREE_COL_PIPE_PATH,       /**< Filesystem path or URI for a pipe interface — ManageInterfaceDialog pipeView */
     IFTREE_COL_MAX              /**< Sentinel: total number of columns; not displayed */
@@ -86,14 +86,14 @@ public:
      * @param parent The parent model index (defaults to an invalid QModelIndex).
      * @return The number of rows.
      */
-    int rowCount(const QModelIndex &parent = QModelIndex()) const;
+    int rowCount(const QModelIndex &parent = QModelIndex()) const override;
 
     /**
      * @brief Returns the number of columns in the table model.
      * @param parent The parent model index (defaults to an invalid QModelIndex).
      * @return The number of columns.
      */
-    int columnCount(const QModelIndex &parent = QModelIndex()) const;
+    int columnCount(const QModelIndex &parent = QModelIndex()) const override;
 
     /**
      * @brief Retrieves data from the model for a given index and role.
@@ -101,7 +101,7 @@ public:
      * @param role The data role requested (defaults to Qt::DisplayRole).
      * @return The data associated with the index and role.
      */
-    QVariant data (const QModelIndex &index, int role = Qt::DisplayRole) const;
+    QVariant data (const QModelIndex &index, int role = Qt::DisplayRole) const override;
 
     /**
      * @brief Retrieves the header data for a specific section and role.
@@ -110,7 +110,7 @@ public:
      * @param role The data role requested.
      * @return The header data.
      */
-    QVariant headerData(int section, Qt::Orientation orientation, int role) const;
+    QVariant headerData(int section, Qt::Orientation orientation, int role) const override;
 
     /**
      * @brief Sets the statistics provider supplying sparkline/activity data.
@@ -162,6 +162,10 @@ public:
     /** A default placeholder string for unavailable numeric values. */
     static const QString DefaultNumericValue;
 
+    /** The maximum length of a bookmark name in characers */
+    // Arbitrary, but at that point we should add a "description" field.
+    static const int maxBookmarkNameLength = 200;
+
 public slots:
     /**
      * @brief Slot triggered when the global list of available interfaces changes.
@@ -169,15 +173,6 @@ public slots:
     void interfaceListChanged();
 
 private slots:
-    /**
-     * @brief Subscribes to the window's InterfaceListManager::interfaceListChanged.
-     *
-     * The model has no window reference and may be built either before the window
-     * (welcome frame's source model) or after (dialog cache model), so wiring is
-     * deferred to appInitialized only when the app is not yet initialized.
-     */
-    void connectInterfaceListManager();
-
     /** @brief Repaints the statistics column when a new sample arrives. */
     void onStatisticsUpdated();
 
@@ -195,5 +190,3 @@ private:
     /** Statistics provider (not owned) supplying sparkline/activity data. */
     InterfaceStatistics *interface_stats_;
 };
-
-#endif // INTERFACE_TREE_MODEL_H

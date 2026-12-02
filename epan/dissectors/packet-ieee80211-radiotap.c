@@ -17,6 +17,7 @@
 
 #include <epan/packet.h>
 #include <epan/capture_dissectors.h>
+#include <wsutil/bits_ctz.h>
 #include <wsutil/pint.h>
 #include <epan/crc32-tvb.h>
 #include <wsutil/802_11-utils.h>
@@ -356,7 +357,7 @@ static int hf_radiotap_he_mu_chan2_rus_2_unknown;
 static int hf_radiotap_he_mu_chan2_rus_3;
 static int hf_radiotap_he_mu_chan2_rus_3_unknown;
 
-/* 0-length-psdu */
+/* 0-length-psdu / uncaptured */
 static int hf_radiotap_0_length_psdu_type;
 
 /* L-SIG */
@@ -679,6 +680,8 @@ static expert_field ei_radiotap_invalid_header_length;
 static expert_field ei_radiotap_data_past_header;
 static expert_field ei_radiotap_present;
 static expert_field ei_radiotap_invalid_data_rate;
+static expert_field ei_radiotap_vendor_ns_too_short;
+static expert_field ei_radiotap_tlv_too_short;
 
 static dissector_handle_t ieee80211_radio_handle;
 
@@ -1100,6 +1103,71 @@ static const range_string tlv_type_rvals[] = {
  *    dissectors, such as tcpdump(8), expect the padding.
  */
 
+/*
+ * phy_info is a union, so clear it when the PHY changes; otherwise the
+ * has_* flags of the previous member would be read as those of the new one.
+ */
+static void
+radiotap_set_phy(struct ieee_802_11_phdr *phdr, unsigned phy)
+{
+	if (phdr->phy != phy) {
+		memset(&phdr->phy_info, 0, sizeof(phdr->phy_info));
+		phdr->phy = phy;
+	}
+}
+
+/*
+ * Minimum length of the data of a field when it is carried in a TLV;
+ * 0 for fields without a fixed size.
+ */
+static unsigned
+radiotap_tlv_min_size(unsigned index)
+{
+	switch (index) {
+	case IEEE80211_RADIOTAP_TSFT:
+		return 8;
+	case IEEE80211_RADIOTAP_FLAGS:
+	case IEEE80211_RADIOTAP_RATE:
+	case IEEE80211_RADIOTAP_DBM_ANTSIGNAL:
+	case IEEE80211_RADIOTAP_DBM_ANTNOISE:
+	case IEEE80211_RADIOTAP_DBM_TX_POWER:
+	case IEEE80211_RADIOTAP_ANTENNA:
+	case IEEE80211_RADIOTAP_DB_ANTSIGNAL:
+	case IEEE80211_RADIOTAP_DB_ANTNOISE:
+	case IEEE80211_RADIOTAP_RTS_RETRIES:
+	case IEEE80211_RADIOTAP_DATA_RETRIES:
+	case IEEE80211_RADIOTAP_0_LENGTH_PSDU:
+		return 1;
+	case IEEE80211_RADIOTAP_FHSS:
+	case IEEE80211_RADIOTAP_LOCK_QUALITY:
+	case IEEE80211_RADIOTAP_TX_ATTENUATION:
+	case IEEE80211_RADIOTAP_DB_TX_ATTENUATION:
+	case IEEE80211_RADIOTAP_RX_FLAGS:
+	case IEEE80211_RADIOTAP_TX_FLAGS:
+		return 2;
+	case IEEE80211_RADIOTAP_CHANNEL:
+	case IEEE80211_RADIOTAP_L_SIG:
+		return 4;
+	case IEEE80211_RADIOTAP_MCS:
+		return 3;
+	case IEEE80211_RADIOTAP_AMPDU_STATUS:
+		return 8;
+	case IEEE80211_RADIOTAP_VHT:
+	case IEEE80211_RADIOTAP_TIMESTAMP:
+	case IEEE80211_RADIOTAP_HE:
+	case IEEE80211_RADIOTAP_HE_MU:
+	case IEEE80211_RADIOTAP_TLV_U_SIG:
+		return 12;
+	case IEEE80211_RADIOTAP_TLV_S1G:
+		return 6;
+	case IEEE80211_RADIOTAP_TLV_EHT:
+		/* known + data[9] */
+		return 40;
+	default:
+		return 0;
+	}
+}
+
 static bool
 capture_radiotap(const unsigned char * pd, int offset, int len, capture_packet_info_t *cpinfo, const union wtap_pseudo_header *pseudo_header _U_)
 {
@@ -1112,7 +1180,7 @@ capture_radiotap(const unsigned char * pd, int offset, int len, capture_packet_i
 				sizeof(struct ieee80211_radiotap_header))) {
 		return false;
 	}
-	hdr = (const struct ieee80211_radiotap_header *)pd;
+	hdr = (const struct ieee80211_radiotap_header *)(pd + offset);
 	it_len = pletohu16(&hdr->it_len);
 	if (!BYTES_ARE_IN_FRAME(offset, len, it_len))
 		return false;
@@ -1134,7 +1202,7 @@ capture_radiotap(const unsigned char * pd, int offset, int len, capture_packet_i
 	/* skip over other present bitmaps */
 	xpresent = present;
 	while (xpresent & BIT(IEEE80211_RADIOTAP_EXT)) {
-		if (!BYTES_ARE_IN_FRAME(offset, 4, it_len)) {
+		if (it_len < 4 || !BYTES_ARE_IN_FRAME(offset, len, 4)) {
 			return false;
 		}
 		xpresent = pletohu32(pd + offset);
@@ -1152,6 +1220,8 @@ capture_radiotap(const unsigned char * pd, int offset, int len, capture_packet_i
 		/* align it properly */
 		if (offset & 7) {
 			int pad = 8 - (offset & 7);
+			if (it_len < pad)
+				return false;
 			offset += pad;
 			it_len -= pad;
 		}
@@ -1625,7 +1695,7 @@ not_captured_custom(char *result, uint32_t value _U_)
 static void
 he_sig_b_symbols_custom(char *result, uint32_t value)
 {
-	snprintf(result, ITEM_LABEL_LENGTH, "%d", value+1);
+	snprintf(result, ITEM_LABEL_LENGTH, "%u", value+1);
 }
 
 static void
@@ -1893,14 +1963,14 @@ dissect_radiotap_he_mu_info(tvbuff_t *tvb, packet_info *pinfo _U_,
 
 static const range_string zero_length_psdu_rsvals[] = {
 	{ 0, 0, "sounding PPDU" },
-	{ 1, 1, "reserved" },
+	{ 1, 1, "data not captured" },
 	{ 2, 254, "reserved" },
 	{ 255, 255, "vendor-specific" },
 	{ 0, 0, NULL }
 };
 
 static void
-dissect_radiotap_0_length_psdu(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree,
+dissect_radiotap_0_length_psdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 	int offset, struct ieee_802_11_phdr *phdr)
 {
 	proto_tree *zero_len_tree = NULL;
@@ -1917,16 +1987,22 @@ dissect_radiotap_0_length_psdu(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree
 	case 0:
 		phdr->has_zero_length_psdu_type = true;
 		phdr->zero_length_psdu_type = PHDR_802_11_SOUNDING_PSDU;
+		col_set_str(pinfo->cinfo, COL_INFO, "sounding PPDU");
 		break;
 
 	case 1:
 		phdr->has_zero_length_psdu_type = true;
 		phdr->zero_length_psdu_type = PHDR_802_11_DATA_NOT_CAPTURED;
+		col_set_str(pinfo->cinfo, COL_INFO, "PSDU not captured");
 		break;
 
 	case 0xff:
 		phdr->has_zero_length_psdu_type = true;
 		phdr->zero_length_psdu_type = PHDR_802_11_0_LENGTH_PSDU_VENDOR_SPECIFIC;
+		/* fall through */
+	default:
+		col_add_fstr(pinfo->cinfo, COL_INFO, "PSDU not captured (%s)",
+			     rval_to_str_const(psdu_type, zero_length_psdu_rsvals, ""));
 		break;
 	}
 }
@@ -1946,21 +2022,26 @@ static int * const l_sig_data2_headers[] = {
 
 static void
 dissect_radiotap_l_sig(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree,
-	int offset)
+	int offset, int *l_sig_len)
 {
 	proto_tree *l_sig_tree = NULL;
+	uint64_t data1, data2;
 
 	l_sig_tree = proto_tree_add_subtree(tree, tvb, offset, 4,
 		ett_radiotap_l_sig, NULL, "L-SIG");
 
-	proto_tree_add_bitmask(l_sig_tree, tvb, offset,
+	proto_tree_add_bitmask_ret_uint64(l_sig_tree, tvb, offset,
 		hf_radiotap_l_sig_data_1, ett_radiotap_l_sig_data_1,
-		l_sig_data1_headers, ENC_LITTLE_ENDIAN);
+		l_sig_data1_headers, ENC_LITTLE_ENDIAN, &data1);
 	offset += 2;
 
-	proto_tree_add_bitmask(l_sig_tree, tvb, offset,
-		hf_radiotap_l_sig_data_2, ett_radiotap_l_sig_data_2,
-		l_sig_data2_headers, ENC_LITTLE_ENDIAN);
+	proto_tree_add_bitmask_ret_uint64(l_sig_tree, tvb, offset,
+			hf_radiotap_l_sig_data_2, ett_radiotap_l_sig_data_2,
+			l_sig_data2_headers, ENC_LITTLE_ENDIAN, &data2);
+
+	if (data1 & IEEE80211_RADIOTAP_L_SIG_LENGTH_KNOWN)
+		*l_sig_len = (data2 & IEEE80211_RADIOTAP_L_SIG_LENGTH_MASK) >>
+				ws_ctz(IEEE80211_RADIOTAP_L_SIG_LENGTH_MASK);
 }
 
 static int * const usig_common_headers[] = {
@@ -2054,7 +2135,7 @@ dissect_radiotap_u_sig(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree,
 	struct ieee_802_11be *info_11be = &phdr->phy_info.info_11be;
 	uint32_t usig_common = tvb_get_letohl(tvb, offset);
 
-	phdr->phy = PHDR_802_11_PHY_11BE;
+	radiotap_set_phy(phdr, PHDR_802_11_PHY_11BE);
 
 	u_sig_tree = proto_tree_add_subtree(tree, tvb, offset, 12,
 					    ett_radiotap_u_sig, NULL,
@@ -2323,7 +2404,8 @@ dissect_eht_user_info(proto_tree *tree, tvbuff_t *tvb, int offset, struct ieee_8
 
 	proto_tree_add_item(sub_tree, hf_radiotap_eht_ui_rsvd1, tvb,
 			    offset, 4, ENC_LITTLE_ENDIAN);
-	info_11be->num_users ++;
+	if (info_11be->num_users < UINT8_MAX)
+		info_11be->num_users++;
 }
 
 static void
@@ -2335,7 +2417,8 @@ dissect_radiotap_eht(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree,
 	uint32_t known = 0;
 	uint32_t ru_alloc_1_known;
 	uint32_t ru_x_alloc;
-	uint16_t len = tvb_get_uint16(tvb, offset - 2, ENC_LITTLE_ENDIAN);
+	/* This is signed so that the len > 0 check below works. */
+	int len = tvb_get_uint16(tvb, offset - 2, ENC_LITTLE_ENDIAN);
 	proto_item *data = NULL, *item = NULL;
 	proto_tree *sub_tree = NULL, *user_info_tree = NULL;
 	bool data_ru_mru_size_known = false;
@@ -2343,7 +2426,7 @@ dissect_radiotap_eht(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree,
 	uint32_t data0;
 	uint32_t data1;
 
-	phdr->phy = PHDR_802_11_PHY_11BE;
+	radiotap_set_phy(phdr, PHDR_802_11_PHY_11BE);
 	struct ieee_802_11be *info_11be = &phdr->phy_info.info_11be;
 
 	eht_tree = proto_tree_add_subtree(tree, tvb, offset, len,
@@ -2917,7 +3000,7 @@ dissect_radiotap_s1g(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree,
 {
 	proto_tree *s1g_tree = NULL;
 
-	phdr->phy = PHDR_802_11_PHY_11AH;
+	radiotap_set_phy(phdr, PHDR_802_11_PHY_11AH);
 	s1g_tree = proto_tree_add_subtree(tree, tvb, offset, 6,
 					  ett_radiotap_s1g, NULL, "S1G");
 
@@ -3252,7 +3335,7 @@ dissect_radiotap_db_antnoise(tvbuff_t *tvb, packet_info *pinfo _U_,
 static void
 dissect_radiotap_rx_flags(tvbuff_t *tvb, packet_info *pinfo _U_,
 	proto_tree *tree, int offset, proto_item **hdr_fcs_ti,
-	int *hdr_fcs_offset, uint32_t *sent_fcs)
+	int *hdr_fcs_offset, uint32_t *sent_fcs, bool *bad_plcp)
 {
 	if (radiotap_bit14_fcs) {
 		if (tree) {
@@ -3267,10 +3350,12 @@ dissect_radiotap_rx_flags(tvbuff_t *tvb, packet_info *pinfo _U_,
 			&hf_radiotap_rxflags_badplcp,
 			NULL
 		};
+		uint64_t flags;
 
-		proto_tree_add_bitmask(tree, tvb, offset,
+		proto_tree_add_bitmask_ret_uint64(tree, tvb, offset,
 				hf_radiotap_rxflags, ett_radiotap_rxflags,
-				rxflags, ENC_LITTLE_ENDIAN);
+				rxflags, ENC_LITTLE_ENDIAN, &flags);
+		*bad_plcp = flags & IEEE80211_RADIOTAP_F_RX_BADPLCP;
 	}
 }
 
@@ -3420,7 +3505,7 @@ dissect_radiotap_timestamp(tvbuff_t *tvb, packet_info *pinfo _U_,
 
 	proto_tree_add_item(ts_tree, hf_radiotap_timestamp_ts, tvb, offset, 8,
 			ENC_LITTLE_ENDIAN);
-	if (tvb_get_letohs(tvb, offset + 11) & IEEE80211_RADIOTAP_TS_FLG_ACCURACY)
+	if (tvb_get_uint8(tvb, offset + 11) & IEEE80211_RADIOTAP_TS_FLG_ACCURACY)
 		proto_tree_add_item(ts_tree, hf_radiotap_timestamp_accuracy,
 				tvb, offset + 8, 2, ENC_LITTLE_ENDIAN);
 	proto_tree_add_item(ts_tree, hf_radiotap_timestamp_unit, tvb,
@@ -3456,6 +3541,8 @@ dissect_radiotap(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void* u
 	proto_item *hdr_fcs_ti        = NULL;
 	int         hdr_fcs_offset    = 0;
 	uint32_t    sent_fcs          = 0;
+	bool        bad_plcp          = false;
+	int         l_sig_len         = -1;
 	uint32_t    calc_fcs;
 	int         err               = -ENOENT;
 	void       *data;
@@ -3716,6 +3803,14 @@ dissect_radiotap(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void* u
 			const char *manuf_name;
 			uint8_t subns;
 
+			if (iter.this_arg_size < (iter.tlv_mode ? 8 : 6)) {
+				proto_tree_add_expert(item_tree, pinfo,
+						      &ei_radiotap_vendor_ns_too_short,
+						      tvb, offset,
+						      iter.this_arg_size);
+				continue;
+			}
+
 			manuf_name = tvb_get_manuf_name(tvb, offset);
 			subns = tvb_get_uint8(tvb, offset+3);
 
@@ -3755,6 +3850,14 @@ dissect_radiotap(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void* u
 
 		if (!iter.is_radiotap_ns)
 			continue;
+
+		if (iter.tlv_mode &&
+		    (unsigned)iter.this_arg_size < radiotap_tlv_min_size(iter.this_arg_index)) {
+			proto_tree_add_expert(item_tree, pinfo,
+					      &ei_radiotap_tlv_too_short,
+					      tvb, offset, iter.this_arg_size);
+			continue;
+		}
 
 		switch (iter.this_arg_index) {
 
@@ -3837,7 +3940,8 @@ dissect_radiotap(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void* u
 		case IEEE80211_RADIOTAP_RX_FLAGS:
 			dissect_radiotap_rx_flags(tvb, pinfo, item_tree,
 						offset, &hdr_fcs_ti,
-						&hdr_fcs_offset, &sent_fcs);
+						&hdr_fcs_offset, &sent_fcs,
+						&bad_plcp);
 			break;
 
 		case IEEE80211_RADIOTAP_TX_FLAGS:
@@ -3881,7 +3985,7 @@ dissect_radiotap(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void* u
 			if (mcs_known != 0 &&
 			    phdr.phy != PHDR_802_11_PHY_11AD) {
 				phdr.phy = PHDR_802_11_PHY_11N;
-				memset(&phdr.phy_info.info_11n, 0, sizeof(phdr.phy_info.info_11n));
+				memset(&phdr.phy_info, 0, sizeof(phdr.phy_info));
 			}
 
 			mcs_flags = tvb_get_uint8(tvb, offset + 1);
@@ -4070,8 +4174,8 @@ dissect_radiotap(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void* u
 			uint8_t	    vht_flags, bw, mcs_nss;
 			unsigned	    bandwidth	 = 0;
 			unsigned	    gi_length	 = 0;
-			unsigned	    nss		 = 0;
-			unsigned	    mcs		 = 0;
+			unsigned	    nss;
+			unsigned	    mcs;
 			bool        can_calculate_rate;
 			unsigned	    user;
 
@@ -4088,7 +4192,7 @@ dissect_radiotap(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void* u
 			 * empty field, this is 802.11ac.
 			 */
 			if (known != 0) {
-				phdr.phy = PHDR_802_11_PHY_11AC;
+				radiotap_set_phy(&phdr, PHDR_802_11_PHY_11AC);
 			}
 			vht_flags = tvb_get_uint8(tvb, offset + 2);
 			if (tree) {
@@ -4200,8 +4304,6 @@ dissect_radiotap(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void* u
 				mcs_nss = tvb_get_uint8(tvb, offset + 4 + user);
 				nss = (mcs_nss & IEEE80211_RADIOTAP_VHT_NSS);
 				mcs = (mcs_nss & IEEE80211_RADIOTAP_VHT_MCS) >> 4;
-				phdr.phy_info.info_11ac.mcs[user] = mcs;
-				phdr.phy_info.info_11ac.nss[user] = nss;
 
 				if (nss) {
 					/*
@@ -4209,9 +4311,9 @@ dissect_radiotap(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void* u
 					 * If we haven't already flagged this
 					 * as VHT, do so.
 					 */
-					if (phdr.phy != PHDR_802_11_PHY_11AC) {
-						phdr.phy = PHDR_802_11_PHY_11AC;
-					}
+					radiotap_set_phy(&phdr, PHDR_802_11_PHY_11AC);
+					phdr.phy_info.info_11ac.mcs[user] = mcs;
+					phdr.phy_info.info_11ac.nss[user] = nss;
 					if (vht_tree) {
 						it = proto_tree_add_item(vht_tree, hf_radiotap_vht_user,
 							tvb, offset + 4, 5, ENC_NA);
@@ -4294,7 +4396,7 @@ dissect_radiotap(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void* u
 			 * Also, presumably, you won't get the HE_MU field
 			 * without this field.
 			 */
-			phdr.phy = PHDR_802_11_PHY_11AX;
+			radiotap_set_phy(&phdr, PHDR_802_11_PHY_11AX);
 			dissect_radiotap_he_info(tvb, pinfo, radiotap_tree,
 					offset, &phdr.phy_info.info_11ax,
 					iter.tlv_mode);
@@ -4308,7 +4410,7 @@ dissect_radiotap(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void* u
 			zero_length_psdu = true;
 			break;
 		case IEEE80211_RADIOTAP_L_SIG:
-			dissect_radiotap_l_sig(tvb, pinfo, item_tree, offset);
+			dissect_radiotap_l_sig(tvb, pinfo, item_tree, offset, &l_sig_len);
 			break;
 		case IEEE80211_RADIOTAP_TLVS:
 			/* used for padding */
@@ -4361,6 +4463,10 @@ dissect_radiotap(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void* u
 	 * Is there any more there?
 	 */
 	if (zero_length_psdu) {
+		if (l_sig_len >= 0)
+			col_append_fstr(pinfo->cinfo, COL_INFO, ", L-SIG length %d", l_sig_len);
+		if (bad_plcp)
+			col_append_str(pinfo->cinfo, COL_INFO, ", bad PLCP");
 		return tvb_captured_length(tvb);
 	}
 
@@ -7377,6 +7483,8 @@ void proto_register_radiotap(void)
 		{ &ei_radiotap_invalid_header_length, { "radiotap.length.invalid", PI_MALFORMED, PI_ERROR, "The radiotap header length is less than 8 bytes", EXPFILL }},
 		{ &ei_radiotap_present, { "radiotap.present.radiotap_and_vendor", PI_MALFORMED, PI_ERROR, "Both radiotap and vendor namespace specified in bitmask word", EXPFILL }},
 		{ &ei_radiotap_data_past_header, { "radiotap.data_past_header", PI_MALFORMED, PI_ERROR, "Radiotap data goes past the end of the radiotap header", EXPFILL }},
+		{ &ei_radiotap_vendor_ns_too_short, { "radiotap.vendor_ns.too_short", PI_MALFORMED, PI_ERROR, "Vendor namespace item too short", EXPFILL }},
+		{ &ei_radiotap_tlv_too_short, { "radiotap.tlv.too_short", PI_MALFORMED, PI_ERROR, "TLV data shorter than the field it carries", EXPFILL }},
 		{ &ei_radiotap_invalid_data_rate, { "radiotap.vht.datarate.invalid", PI_PROTOCOL, PI_WARN, "Data rate invalid", EXPFILL }},
 	};
 

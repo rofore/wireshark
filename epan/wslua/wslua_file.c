@@ -166,11 +166,29 @@ static int File_read_line(lua_State *L, FILE_T ft) {
     static char linebuff[MAX_LINE_LENGTH];
     int64_t pos_before = file_tell(ft);
     int length = 0;
+    int err;
+    char *err_info;
 
-    if (file_gets(linebuff, MAX_LINE_LENGTH, ft) == NULL) {
+    if (!wtap_read_line(ft, linebuff, MAX_LINE_LENGTH, NULL, &err, &err_info)) {
         /* No characters found, or error */
-        /* *err = file_error(ft, err_info); */
         /* io.lines() and file:read() requires nil on EOF */
+        /* XXX - have it return something containing the error code and
+         * string? Return both nil *and* the string, which I think
+         * will let callers who don't know about the string continue
+         * to work, and new callers can check if there's a string
+         * and report it? */
+        /* Free the error string if it's been filled in */
+        switch (err) {
+
+        case WTAP_ERR_UNSUPPORTED:
+        case WTAP_ERR_BAD_FILE:
+        case WTAP_ERR_DECOMPRESS:
+        case WTAP_ERR_INTERNAL:
+        case WTAP_ERR_DECOMPRESSION_NOT_SUPPORTED:
+        case WTAP_ERR_REC_MALFORMED:
+            g_free(err_info);
+            break;
+        }
         lua_pushnil(L);
         return 0;
     }
@@ -373,13 +391,19 @@ WSLUA_METHOD File_seek(lua_State* L) {
 }
 
 static int File_lines_iterator(lua_State* L) {
-    FILE_T ft = *(FILE_T *)lua_touserdata(L, lua_upvalueindex(1));
+    /* The upvalue is the File itself, so that it isn't collected while
+     * the iterator exists, and so that the iterator can't be used after
+     * the File has expired (when the FILE_T may have been closed). */
+    File f = toFile(L, lua_upvalueindex(1));
     int success;
 
-    if (ft == NULL)
+    if (!f || f->expired)
+        return luaL_error(L, "expired File in lines iterator");
+
+    if (f->file == NULL)
         return luaL_error(L, "Error getting File handle for lines iterator");
 
-    success = File_read_line(L, ft);
+    success = File_read_line(L, f->file);
 
     /* if (ferror(ft))
         return luaL_error(L, "%s", g_strerror(errno));
@@ -390,7 +414,6 @@ static int File_lines_iterator(lua_State* L) {
 WSLUA_METHOD File_lines(lua_State* L) {
     /* Lua iterator function for retrieving ASCII File lines, similar to Lua's `file:lines()`.  See Lua 5.x ref manual for `file:lines()`. */
     File f = checkFile(L,1);
-    FILE_T ft = NULL;
 
     if (!f->file)
         return luaL_error(L, "Error getting File handle for lines");
@@ -400,9 +423,7 @@ WSLUA_METHOD File_lines(lua_State* L) {
         return 0;
     }
 
-    ft = f->file;
-
-    lua_pushlightuserdata(L, ft);
+    lua_pushvalue(L, 1);
     lua_pushcclosure(L, File_lines_iterator, 1);
 
     return 1;

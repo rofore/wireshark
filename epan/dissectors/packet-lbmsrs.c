@@ -1025,14 +1025,11 @@ static const char *getFrameTypeName(const uint64_t frame_type) {
 static bool check_lbmsrs_packet(tvbuff_t *tvb, unsigned offset)
 {
     /*check if valid rsocket packet*/
-    unsigned start_offset = offset;
     offset += rsocket_frame_len_field_size;
 
     /*check the length*/
     /*rsocket data may be split across multiple packets*/
-    uint32_t tvb_length = tvb_captured_length(tvb);
-
-    if (tvb_length < (offset - start_offset + rsocket_stream_id_field_size))
+    if (tvb_captured_length_remaining(tvb, offset) < rsocket_stream_id_field_size)
     {
         return false;
     }
@@ -1121,7 +1118,7 @@ static bool check_lbmsrs_packet(tvbuff_t *tvb, unsigned offset)
 
     /*check the SRS message id*/
 
-    uint32_t rsocket_payload_len = tvb_length - offset;
+    uint32_t rsocket_payload_len = tvb_captured_length_remaining(tvb, offset);
     /*if payload is available start processing for SRS*/
     if (rsocket_payload_len > 2)
     {
@@ -1235,7 +1232,7 @@ static unsigned dissect_rsocket_frame(uint64_t rsocket_frame_type,proto_tree* rs
                     *can_dissect_further = false;
                     break;
                 }
-                proto_tree_add_item(rsocket_frame_tree, hf_lbmsrs_rsocket_resume_token, tvb, offset,resume_token_len, ENC_STRING);
+                proto_tree_add_item(rsocket_frame_tree, hf_lbmsrs_rsocket_resume_token, tvb, offset,resume_token_len, ENC_ASCII);
                 offset += resume_token_len;
             }
 
@@ -4325,7 +4322,8 @@ void proto_reg_handoff_lbmsrs(void)
         heur_dissector_add("tcp", test_lbmsrs_packet, "LBM Stateful Resolution Service over RSocket", "lbmsrs_tcp", proto_lbmsrs, HEURISTIC_ENABLE);
     }
 
-    ws_inet_pton4(global_lbmsrs_source_ip_address, &addr);
+    if (!ws_inet_pton4(global_lbmsrs_source_ip_address, &addr))
+        addr = 0;
     lbmsrs_source_ip_address = g_ntohl(addr);
     lbmsrs_source_port = global_lbmsrs_source_port;
     lbmsrs_use_tag = global_lbmsrs_use_tag;

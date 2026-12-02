@@ -43,6 +43,7 @@ set(LIBWIRESHARK_PUBLIC_HEADERS
 	cfile.h
 	charsets.h
 	color_filters.h
+	tag_rules.h
 	column.h
 	column-info.h
 	column-utils.h
@@ -69,6 +70,7 @@ set(LIBWIRESHARK_PUBLIC_HEADERS
 	export_object.h
 	exported_pdu.h
 	fifo_string_cache.h
+	field_urls.h
 	filter_expressions.h
 	aggregation_fields.h
 	follow.h
@@ -151,6 +153,7 @@ set(LIBWIRESHARK_NONGENERATED_FILES
 	cfile.c
 	charsets.c
 	color_filters.c
+	tag_rules.c
 	column.c
 	column-utils.c
 	conversation.c
@@ -172,6 +175,7 @@ set(LIBWIRESHARK_NONGENERATED_FILES
 	exported_pdu.c
 	fifo_string_cache.c
 	file_packet_provider.c
+	field_urls.c
 	filter_expressions.c
 	aggregation_fields.c
 	follow.c
@@ -280,7 +284,7 @@ add_library(epan
 set_target_properties(epan PROPERTIES
 	COMPILE_DEFINITIONS "WS_BUILD_DLL"
 	LINK_FLAGS "${WS_LINK_FLAGS}"
-	VERSION "0.0.2" SOVERSION 0
+	VERSION "0.0.${PROJECT_PATCH_VERSION}" SOVERSION 0
 	INSTALL_RPATH "${LIBRARY_INSTALL_RPATH}"
 	# By default the name for a library with target name epan will be libepan,
 	# but Ethereal is now named Wireshark
@@ -295,54 +299,48 @@ endif()
 target_link_libraries(epan
 	PUBLIC
 		wsutil
-		${GLIB2_LIBRARIES}
+		GLib2::GLib2
 	PRIVATE
 		wiretap
 		LibXml2::LibXml2
 		${BROTLI_LIBRARIES}
 		${CARES_LIBRARIES}
-		${GCRYPT_LIBRARIES}
+		GCrypt::GCrypt
 		${GIO2_LIBRARIES}
 		${GNUTLS_LIBRARIES}
 		${KERBEROS_LIBRARIES}
 		${LUA_LIBRARIES}
-		${LZ4_LIBRARIES}
+		$<TARGET_NAME_IF_EXISTS:LZ4::LZ4>
 		${M_LIBRARIES}
 		${NGHTTP2_LIBRARIES}
 		${NGHTTP3_LIBRARIES}
 		${SMI_LIBRARIES}
 		${SNAPPY_LIBRARIES}
 		${SOCKET_LIBRARY}
-		${XXHASH_LIBRARIES}
-		${ZLIB_LIBRARIES}
-		${ZLIBNG_LIBRARIES}
-		${ZSTD_LIBRARIES}
+		$<TARGET_NAME_IF_EXISTS:XXHASH::XXHASH>
+		$<TARGET_NAME_IF_EXISTS:ZLIB::ZLIB>
+		$<TARGET_NAME_IF_EXISTS:ZLIBNG::ZLIBNG>
+		$<TARGET_NAME_IF_EXISTS:ZSTD::ZSTD>
 		$<$<BOOL:${LUA_FOUND}>:lrexlib>
 )
 
 target_include_directories(epan
 	INTERFACE
 		$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}>
-		$<INSTALL_INTERFACE:include/wireshark>
+		$<INSTALL_INTERFACE:${PROJECT_INSTALL_INCLUDEDIR}>
 )
 
 target_include_directories(epan
 	SYSTEM PRIVATE
 		${BROTLI_INCLUDE_DIRS}
 		${CARES_INCLUDE_DIRS}
-		${GCRYPT_INCLUDE_DIRS}
 		${KERBEROS_INCLUDE_DIRS}
-		${GLIB2_INCLUDE_DIRS}
 		${GNUTLS_INCLUDE_DIRS}
 		${LUA_INCLUDE_DIRS}
-		${LZ4_INCLUDE_DIRS}
 		${NGHTTP2_INCLUDE_DIRS}
 		${NGHTTP3_INCLUDE_DIRS}
 		${SMI_INCLUDE_DIRS}
 		${SNAPPY_INCLUDE_DIRS}
-		${ZLIB_INCLUDE_DIRS}
-		${ZLIBNG_INCLUDE_DIRS}
-		${ZSTD_INCLUDE_DIRS}
 	PRIVATE
 		${CMAKE_CURRENT_BINARY_DIR}
 		${CMAKE_CURRENT_SOURCE_DIR}

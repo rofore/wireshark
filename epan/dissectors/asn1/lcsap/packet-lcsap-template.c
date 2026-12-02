@@ -25,6 +25,7 @@
 
 #include "packet-ber.h"
 #include "packet-per.h"
+#include "packet-frame.h"
 #include "packet-e212.h"
 #include "packet-sccp.h"
 #include "packet-lcsap.h"
@@ -61,6 +62,17 @@ static uint32_t ProcedureCode;
 static uint32_t ProtocolIE_ID;
 static uint32_t ProtocolExtensionID;
 static uint32_t PayloadType = -1;
+
+/*
+ * PayloadType is set while one message is dissected. Reset it at the
+ * end of the frame, so that an APDU reached directly through the
+ * "lcsap.ies" table doesn't use the value of an earlier frame.
+ */
+static void
+lcsap_frame_end(void)
+{
+  PayloadType = -1;
+}
 
 /* Dissector handles */
 static dissector_handle_t lcsap_handle;
@@ -214,6 +226,7 @@ dissect_lcsap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U
   lcsap_item = proto_tree_add_item(tree, proto_lcsap, tvb, 0, -1, ENC_NA);
   lcsap_tree = proto_item_add_subtree(lcsap_item, ett_lcsap);
 
+  PayloadType = -1;
   dissect_LCS_AP_PDU_PDU(tvb, pinfo, lcsap_tree, NULL);
   return tvb_captured_length(tvb);
 }

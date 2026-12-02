@@ -272,6 +272,11 @@ void proto_reg_handoff_dcm(void);
 static bool global_dcm_export_header = true;
 static unsigned global_dcm_export_minsize = 4096;           /* Filter small objects in export */
 
+/* The maximum size for a file in Export Objects can be larger than what
+ * we'll put in a tvbuffer, but still put some kind of limit on it. The
+ * limit has to be smaller for 32-bit platforms. */
+#define DICOM_EO_MAXSIZE (MIN((uint64_t)SSIZE_MAX,UINT64_C(0x2000000000)))
+
 static bool global_dcm_seq_subtree = true;
 static bool global_dcm_tag_subtree;             /* Only useful for debugging */
 static bool global_dcm_cmd_details = true;              /* Show details in header and info column */
@@ -426,7 +431,7 @@ typedef struct _dicom_eo_t {
     const char    *hostname;
     const char    *filename;
     const char    *content_type;
-    uint32_t payload_len;
+    size_t payload_len;
     const uint8_t *payload_data;
 } dicom_eo_t;
 
@@ -558,6 +563,8 @@ typedef struct dcm_state_pdv {
 
     uint32_t packet_no;         /* Wireshark packet number, where pdv starts */
     uint32_t offset;            /* Offset in packet, where PDV header starts */
+    int64_t  key;               /* (packet_no, offset), key in the pctx->pdv_map */
+    struct dcm_state_pdv *obj_start;    /* First PDV of the DICOM object this PDV belongs to */
 
     char    *desc;              /* PDV description. wmem_file_scope() */
 
@@ -624,6 +631,7 @@ typedef struct dcm_state_pctx {
 
     uint8_t reassembly_count;
     dcm_state_pdv_t     *first_pdv,  *last_pdv;         /* List of PDV objects */
+    wmem_map_t          *pdv_map;                       /* PDV objects by (packet_no, offset) */
 
 } dcm_state_pctx_t;
 
@@ -884,6 +892,7 @@ dcm_state_pctx_new(dcm_state_assoc_t *assoc, uint8_t pctx_id)
     pctx = wmem_new0(wmem_file_scope(), dcm_state_pctx_t);
     pctx->id = pctx_id;
     pctx->syntax = DCM_UNK;
+    pctx->pdv_map = wmem_map_new(wmem_file_scope(), g_int64_hash, g_int64_equal);
 
     /* add to the end of the list list */
     if (assoc->last_pctx) {
@@ -935,14 +944,19 @@ dcm_state_pdv_new(dcm_state_pctx_t *pctx, uint32_t packet_no, uint32_t offset)
     pdv->is_last_fragment = true;       /* Continuation PDVs are more tricky */
     pdv->packet_no = packet_no;
     pdv->offset = offset;
+    pdv->key = (int64_t)(((uint64_t)packet_no << 32) | offset);
+    wmem_map_insert(pctx->pdv_map, &pdv->key, pdv);
 
     /* add to the end of the list */
     if (pctx->last_pdv) {
         pctx->last_pdv->next = pdv;
         pdv->prev = pctx->last_pdv;
+        /* The previous PDV is complete: its last fragment flag is final */
+        pdv->obj_start = pctx->last_pdv->is_last_fragment ? pdv : pctx->last_pdv->obj_start;
     }
     else {
         pctx->first_pdv = pdv;
+        pdv->obj_start = pdv;
     }
     pctx->last_pdv = pdv;
     return pdv;
@@ -954,13 +968,8 @@ dcm_state_pdv_get(dcm_state_pctx_t *pctx, uint32_t packet_no, uint32_t offset, b
 {
     /*  Find or create PDV object. Return NULL, if PDV was not found, based on packet number and offset */
 
-    dcm_state_pdv_t *pdv = pctx->first_pdv;
-
-    while (pdv) {
-        if ((pdv->packet_no == packet_no) && (pdv->offset == offset))
-            break;
-        pdv = pdv->next;
-    }
+    int64_t key = (int64_t)(((uint64_t)packet_no << 32) | offset);
+    dcm_state_pdv_t *pdv = (dcm_state_pdv_t *)wmem_map_lookup(pctx->pdv_map, &key);
 
     if (pdv == NULL && create) {
         pdv = dcm_state_pdv_new(pctx, packet_no, offset);
@@ -972,14 +981,8 @@ static dcm_state_pdv_t*
 dcm_state_pdv_get_obj_start(dcm_state_pdv_t *pdv_curr)
 {
 
-    dcm_state_pdv_t *pdv_first=pdv_curr;
-
-    /* Get First PDV of the DICOM Object */
-    while (pdv_first->prev && !pdv_first->prev->is_last_fragment) {
-        pdv_first = pdv_first->prev;
-    }
-
-    return pdv_first;
+    /* First PDV of the DICOM Object, recorded when the PDV was created */
+    return pdv_curr->obj_start;
 }
 
 static const value_string dcm_cmd_vals[] = {
@@ -1282,7 +1285,7 @@ Supports both modes:
   and process_reassembled_data(). In this case all data will be in the last
   PDV, and all its predecessors will have zero data.
 
-- DICOM PDVs are keep separate. Every PDV contains data.
+- DICOM PDVs are kept separate. Every PDV contains data.
 */
 static void
 dcm_export_create_object(packet_info *pinfo, dcm_state_assoc_t *assoc, dcm_state_pdv_t *pdv)
@@ -1297,7 +1300,7 @@ dcm_export_create_object(packet_info *pinfo, dcm_state_assoc_t *assoc, dcm_state
     uint8_t    *pdv_combined = NULL;
     uint8_t    *pdv_combined_curr = NULL;
     uint8_t    *dcm_header = NULL;
-    uint32_t    pdv_combined_len = 0;
+    size_t      pdv_combined_len = 0;
     uint32_t    dcm_header_len = 0;
     uint16_t    cnt_same_pkt = 1;
     char       *filename;
@@ -1313,7 +1316,11 @@ dcm_export_create_object(packet_info *pinfo, dcm_state_assoc_t *assoc, dcm_state
 
     while (pdv_curr->prev && !pdv_curr->prev->is_last_fragment) {
         pdv_curr = pdv_curr->prev;
-        pdv_combined_len += pdv_curr->data_len;
+        if (ckd_add(&pdv_combined_len, pdv_combined_len, pdv_curr->data_len) ||
+                pdv_combined_len > DICOM_EO_MAXSIZE) {
+            pdv_combined_len = DICOM_EO_MAXSIZE;
+            // We can't break here because we want to rewind to the beginning
+        }
     }
 
     /* Count number of PDVs with the same Packet Number */
@@ -1372,28 +1379,58 @@ dcm_export_create_object(packet_info *pinfo, dcm_state_assoc_t *assoc, dcm_state
         }
     }
 
+    if (ckd_add(&pdv_combined_len, pdv_combined_len, dcm_header_len) ||
+            pdv_combined_len > DICOM_EO_MAXSIZE) {
+        pdv_combined_len = DICOM_EO_MAXSIZE;
+    }
 
-    if (dcm_header_len + pdv_combined_len >= global_dcm_export_minsize) {
+    if (pdv_combined_len >= global_dcm_export_minsize) {
         /* Allocate the final size */
 
-        pdv_combined = (uint8_t *)wmem_alloc0(pinfo->pool, dcm_header_len + pdv_combined_len);
+        pdv_combined = (uint8_t *)wmem_alloc0(pinfo->pool, pdv_combined_len);
 
         pdv_combined_curr = pdv_combined;
+        size_t curr_len = 0, next_len;
 
         if (dcm_header_len != 0) {  /* Will be 0 when global_dcm_export_header is false */
             memmove(pdv_combined, dcm_header, dcm_header_len);
             pdv_combined_curr += dcm_header_len;
+            curr_len += dcm_header_len;
         }
 
         /* Copy PDV per PDV to target buffer */
-        while (!pdv_curr->is_last_fragment) {
-            memmove(pdv_combined_curr, pdv_curr->data, pdv_curr->data_len);         /* this is a copy not move */
-            pdv_combined_curr += pdv_curr->data_len;
+        while (curr_len < pdv_combined_len && !pdv_curr->is_last_fragment) {
+            if (pdv_curr->data) {
+                // In C2y memmove(..., NULL, 0) will no longer be UB
+                size_t to_copy = pdv_curr->data_len;
+                if (ckd_add(&next_len, curr_len, to_copy) ||
+                        next_len > pdv_combined_len) {
+                    to_copy = pdv_combined_len - curr_len;
+                    next_len = pdv_combined_len;
+                }
+                memmove(pdv_combined_curr, pdv_curr->data, to_copy);
+                pdv_combined_curr += to_copy;
+                curr_len = next_len;
+                DISSECTOR_ASSERT(curr_len <= pdv_combined_len);
+            }
             pdv_curr = pdv_curr->next;
         }
 
-        /* Last packet */
-        memmove(pdv_combined_curr, pdv->data, pdv->data_len);       /* this is a copy not a move */
+        /* Last packet.
+         *
+         * In the ordinary case, pdv_combined_len equals
+         *   sum(prev PDV data_len) + pdv->data_len + dcm_header_len
+         * so pdv_combined_len - curr_len == pdv->data_len and the MIN
+         * below is a no-op.
+         *
+         * The MIN matters only when the initial summation was clamped
+         * to DICOM_EO_MAXSIZE (or ckd_add overflowed), in which case
+         * the pre-loop above may have already filled the allocated
+         * buffer and pdv_combined_len - curr_len can be as small as 0.
+         */
+        DISSECTOR_ASSERT(curr_len <= pdv_combined_len);
+        memmove(pdv_combined_curr, pdv->data,
+                MIN(pdv->data_len, pdv_combined_len - curr_len));
 
         /* Add to list */
         /* The tap will copy the values and free the copies; this only
@@ -1403,7 +1440,7 @@ dcm_export_create_object(packet_info *pinfo, dcm_state_assoc_t *assoc, dcm_state
         eo_info->filename = filename;
         eo_info->content_type = pdv->desc;
 
-        eo_info->payload_len  = dcm_header_len + pdv_combined_len;
+        eo_info->payload_len  = pdv_combined_len;
         eo_info->payload_data = pdv_combined;
 
         tap_queue_packet(dicom_eo_tap, pinfo, eo_info);
@@ -1461,6 +1498,9 @@ dissect_dcm_assoc_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, ui
     uint8_t abort_source;
     uint8_t abort_reason;
 
+    /* The items end pdu_len octets after the start of the PDU body */
+    uint32_t pdu_body_start = offset;
+
     assoc_header_ptree = proto_tree_add_subtree(tree, tvb, offset, pdu_len, ett_assoc_header, &assoc_header_pitem, "Association Header");
 
     switch (pdu_type) {
@@ -1499,7 +1539,7 @@ dissect_dcm_assoc_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, ui
         buf_desc = wmem_strdup_printf(pinfo->pool, "A-ASSOCIATE request %s --> %s",
             assoc->ae_calling, assoc->ae_called);
 
-        offset = dissect_dcm_assoc_detail(tvb, pinfo, assoc_header_ptree, assoc, offset, pdu_len-offset);
+        offset = dissect_dcm_assoc_detail(tvb, pinfo, assoc_header_ptree, assoc, offset, pdu_body_start + pdu_len - offset);
 
         break;
     case 2:                                     /* Association Accept */
@@ -1522,7 +1562,7 @@ dissect_dcm_assoc_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, ui
         buf_desc = wmem_strdup_printf(pinfo->pool, "A-ASSOCIATE accept  %s <-- %s",
             assoc->ae_calling_resp, assoc->ae_called_resp);
 
-        offset = dissect_dcm_assoc_detail(tvb, pinfo, assoc_header_ptree, assoc, offset, pdu_len-offset);
+        offset = dissect_dcm_assoc_detail(tvb, pinfo, assoc_header_ptree, assoc, offset, pdu_body_start + pdu_len - offset);
 
         break;
     case 3:                                     /* Association Reject */
@@ -1719,7 +1759,7 @@ dissect_dcm_assoc_item(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint
 
     case DCM_ITEM_VALUE_TYPE_UINT32:
         item_number = tvb_get_ntohl(tvb, offset+4);
-        *item_value = (char *)wmem_strdup_printf(wmem_file_scope(), "%d", item_number);
+        *item_value = (char *)wmem_strdup_printf(pinfo->pool, "%d", item_number);
 
         proto_item_append_text(assoc_item_pitem, "%s", *item_value);
         proto_tree_add_item(assoc_item_ptree, *hf_value, tvb, offset+4, 4, ENC_BIG_ENDIAN);
@@ -2387,7 +2427,7 @@ dissect_dcm_pdv_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     dcm_state_pdv_t     *pdv_first_data = NULL;
 
     const char *desc_flag = NULL;      /* Flag Description in tree */
-    char *desc_header = NULL;          /* Used for PDV description */
+    char *desc_header = NULL;          /* Used for PDV description. pinfo->pool, copied on the first pass */
 
     uint8_t flags = 0, o_flags = 0;
     uint8_t pctx_id = 0;
@@ -2469,7 +2509,7 @@ dissect_dcm_pdv_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
             desc_flag = "Command, More Fragments (Warning: Invalid)";
         else
             desc_flag = "Command, More Fragments";
-        desc_header = wmem_strdup(wmem_file_scope(), "Command");        /* Will be overwritten with real command tag */
+        desc_header = wmem_strdup(pinfo->pool, "Command");        /* Will be overwritten with real command tag */
 
         (*pdv)->is_flagvalid = true;
         (*pdv)->is_command = true;
@@ -2482,7 +2522,7 @@ dissect_dcm_pdv_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
             desc_flag = "Command, Last Fragment (Warning: Invalid)";
         else
             desc_flag = "Command, Last Fragment";
-        desc_header = wmem_strdup(wmem_file_scope(), "Command");
+        desc_header = wmem_strdup(pinfo->pool, "Command");
 
         (*pdv)->is_flagvalid = true;
         (*pdv)->is_command = true;
@@ -2492,7 +2532,7 @@ dissect_dcm_pdv_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 
     default:
         desc_flag = "Invalid Flags";
-        desc_header = wmem_strdup(wmem_file_scope(), desc_flag);
+        desc_header = wmem_strdup(pinfo->pool, desc_flag);
 
         (*pdv)->is_flagvalid = false;
         (*pdv)->is_command = false;
@@ -2519,24 +2559,27 @@ dissect_dcm_pdv_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
             if (pctx->abss_desc && g_str_has_suffix(pctx->abss_desc, "Storage")) {
                 /* Should be done far more intelligent, e.g. does not catch the (Retired) ones */
                 if (flags == 0) {
-                    desc_header = wmem_strdup_printf(wmem_file_scope(), "%s Fragment", pctx->abss_desc);
+                    desc_header = wmem_strdup_printf(pinfo->pool, "%s Fragment", pctx->abss_desc);
                 }
                 else {
-                    desc_header = wmem_strdup(wmem_file_scope(), pctx->abss_desc);
+                    desc_header = wmem_strdup(pinfo->pool, pctx->abss_desc);
                 }
                 (*pdv)->is_storage = true;
             }
             else {
                 /* Use previous command and append DATA*/
-                desc_header = wmem_strdup_printf(wmem_file_scope(), "%s-DATA", pdv_first_data->prev->desc);
+                desc_header = wmem_strdup_printf(pinfo->pool, "%s-DATA", pdv_first_data->prev->desc);
             }
         }
         else {
-            desc_header = wmem_strdup(wmem_file_scope(), "DATA");
+            desc_header = wmem_strdup(pinfo->pool, "DATA");
         }
     }
 
-    (*pdv)->desc = desc_header;
+    if (!PINFO_FD_VISITED(pinfo)) {
+        /* Keep the description for the later passes; do not allocate again */
+        (*pdv)->desc = wmem_strdup(wmem_file_scope(), desc_header);
+    }
 
     pdv_flags_pitem = proto_tree_add_uint_format(tree, hf_dcm_pdv_flags, tvb, offset, 1,
         flags, "Flags: 0x%02x (%s)", o_flags, desc_flag);
@@ -2600,7 +2643,9 @@ dissect_dcm_tag_value(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, dcm_s
 
         if (grp == 0x0000 && elm == 0x0902) {
             /* The error comment */
-            pdv->comment = g_strstrip(wmem_strdup(wmem_file_scope(), vals));
+            if (pdv->comment == NULL) {
+                pdv->comment = g_strstrip(wmem_strdup(wmem_file_scope(), vals));
+            }
         }
 
         if ((strncmp(vr, "UI", 2) == 0)) {
@@ -2689,7 +2734,7 @@ dissect_dcm_tag_value(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, dcm_s
 
         uint16_t at_grp;
         uint16_t at_elm;
-        char *at_value = "";
+        wmem_strbuf_t *at_value = wmem_strbuf_create(pinfo->pool);
 
         /* In on capture the reported length for this tag was 2 bytes. And since vl_max is unsigned long, -3 caused it to be 2^32-1
            So make it at least one loop so set it to at least 4.
@@ -2706,11 +2751,11 @@ dissect_dcm_tag_value(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, dcm_s
             proto_tree_add_uint_format_value(tree, hf_dcm_tag_value_32u, tvb, offset + i*vm_item_len, vm_item_len,
                 ((unsigned)at_grp << 16) | at_elm, "%04x,%04x", at_grp, at_elm);
 
-            at_value = wmem_strdup_printf(pinfo->pool,"%s(%04x,%04x)", at_value, at_grp, at_elm);
+            wmem_strbuf_append_printf(at_value, "(%04x,%04x)", at_grp, at_elm);
 
             i++;
         }
-        *tag_value = at_value;
+        *tag_value = wmem_strbuf_finalize(at_value);
     }
     else if (strncmp(vr, "FL", 2) == 0)  {      /* Single Float. Can be VM > 1, but not yet supported */
 
@@ -2755,7 +2800,9 @@ dissect_dcm_tag_value(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, dcm_s
 
         if (grp == 0x0000 && elm == 0x0100) {
             /* This is a command */
-            pdv->command = wmem_strdup(wmem_file_scope(), val_to_str_const(val16, dcm_cmd_vals, " "));
+            if (pdv->command == NULL) {
+                pdv->command = wmem_strdup(wmem_file_scope(), val_to_str_const(val16, dcm_cmd_vals, " "));
+            }
             *tag_value = pdv->command;
         }
         else if (grp == 0x0000 && elm == 0x0900) {
@@ -2773,7 +2820,9 @@ dissect_dcm_tag_value(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, dcm_s
                 pdv->is_warning = true;
             }
 
-            pdv->status = wmem_strdup(wmem_file_scope(), status_message);
+            if (pdv->status == NULL) {
+                pdv->status = wmem_strdup(wmem_file_scope(), status_message);
+            }
 
         }
         else {
@@ -3319,15 +3368,19 @@ dissect_dcm_tag(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
         */
 
         /* Store SOP Class and Instance UID in first PDV of this object */
+        /* The displayed value of a known UID has its name after it;
+           the exported file wants the UID alone. */
         if (grp == 0x0008 && elm == 0x0016) {
-            dcm_state_pdv_get_obj_start(pdv)->sop_class_uid = wmem_strdup(wmem_file_scope(), tag_value);
+            dcm_state_pdv_get_obj_start(pdv)->sop_class_uid = tag_value ? wmem_strndup(wmem_file_scope(), tag_value, strcspn(tag_value, " ")) : NULL;
         }
         else if (grp == 0x0008 && elm == 0x0018) {
-            dcm_state_pdv_get_obj_start(pdv)->sop_instance_uid = wmem_strdup(wmem_file_scope(), tag_value);
+            dcm_state_pdv_get_obj_start(pdv)->sop_instance_uid = tag_value ? wmem_strndup(wmem_file_scope(), tag_value, strcspn(tag_value, " ")) : NULL;
         }
         else if (grp == 0x0000 && elm == 0x0100) {
             /* This is the command tag -> overwrite existing PDV description */
-            pdv->desc = wmem_strdup(wmem_file_scope(), tag_value);
+            if (!PINFO_FD_VISITED(pinfo)) {
+                pdv->desc = wmem_strdup(wmem_file_scope(), tag_value);
+            }
         }
     }
 
@@ -3447,6 +3500,11 @@ dissect_dcm_pdv_body(
     uint32_t endpos = 0;
 
     endpos = offset + pdv_body_len;
+
+    /* The PDV state is kept for every pass: clear what the end of the
+       last pass left, or a header fragment changes this decoding. */
+    pdv->open_tag.is_header_fragmented = false;
+    pdv->open_tag.len_decoded = 0;
 
     if (pdv->is_command || tree || have_tap_listener(dicom_eo_tap)) {
         /* Performance optimization starts here. Don't put any COL_INFO related stuff in here */
@@ -3606,15 +3664,21 @@ dissect_dcm_pdv_fragmented(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
             /* Will return a complete buffer, once last fragment is hit.
                The description is not used in packet-dcm. COL_INFO is set specifically in dissect_dcm_pdu()
             */
-            combined_tvb = process_reassembled_data(
-                tvb,
-                offset,
-                pinfo,
-                "Reassembled PDV",
-                head,
-                &dcm_pdv_fragment_items,
-                NULL,
-                tree);
+            /* On later passes the reassembled data is also returned for
+               the earlier fragments in the frame of the last one: decode
+               it only at the last fragment. */
+            combined_tvb = NULL;
+            if (pdv->is_last_fragment) {
+                combined_tvb = process_reassembled_data(
+                    tvb,
+                    offset,
+                    pinfo,
+                    "Reassembled PDV",
+                    head,
+                    &dcm_pdv_fragment_items,
+                    NULL,
+                    tree);
+            }
 
             if (combined_tvb == NULL) {
                 /* Just show this as a fragment */
@@ -3640,8 +3704,10 @@ dissect_dcm_pdv_fragmented(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
                 offset += pdv_body_len;
             }
             else {
-                /* Decode reassembled data. This needs to be += */
-                offset += dissect_dcm_pdv_body(combined_tvb, pinfo, tree, assoc, pdv, 0, tvb_captured_length(combined_tvb), pdv_description);
+                /* Decode reassembled data, then go on after this
+                   fragment, not after the length of the whole PDV. */
+                dissect_dcm_pdv_body(combined_tvb, pinfo, tree, assoc, pdv, 0, tvb_captured_length(combined_tvb), pdv_description);
+                offset += pdv_body_len;
             }
         }
     }
@@ -3678,10 +3744,8 @@ dissect_dcm_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     proto_tree *pdv_ptree;      /* Tree for item details */
     proto_item *pdv_pitem, *pdvlen_item;
 
-    char   *buf_desc = NULL;            /* PDU description */
+    wmem_strbuf_t *buf_desc = NULL;    /* PDU description */
     char   *pdv_description = NULL;
-
-    bool first_pdv = true;
 
     uint32_t endpos = 0;
     uint32_t pdv_len = 0;
@@ -3698,7 +3762,8 @@ dissect_dcm_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
         pdvlen_item = proto_tree_add_item(pdv_ptree, hf_dcm_pdv_len, tvb, offset, 4, ENC_BIG_ENDIAN);
         offset += 4;
 
-        if ((pdv_len + 4 > pdu_len)  || (pdv_len + 4 < pdv_len)) {
+        /* The PDV must fit in what is left of the PDU */
+        if (offset > endpos || pdv_len > endpos - offset) {
             expert_add_info_format(pinfo, pdvlen_item, &ei_dcm_pdv_len, "Invalid PDV length (too large)");
             return endpos;
         }
@@ -3715,20 +3780,19 @@ dissect_dcm_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 
         /* The following doesn't seem to work anymore */
         if (pdv_description) {
-            if (first_pdv) {
-                buf_desc = wmem_strdup(pinfo->pool, pdv_description);
+            if (buf_desc == NULL) {
+                buf_desc = wmem_strbuf_new(pinfo->pool, pdv_description);
             }
             else {
-                buf_desc = wmem_strdup_printf(pinfo->pool, "%s, %s", buf_desc, pdv_description);
+                wmem_strbuf_append_printf(buf_desc, ", %s", pdv_description);
             }
+            proto_item_append_text(pdv_pitem, ", %s", pdv_description);
         }
-
-        proto_item_append_text(pdv_pitem, ", %s", pdv_description);
-        first_pdv=false;
 
     }
 
-    *pdu_data_description = buf_desc;
+    /* wmem_strbuf_finalize returns NULL on NULL input. */
+    *pdu_data_description = wmem_strbuf_finalize(buf_desc);
 
     return offset;
 }
@@ -3868,14 +3932,16 @@ dissect_dcm_main(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bool is_po
     while (pdu_start < tlen) {
         uint32_t old_pdu_start;
 
-        if ((pdu_len+6) > (tlen-offset)) {
+        /* The next PDU starts at pdu_start, which is not where the
+           decoding of the previous one stopped for every PDU type. */
+        if ((pdu_len+6) > (tlen-pdu_start)) {
 
             /*  PDU is larger than the remaining packet (buffer), therefore request whole PDU
                 The next time this function is called, tlen will be equal to pdu_len
             */
 
-            pinfo->desegment_offset = offset;
-            pinfo->desegment_len = (pdu_len+6) - (tlen-offset);
+            pinfo->desegment_offset = pdu_start;
+            pinfo->desegment_len = (pdu_len+6) - (tlen-pdu_start);
             return tvb_captured_length(tvb);
         }
 
@@ -3890,7 +3956,7 @@ dissect_dcm_main(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bool is_po
             break;
         }
 
-        if (pdu_start < tlen - 6) {
+        if (pdu_start <= tlen - 6) {
             /* we got at least 6 bytes of the next PDU still in the buffer */
              pdu_len = tvb_get_ntohl(tvb, pdu_start+2);
         }

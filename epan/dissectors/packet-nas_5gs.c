@@ -9,7 +9,7 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * References: 3GPP TS 24.501 19.7.0
+ * References: 3GPP TS 24.501 19.8.0
  */
 
 #include "config.h"
@@ -24,6 +24,7 @@
 #include <epan/tfs.h>
 #include <epan/unit_strings.h>
 #include <epan/iana-info.h>
+#include <epan/addr_resolv.h>
 
 #include <wsutil/array.h>
 #include <wsutil/pow2.h>
@@ -362,6 +363,7 @@ static int hf_nas_5gs_mint_eps_b5;
 static int hf_nas_5gs_ef5l_b6;
 static int hf_nas_5gs_lwd_b7;
 static int hf_nas_5gs_nonsatlsp_b0;
+static int hf_nas_5gs_lcscdl_b3;
 static int hf_nas_5gs_mm_type_id;
 static int hf_nas_5gs_mm_odd_even;
 static int hf_nas_5gs_mm_length;
@@ -812,6 +814,7 @@ static int hf_nas_5gs_nw_feat_sup_mlcsup;
 static int hf_nas_5gs_nw_feat_sup_ef5l;
 
 static int hf_nas_5gs_tac;
+static int hf_nas_5gs_tac_name;
 
 static int hf_nas_5gs_mm_tal_t_li;
 static int hf_nas_5gs_mm_tal_num_e;
@@ -1142,6 +1145,8 @@ static int hf_nas_5gs_home_epdg_id_cont_len;
 static int hf_nas_5gs_home_epdg_fqdn;
 
 static expert_field ei_nas_5gs_extraneous_data;
+static expert_field ei_nas_5gs_invalid_len;
+static expert_field ei_nas_5gs_msg_cont_nesting;
 static expert_field ei_nas_5gs_unknown_pd;
 static expert_field ei_nas_5gs_mm_unknown_msg_type;
 static expert_field ei_nas_5gs_sm_unknown_msg_type;
@@ -1443,7 +1448,7 @@ de_nas_5gs_mm_5gmm_cap(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_,
         &hf_nas_5gs_spare_b6,
         &hf_nas_5gs_spare_b5,
         &hf_nas_5gs_spare_b4,
-        &hf_nas_5gs_spare_b3,
+        &hf_nas_5gs_lcscdl_b3,
         &hf_nas_5gs_spare_b2,
         &hf_nas_5gs_spare_b1,
         &hf_nas_5gs_nonsatlsp_b0,
@@ -1731,6 +1736,7 @@ de_nas_5gs_mm_5gs_mobile_id(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo,
         supi_fmt = (oct & 0x70) >> 4;
         if (supi_fmt == 0) {
             /* IMSI */
+            uint32_t mcc_mnc_offset = offset;
 
             /* MCC digit 2    MCC digit 1
              * MNC digit 3    MCC digit 3
@@ -1750,8 +1756,16 @@ de_nas_5gs_mm_5gs_mobile_id(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo,
             offset += 1;
             /* Scheme output octet 12-x */
             if (scheme_id == 0) {
+                const char *msin;
+
                 new_tvb = tvb_new_subset_length(tvb, offset, len - 8);
-                proto_tree_add_item(tree, hf_nas_5gs_mm_suci_msin, new_tvb, 0, -1, ENC_BCD_DIGITS_0_9|ENC_LITTLE_ENDIAN);
+                proto_tree_add_item_ret_string(tree, hf_nas_5gs_mm_suci_msin, new_tvb, 0, -1, ENC_BCD_DIGITS_0_9|ENC_LITTLE_ENDIAN,
+                                               pinfo->pool, (const uint8_t **)&msin);
+                /* The null scheme sends the MSIN in clear, so the SUCI carries the IMSI */
+                if (msin[0] != '\0') {
+                    add_assoc_imsi_item(tvb, pinfo, tree,
+                                        wmem_strdup_printf(pinfo->pool, "%s%s", e212_get_mcc_mnc_digits(tvb, pinfo->pool, mcc_mnc_offset), msin));
+                }
             } else {
                 proto_item *pi = proto_tree_add_item(tree, hf_nas_5gs_mm_scheme_output, tvb, offset, len - 8, ENC_NA);
                 if ((scheme_id == 1 && len >= 49) || (scheme_id == 2 && len >= 50)) {
@@ -2055,6 +2069,21 @@ de_nas_5gs_mm_5gs_reg_type(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _
     return 1;
 }
 
+static void
+nas_5gs_add_tac_name(proto_tree *tree, tvbuff_t *tvb, uint32_t offset, uint32_t tac)
+{
+    const char *tac_name_str;
+    proto_item *item;
+
+    if (!gbl_resolv_flags.tac_name || !tac)
+        return;
+    tac_name_str = tac_name_lookup(tac);
+    if (tac_name_str == NULL)
+        return;
+    item = proto_tree_add_string(tree, hf_nas_5gs_tac_name, tvb, offset, 3, tac_name_str);
+    proto_item_set_generated(item);
+}
+
 /*
  * 9.11.3.8     5GS tracking area identity
  */
@@ -2067,12 +2096,13 @@ de_nas_5gs_mm_5gs_ta_id(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo,
     /* MNC digit 3    MCC digit 3 Octet 3*/
     /* MNC digit 2    MNC digit 1 Octet 4*/
     /* TAC Octet 5 - 7 */
-    uint32_t curr_offset;
+    uint32_t curr_offset, tac;
 
     curr_offset = offset;
 
     curr_offset = dissect_e212_mcc_mnc(tvb, pinfo, tree, curr_offset, E212_5GSTAI, true);
-    proto_tree_add_item(tree, hf_nas_5gs_tac, tvb, curr_offset, 3, ENC_BIG_ENDIAN);
+    proto_tree_add_item_ret_uint(tree, hf_nas_5gs_tac, tvb, curr_offset, 3, ENC_BIG_ENDIAN, &tac);
+    nas_5gs_add_tac_name(tree, tvb, curr_offset, tac);
     curr_offset += 3;
 
     return curr_offset - offset;
@@ -2124,6 +2154,7 @@ de_nas_5gs_mm_5gs_ta_id_list(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo
     unsigned num_par_tal = 1;
     uint32_t curr_offset = offset;
     uint32_t start_offset;
+    uint32_t tac;
     uint8_t tal_head, tal_t_li, tal_num_e;
 
     /*Partial tracking area list*/
@@ -2145,7 +2176,8 @@ de_nas_5gs_mm_5gs_ta_id_list(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo
             dissect_e212_mcc_mnc(tvb, pinfo, sub_tree, curr_offset, E212_5GSTAI, true);
             curr_offset += 3;
             while (tal_num_e > 0) {
-                proto_tree_add_item(sub_tree, hf_nas_5gs_tac, tvb, curr_offset, 3, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(sub_tree, hf_nas_5gs_tac, tvb, curr_offset, 3, ENC_BIG_ENDIAN, &tac);
+                nas_5gs_add_tac_name(sub_tree, tvb, curr_offset, tac);
                 curr_offset += 3;
                 tal_num_e--;
             }
@@ -2158,7 +2190,8 @@ de_nas_5gs_mm_5gs_ta_id_list(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo
             curr_offset += 3;
 
             /*octet 5  TAC 1*/
-            proto_tree_add_item(sub_tree, hf_nas_5gs_tac, tvb, curr_offset, 3, ENC_BIG_ENDIAN);
+            proto_tree_add_item_ret_uint(sub_tree, hf_nas_5gs_tac, tvb, curr_offset, 3, ENC_BIG_ENDIAN, &tac);
+            nas_5gs_add_tac_name(sub_tree, tvb, curr_offset, tac);
             curr_offset+=3;
             break;
         case 2:
@@ -2170,7 +2203,8 @@ de_nas_5gs_mm_5gs_ta_id_list(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo
                 curr_offset += 3;
 
                 /*octet 5  TAC 1*/
-                proto_tree_add_item(sub_tree, hf_nas_5gs_tac, tvb, curr_offset, 3, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(sub_tree, hf_nas_5gs_tac, tvb, curr_offset, 3, ENC_BIG_ENDIAN, &tac);
+                nas_5gs_add_tac_name(sub_tree, tvb, curr_offset, tac);
                 curr_offset += 3;
 
                 tal_num_e--;
@@ -2411,7 +2445,7 @@ dissect_nas_5gs_mm_cag_information_list(tvbuff_t* tvb, proto_tree* tree, packet_
     proto_item *item;
     unsigned num_entry = 1;
     uint32_t curr_offset = offset;
-    uint32_t start_offset, entry_len;
+    uint32_t start_offset, entry_len, cag_id_offset;
     bool caili, lci;
 
     while ((curr_offset - offset) < len) {
@@ -2436,10 +2470,13 @@ dissect_nas_5gs_mm_cag_information_list(tvbuff_t* tvb, proto_tree* tree, packet_
         proto_tree_add_item(sub_tree, hf_nas_5gs_mm_cag_info_entry_cag_only, tvb, curr_offset, 1, ENC_BIG_ENDIAN);
         curr_offset++;
         if (lci) {
+            cag_id_offset = curr_offset;
             proto_tree_add_item_ret_uint(sub_tree, hf_nas_5gs_mm_cag_info_entry_cag_without_add_info_list_len, tvb, curr_offset, 2, ENC_BIG_ENDIAN, &entry_len);
             curr_offset += 2;
+        } else {
+            cag_id_offset = start_offset;
         }
-        while ((curr_offset - start_offset) < entry_len) {
+        while ((curr_offset - cag_id_offset) < entry_len) {
             proto_tree_add_item(sub_tree, hf_nas_5gs_mm_cag_info_entry_cag_id, tvb, curr_offset, 4, ENC_BIG_ENDIAN);
             curr_offset += 4;
         }
@@ -2578,7 +2615,7 @@ de_nas_5gs_mm_ciot_small_data_cont(tvbuff_t* tvb, proto_tree* tree, packet_info*
         proto_tree_add_item(tree, hf_nas_5gs_mm_ciot_small_data_cont_pdu_session_id,
                             tvb, curr_offset, 1, ENC_BIG_ENDIAN);
         curr_offset++;
-        nas_5gs_decode_user_data_cont(tvb, tree, pinfo, curr_offset, len - curr_offset,
+        nas_5gs_decode_user_data_cont(tvb, tree, pinfo, curr_offset, len - (curr_offset - offset),
                                       hf_nas_5gs_mm_ciot_small_data_cont_data_contents);
         break;
     case 1:
@@ -2586,10 +2623,10 @@ de_nas_5gs_mm_ciot_small_data_cont(tvbuff_t* tvb, proto_tree* tree, packet_info*
                                  (curr_offset << 3) + 3, 5, ENC_BIG_ENDIAN);
         curr_offset++;
         item = proto_tree_add_item(tree, hf_nas_5gs_mm_ciot_small_data_cont_data_contents,
-                                   tvb, curr_offset, len - curr_offset, ENC_NA);
+                                   tvb, curr_offset, len - (curr_offset - offset), ENC_NA);
         if (gsm_a_dtap_handle) {
             sub_tree = proto_item_add_subtree(item, ett_nas_5gs_ciot_small_data_cont_data_contents);
-            call_dissector(gsm_a_dtap_handle, tvb_new_subset_length(tvb, curr_offset, curr_offset - len), pinfo, sub_tree);
+            call_dissector(gsm_a_dtap_handle, tvb_new_subset_length(tvb, curr_offset, len - (curr_offset - offset)), pinfo, sub_tree);
         }
         break;
     case 2:
@@ -2607,7 +2644,7 @@ de_nas_5gs_mm_ciot_small_data_cont(tvbuff_t* tvb, proto_tree* tree, packet_info*
             curr_offset += add_info_len;
         }
         proto_tree_add_item(tree, hf_nas_5gs_mm_ciot_small_data_cont_data_contents,
-                            tvb, curr_offset, len - curr_offset, ENC_NA);
+                            tvb, curr_offset, len - (curr_offset - offset), ENC_NA);
         break;
     default:
         proto_tree_add_expert(tree, pinfo, &ei_nas_5gs_unknown_value, tvb, curr_offset, len);
@@ -2785,14 +2822,14 @@ de_nas_5gs_mm_ciphering_key_data(tvbuff_t* tvb, proto_tree* tree, packet_info* p
         curr_offset += 2;
         proto_tree_add_item(sub_tree, hf_nas_5gs_mm_ciph_key_data_ciphering_key, tvb, curr_offset, 16, ENC_NA);
         curr_offset += 16;
-        proto_tree_add_bits_item(sub_tree, hf_nas_5gs_spare_bits, tvb, offset<<3, 3, ENC_BIG_ENDIAN);
+        proto_tree_add_bits_item(sub_tree, hf_nas_5gs_spare_bits, tvb, curr_offset<<3, 3, ENC_BIG_ENDIAN);
         proto_tree_add_item_ret_uint(sub_tree, hf_nas_5gs_mm_ciph_key_data_c0_len, tvb, curr_offset, 1, ENC_BIG_ENDIAN, &c0_len);
         curr_offset++;
         if (c0_len) {
             proto_tree_add_item(sub_tree, hf_nas_5gs_mm_ciph_key_data_c0, tvb, curr_offset, c0_len, ENC_NA);
             curr_offset += c0_len;
         }
-        proto_tree_add_bits_item(sub_tree, hf_nas_5gs_spare_bits, tvb, offset<<3, 4, ENC_BIG_ENDIAN);
+        proto_tree_add_bits_item(sub_tree, hf_nas_5gs_spare_bits, tvb, curr_offset<<3, 4, ENC_BIG_ENDIAN);
         proto_tree_add_item_ret_uint(sub_tree, hf_nas_5gs_mm_ciph_key_data_eutra_pos_sib_len, tvb, curr_offset, 1, ENC_BIG_ENDIAN, &pos_sib_len);
         curr_offset++;
         if (pos_sib_len > 0) {
@@ -2809,7 +2846,7 @@ de_nas_5gs_mm_ciphering_key_data(tvbuff_t* tvb, proto_tree* tree, packet_info* p
                 proto_tree_add_bitmask_list(sub_tree, tvb, curr_offset + 5, 1, eutra_flags6, ENC_NA);
             curr_offset += pos_sib_len;
         }
-        proto_tree_add_bits_item(sub_tree, hf_nas_5gs_spare_bits, tvb, offset<<3, 4, ENC_BIG_ENDIAN);
+        proto_tree_add_bits_item(sub_tree, hf_nas_5gs_spare_bits, tvb, curr_offset<<3, 4, ENC_BIG_ENDIAN);
         proto_tree_add_item_ret_uint(sub_tree, hf_nas_5gs_mm_ciph_key_data_nr_pos_sib_len, tvb, curr_offset, 1, ENC_BIG_ENDIAN, &pos_sib_len);
         curr_offset++;
         if (pos_sib_len > 0) {
@@ -3185,10 +3222,13 @@ de_nas_5gs_mm_nas_key_set_id_h1(tvbuff_t* tvb, proto_tree* tree, packet_info* pi
 }
 
 
+#define NAS_5GS_MAX_MSG_CONT_NESTING 4
+
 /*
  *   9.11.3.33    NAS message container
  */
 static uint16_t
+// NOLINTNEXTLINE(misc-no-recursion)
 de_nas_5gs_mm_nas_msg_cont(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo,
     uint32_t offset, unsigned len,
     char *add_string _U_, int string_len _U_)
@@ -3198,7 +3238,22 @@ de_nas_5gs_mm_nas_msg_cont(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo,
     struct nas5gs_private_data *nas5gs_data = nas5gs_get_private_data(pinfo);
 
     if (nas5gs_data->sec_hdr_type == NAS_5GS_PLAIN_NAS_MSG || g_nas_5gs_null_decipher) {
-        dissect_nas_5gs(tvb_new_subset_length(tvb, offset, len), pinfo, tree, NULL);
+        /* A message container can hold another message container: bound the nesting */
+        unsigned nesting = p_get_proto_depth(pinfo, proto_nas_5gs);
+        if (nesting >= NAS_5GS_MAX_MSG_CONT_NESTING) {
+            proto_tree_add_expert(tree, pinfo, &ei_nas_5gs_msg_cont_nesting, tvb, offset, len);
+            return len;
+        }
+        p_set_proto_depth(pinfo, proto_nas_5gs, nesting + 1);
+        increment_dissection_depth(pinfo);
+        TRY {
+            dissect_nas_5gs(tvb_new_subset_length(tvb, offset, len), pinfo, tree, NULL);
+        }
+        FINALLY {
+            decrement_dissection_depth(pinfo);
+            p_set_proto_depth(pinfo, proto_nas_5gs, nesting);
+        }
+        ENDTRY;
     } else {
         proto_tree_add_item(tree, hf_nas_5gs_ciphered_msg, tvb, offset, len, ENC_NA);
     }
@@ -3644,12 +3699,23 @@ de_nas_5gs_mm_pld_cont(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo,
                     }
                     curr_offset += opt_ie_len;
                 }
-                type_backup = nas5gs_data->payload_container_type;
-                nas5gs_data->payload_container_type = payload_type;
-                /* N.B. this recursive call can overwrite nas5gs_data->payload_container_type */
-                de_nas_5gs_mm_pld_cont(tvb, subtree, pinfo, curr_offset, payload_len - (curr_offset - entry_offset), NULL, 0);
+                if (curr_offset - entry_offset > payload_len) {
+                    proto_tree_add_expert(subtree, pinfo, &ei_nas_5gs_invalid_len, tvb, entry_offset, payload_len);
+                    break;
+                }
+                if (payload_type == 15) {
+                    /* Multiple payloads cannot be nested */
+                    proto_tree_add_expert(subtree, pinfo, &ei_nas_5gs_invalid_len, tvb, curr_offset, payload_len - (curr_offset - entry_offset));
+                } else {
+                    type_backup = nas5gs_data->payload_container_type;
+                    nas5gs_data->payload_container_type = payload_type;
+                    /* N.B. this recursive call can overwrite nas5gs_data->payload_container_type */
+                    /* Each entry is dissected from a tvb of its own length so entries cannot overlap */
+                    de_nas_5gs_mm_pld_cont(tvb_new_subset_length(tvb, curr_offset, payload_len - (curr_offset - entry_offset)),
+                                           subtree, pinfo, 0, payload_len - (curr_offset - entry_offset), NULL, 0);
+                    nas5gs_data->payload_container_type = type_backup;
+                }
                 curr_offset = entry_offset + payload_len;
-                nas5gs_data->payload_container_type = type_backup;
             }
         }
         break;
@@ -3977,6 +4043,7 @@ de_nas_5gs_mm_sal(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo,
     unsigned num_par_sal = 1;
     uint32_t curr_offset = offset;
     uint32_t start_offset;
+    uint32_t tac;
     uint8_t sal_head, sal_t_li, sal_num_e;
 
     /*Partial service area list*/
@@ -3998,7 +4065,8 @@ de_nas_5gs_mm_sal(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo,
             dissect_e212_mcc_mnc(tvb, pinfo, sub_tree, curr_offset, E212_5GSTAI, true);
             curr_offset += 3;
             while (sal_num_e > 0) {
-                proto_tree_add_item(sub_tree, hf_nas_5gs_tac, tvb, curr_offset, 3, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(sub_tree, hf_nas_5gs_tac, tvb, curr_offset, 3, ENC_BIG_ENDIAN, &tac);
+                nas_5gs_add_tac_name(sub_tree, tvb, curr_offset, tac);
                 curr_offset += 3;
                 sal_num_e--;
             }
@@ -4011,7 +4079,8 @@ de_nas_5gs_mm_sal(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo,
             curr_offset += 3;
 
             /*octet 5  TAC 1*/
-            proto_tree_add_item(sub_tree, hf_nas_5gs_tac, tvb, curr_offset, 3, ENC_BIG_ENDIAN);
+            proto_tree_add_item_ret_uint(sub_tree, hf_nas_5gs_tac, tvb, curr_offset, 3, ENC_BIG_ENDIAN, &tac);
+            nas_5gs_add_tac_name(sub_tree, tvb, curr_offset, tac);
             curr_offset+=3;
             break;
         case 2:
@@ -4023,7 +4092,8 @@ de_nas_5gs_mm_sal(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo,
                 curr_offset += 3;
 
                 /*octet 5  TAC 1*/
-                proto_tree_add_item(sub_tree, hf_nas_5gs_tac, tvb, curr_offset, 3, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(sub_tree, hf_nas_5gs_tac, tvb, curr_offset, 3, ENC_BIG_ENDIAN, &tac);
+                nas_5gs_add_tac_name(sub_tree, tvb, curr_offset, tac);
                 curr_offset += 3;
 
                 sal_num_e--;
@@ -4176,8 +4246,7 @@ de_nas_5gs_mm_sor_transp_cont(tvbuff_t *tvb, proto_tree *tree, packet_info *pinf
     };
 
     proto_tree *sub_tree;
-
-    uint8_t oct, data_type, list_type, ap;
+    uint8_t oct, data_type, list_type, ap, list_ind;
     uint32_t curr_offset = offset;
     int i = 1;
 
@@ -4187,6 +4256,7 @@ de_nas_5gs_mm_sor_transp_cont(tvbuff_t *tvb, proto_tree *tree, packet_info *pinf
         /* SOR header    octet 4*/
         proto_tree_add_bitmask_list(tree, tvb, curr_offset, 1, flags_dt0, ENC_BIG_ENDIAN);
         curr_offset++;
+        list_ind = (oct & 0x2) >> 1;
         list_type = (oct & 0x4) >> 2;
         ap = (oct & 0x10) >> 4;
         /* SOR-MAC-IAUSF    octet 5-20 */
@@ -4211,37 +4281,39 @@ de_nas_5gs_mm_sor_transp_cont(tvbuff_t *tvb, proto_tree *tree, packet_info *pinf
                 NULL
             };
 
-            proto_tree_add_item_ret_uint(tree, hf_nas_5gs_sor_plmn_id_act_len, tvb, curr_offset, 1, ENC_BIG_ENDIAN, &plmn_id_act_len);
-            curr_offset++;
-            while ((curr_offset - offset) < plmn_id_act_len) {
-                sub_tree = proto_tree_add_subtree_format(tree, tvb, curr_offset, 5, ett_nas_5gs_mm_sor, NULL, "List item %u", i);
-                curr_offset = dissect_e212_mcc_mnc(tvb, pinfo, sub_tree, curr_offset, E212_NONE, true);
-                curr_offset += 3;
-                proto_tree_add_bitmask_list(tree, tvb, curr_offset, 1, flags_access_tech_1, ENC_BIG_ENDIAN);
+            if (list_ind) {
+                proto_tree_add_item_ret_uint(tree, hf_nas_5gs_sor_plmn_id_act_len, tvb, curr_offset, 1, ENC_BIG_ENDIAN, &plmn_id_act_len);
                 curr_offset++;
-                proto_tree_add_bitmask_list(tree, tvb, curr_offset, 1, flags_access_tech_2, ENC_BIG_ENDIAN);
-                curr_offset++;
-                i++;
+                while ((curr_offset - offset) < plmn_id_act_len) {
+                    sub_tree = proto_tree_add_subtree_format(tree, tvb, curr_offset, 5, ett_nas_5gs_mm_sor, NULL, "List item %u", i);
+                    curr_offset = dissect_e212_mcc_mnc(tvb, pinfo, sub_tree, curr_offset, E212_NONE, true);
+                    curr_offset += 3;
+                    proto_tree_add_bitmask_list(tree, tvb, curr_offset, 1, flags_access_tech_1, ENC_BIG_ENDIAN);
+                    curr_offset++;
+                    proto_tree_add_bitmask_list(tree, tvb, curr_offset, 1, flags_access_tech_2, ENC_BIG_ENDIAN);
+                    curr_offset++;
+                    i++;
+                }
             }
             proto_tree_add_bitmask_list_ret_uint64(tree, tvb, curr_offset, 1, flags_oct_o, ENC_BIG_ENDIAN, &oct_o_flags);
             curr_offset++;
             if (oct_o_flags & 0x01) {
                 proto_tree_add_item_ret_uint(tree, hf_nas_5gs_sor_cmci_len, tvb, curr_offset, 2, ENC_BIG_ENDIAN, &cont_len);
                 curr_offset += 2;
-                proto_tree_add_item(tree, hf_nas_5gs_sor_cmci_payload, tvb, curr_offset, len, ENC_NA);
-                curr_offset += len;
+                proto_tree_add_item(tree, hf_nas_5gs_sor_cmci_payload, tvb, curr_offset, cont_len, ENC_NA);
+                curr_offset += cont_len;
             }
             if (oct_o_flags & 0x04) {
                 proto_tree_add_item_ret_uint(tree, hf_nas_5gs_sor_snpn_si_len, tvb, curr_offset, 2, ENC_BIG_ENDIAN, &cont_len);
                 curr_offset += 2;
-                proto_tree_add_item(tree, hf_nas_5gs_sor_snpn_si_payload, tvb, curr_offset, len, ENC_NA);
-                curr_offset += len;
+                proto_tree_add_item(tree, hf_nas_5gs_sor_snpn_si_payload, tvb, curr_offset, cont_len, ENC_NA);
+                curr_offset += cont_len;
             }
             if (oct_o_flags & 0x08) {
                 proto_tree_add_item_ret_uint(tree, hf_nas_5gs_sor_snpn_si_ls_len, tvb, curr_offset, 2, ENC_BIG_ENDIAN, &cont_len);
                 curr_offset += 2;
-                proto_tree_add_item(tree, hf_nas_5gs_sor_snpn_si_ls_payload, tvb, curr_offset, len, ENC_NA);
-                curr_offset += len;
+                proto_tree_add_item(tree, hf_nas_5gs_sor_snpn_si_ls_payload, tvb, curr_offset, cont_len, ENC_NA);
+                curr_offset += cont_len;
             }
         } else {
             /* PLMN ID and access technology list    octet 23*-102* */
@@ -4385,7 +4457,9 @@ de_nas_5gs_mm_ue_sec_cap(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_
 
     /* EIA0    128-EIA1    128-EIA2    128-EIA3    EIA4    EIA5    EIA6    EIA7 octet 6 */
     proto_tree_add_bitmask_list(tree, tvb, curr_offset, 1, oct6_flags, ENC_NA);
+    curr_offset++;
 
+    EXTRANEOUS_DATA_CHECK(len, curr_offset - offset, pinfo, &ei_nas_5gs_extraneous_data);
 
     return len;
 }
@@ -5008,8 +5082,8 @@ de_nas_5gs_mm_reg_wait_range(tvbuff_t* tvb, proto_tree* tree, packet_info* pinfo
 
     subtree = proto_tree_add_subtree(tree, tvb, offset, 1, ett_nas_5gs_mm_reg_wait_range, NULL, "Minimum registration wait time");
     de_gc_timer(tvb, subtree, pinfo, offset, 1, NULL, 0);
-    subtree = proto_tree_add_subtree(tree, tvb, offset+1, 1, ett_nas_5gs_mm_reg_wait_range, NULL, "Minimum registration wait time");
-    de_gc_timer(tvb, subtree, pinfo, offset, 1, NULL, 0);
+    subtree = proto_tree_add_subtree(tree, tvb, offset+1, 1, ett_nas_5gs_mm_reg_wait_range, NULL, "Maximum registration wait time");
+    de_gc_timer(tvb, subtree, pinfo, offset+1, 1, NULL, 0);
 
     return len;
 }
@@ -5051,7 +5125,7 @@ de_nas_5gs_mm_nsag_info(tvbuff_t* tvb _U_, proto_tree* tree _U_, packet_info* pi
     while ((curr_offset - offset) < len) {
         proto_item *item;
         proto_tree *subtree;
-        uint32_t nsag_len, s_nssai_len, tai_len, nsag_start;
+        uint32_t nsag_len, s_nssai_len, s_nssai_start, tai_len, nsag_start, length;
 
         subtree = proto_tree_add_subtree_format(tree, tvb, curr_offset, -1, ett_nas_5gs_mm_nsag_info, &item, "NSSRG values for S-NSSAI %u", i);
         proto_tree_add_item_ret_uint(subtree, hf_nas_5gs_mm_nsag_info_len, tvb, curr_offset, 1, ENC_BIG_ENDIAN, &nsag_len);
@@ -5062,7 +5136,12 @@ de_nas_5gs_mm_nsag_info(tvbuff_t* tvb _U_, proto_tree* tree _U_, packet_info* pi
         curr_offset++;
         proto_tree_add_item_ret_uint(subtree, hf_nas_5gs_mm_nsag_info_s_nssai_len, tvb, curr_offset, 1, ENC_BIG_ENDIAN, &s_nssai_len);
         curr_offset++;
-        curr_offset += de_nas_5gs_cmn_s_nssai(tvb, subtree, pinfo, curr_offset, s_nssai_len, NULL, 0);
+        s_nssai_start = curr_offset;
+        while ((curr_offset - s_nssai_start) < s_nssai_len) {
+            proto_tree_add_item_ret_uint(subtree, hf_nas_5gs_mm_length, tvb, curr_offset, 1, ENC_BIG_ENDIAN, &length);
+            curr_offset++;
+            curr_offset += de_nas_5gs_cmn_s_nssai(tvb, subtree, pinfo, curr_offset, length, NULL, 0);
+        }
         proto_tree_add_item(subtree, hf_nas_5gs_mm_nsag_prio, tvb, curr_offset, 1, ENC_BIG_ENDIAN);
         curr_offset++;
         if ((curr_offset - nsag_start) < nsag_len) {
@@ -5435,12 +5514,12 @@ de_nas_5gs_mm_s_nssai_loc_valid_info(tvbuff_t* tvb, proto_tree* tree, packet_inf
         proto_tree_add_item_ret_uint(subtree, hf_nas_5gs_mm_length, tvb, curr_offset, 1, ENC_BIG_ENDIAN, &length);
         curr_offset++;
         curr_offset += de_nas_5gs_cmn_s_nssai(tvb, subtree, pinfo, curr_offset, length, NULL, 0);
-        proto_tree_add_item_ret_uint(subtree, hf_nas_5gs_mm_s_nssai_loc_valid_info_per_s_nssai_nb_nr_cgi, tvb, curr_offset, 1, ENC_BIG_ENDIAN, &length);
-        curr_offset++;
+        proto_tree_add_item_ret_uint(subtree, hf_nas_5gs_mm_s_nssai_loc_valid_info_per_s_nssai_nb_nr_cgi, tvb, curr_offset, 2, ENC_BIG_ENDIAN, &length);
+        curr_offset += 2;
         for (j = 0; j < length; j++) {
             proto_tree_add_item(subtree, hf_nas_5gs_mm_s_nssai_loc_valid_info_per_s_nssai_nr_cell_id, tvb, curr_offset, 5, ENC_BIG_ENDIAN);
             curr_offset += 5;
-            curr_offset = dissect_e212_mcc_mnc(tvb, pinfo, tree, curr_offset, E212_NONE, true);
+            curr_offset = dissect_e212_mcc_mnc(tvb, pinfo, subtree, curr_offset, E212_NONE, true);
         }
         proto_item_set_len(item, curr_offset - start_offset);
     }
@@ -6368,6 +6447,10 @@ de_nas_5gs_sm_qos_flow_des(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _
                     hf_unit = hf_nas_5gs_sm_unit_for_mfbr_dl;
                     hf_val = hf_nas_5gs_sm_mfbr_dl;
                 }
+                if (param_len == 0) {
+                    proto_tree_add_expert(sub_tree2, pinfo, &ei_nas_5gs_invalid_len, tvb, curr_offset - 1, 1);
+                    break;
+                }
                 proto_tree_add_item_ret_uint(sub_tree2, hf_unit, tvb, curr_offset, 1, ENC_BIG_ENDIAN, &unit);
                 curr_offset++;
                 mult = get_ext_ambr_unit(unit, &unit_str);
@@ -6493,6 +6576,11 @@ de_nas_5gs_sm_qos_rules(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo,
 
         saved_offset = curr_offset;
         proto_item_set_len(item, length + 3);
+        if (length == 0) {
+            /* The rule contains at least the rule operation code octet */
+            proto_tree_add_expert(sub_tree, pinfo, &ei_nas_5gs_invalid_len, tvb, curr_offset - 2, 2);
+            break;
+        }
 
         /* Rule operation code    DQR bit    Number of packet filters */
         num_pkt_flt = tvb_get_uint8(tvb, curr_offset);
@@ -6737,7 +6825,12 @@ de_nas_5gs_sm_qos_rules(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo,
                         pfc_len = pf_len;
                         break;
                     }
-                    pf_len -= pfc_len;
+                    if (pfc_len > pf_len) {
+                        proto_tree_add_expert(sub_tree3, pinfo, &ei_nas_5gs_invalid_len, tvb, curr_offset - pfc_len, pfc_len);
+                        pf_len = 0;
+                    } else {
+                        pf_len -= pfc_len;
+                    }
                     k++;
                     proto_item_set_len(item2, pfc_len + 1);
                 }
@@ -7882,17 +7975,16 @@ de_nas_5gs_cmn_service_level_aa_cont(tvbuff_t *tvb, proto_tree *tree, packet_inf
     while ((curr_offset - offset) < len) {
         proto_item *item;
         proto_tree *subtree;
-        uint32_t type, param_len, param_offset = curr_offset;
+        uint32_t param_len, param_offset = curr_offset;
+        uint8_t type;
 
         subtree = proto_tree_add_subtree_format(tree, tvb, curr_offset, -1, ett_nas_5gs_cmn_service_level_aa_cont_param, &item, "Service-level-AA parameter %d", i + 1);
-        type = tvb_get_uint8(tvb, curr_offset);
+        proto_tree_add_item_ret_uint8(subtree, hf_nas_5gs_cmn_service_level_aa_param_type, tvb, curr_offset, 1, ENC_BIG_ENDIAN, &type);
+        curr_offset++;
         if ((type & NAS_5GS_TV_IE_MASK) == NAS_5GS_TV_IE_VAL) {
             param_len = 0;
             type &= 0xf0;
-        }
-        proto_tree_add_uint(subtree, hf_nas_5gs_cmn_service_level_aa_param_type, tvb, curr_offset, 1, type);
-        curr_offset++;
-        if ((type & NAS_5GS_TLV_E_IE_MASK) == NAS_5GS_TLV_E_IE_VAL) {
+        } else if ((type & NAS_5GS_TLV_E_IE_MASK) == NAS_5GS_TLV_E_IE_VAL) {
             proto_tree_add_item_ret_uint(subtree, hf_nas_5gs_cmn_service_level_aa_param_len, tvb, curr_offset, 2, ENC_BIG_ENDIAN, &param_len);
             curr_offset += 2;
         } else {
@@ -10827,7 +10919,7 @@ static const range_string nas_5gs_ursp_traff_desc_conn_cap_values[] = {
     { 0x04, 0x04, "SUPL" },
     { 0x08, 0x08, "Internet" },
     { 0x10, 0x10, "LCS user plane positioning" },
-    { 0x20, 0x3f, "Operator specific" },
+    { 0x20, 0xA0, "Operator specific" },
     { 0xA1, 0xA1, "IoT delay-tolerant" },
     { 0xA2, 0xA2, "IoT non-delay-tolerant" },
     { 0xA3, 0xA3, "Downlink streaming" },
@@ -11575,7 +11667,7 @@ de_nas_5gs_ue_policies_andsp_wlansp_rule(tvbuff_t* tvb, packet_info* pinfo _U_, 
 
                 proto_tree_add_item_ret_uint(sel_crit_set_sub_tree, hf_nas_5gs_wlansp_sel_crit_num_sub_entr, tvb, offset, 1, ENC_BIG_ENDIAN, &num_sub_entr);
                 offset++;
-                uint32_t k, req_prot_port_len, ssid_len, fqdn_match_len, country_len, num_ports;
+                uint32_t k, port, req_prot_port_len, ssid_len, fqdn_match_len, country_len, num_ports;
                 for (k = 0; k < num_sub_entr; k++) {
                     switch (sel_crit_set_type) {
                     case 1: /* preferred SSID list*/
@@ -11635,7 +11727,7 @@ de_nas_5gs_ue_policies_andsp_wlansp_rule(tvbuff_t* tvb, packet_info* pinfo _U_, 
                         offset++;
                         /* Port number */
                         num_ports = req_prot_port_len >> 1;
-                        for (k = 0; k < num_ports; k++){
+                        for (port = 0; port < num_ports; port++){
                             proto_tree_add_item(sel_crit_set_sub_tree, hf_nas_5gs_wlansp_req_prot_port, tvb, offset, 2, ENC_BIG_ENDIAN);
                             offset += 2;
                         }
@@ -11666,7 +11758,8 @@ de_nas_5gs_ue_policies_andsp_wlansp_rule(tvbuff_t* tvb, packet_info* pinfo _U_, 
                     default:
                         /* Skip over the list*/
                         k = num_sub_entr;
-                        offset += sel_crit_set_len - 1;
+                        if (sel_crit_set_len > 1)
+                            offset += sel_crit_set_len - 1;
                         break;
                     }
                 }
@@ -11693,6 +11786,10 @@ de_nas_5gs_ue_policies_andsp_wlansp_rule(tvbuff_t* tvb, packet_info* pinfo _U_, 
                 proto_tree_add_item_ret_uint(loc_tree, hf_nas_5gs_wlansp_loc_entry_len, tvb, offset, 2, ENC_BIG_ENDIAN, &loc_entry_len);
                 proto_item_set_len(item, loc_entry_len + 2);
                 offset += 2;
+                if (loc_entry_len == 0) {
+                    proto_tree_add_expert(loc_tree, pinfo, &ei_nas_5gs_invalid_len, tvb, offset - 2, 2);
+                    break;
+                }
                 /* entry type {3GPP, WLAN, Geo} number of sub entries */
                 proto_tree_add_item_ret_uint(loc_tree, hf_nas_5gs_wlansp_loc_entry_type, tvb, offset, 1, ENC_BIG_ENDIAN, &loc_entry_type);
                 /* number of sub entries */
@@ -11726,6 +11823,10 @@ de_nas_5gs_ue_policies_andsp_wlansp_rule(tvbuff_t* tvb, packet_info* pinfo _U_, 
                             /* Length of 3GPP location field */
                             proto_tree_add_item_ret_uint(loc_tree_sub_tree, hf_nas_5gs_wlansp_loc_3gpp_loc_field_len, tvb, current_offset, 1, ENC_BIG_ENDIAN, &loc_field_len);
                             current_offset++;
+                            if (loc_field_len == 0) {
+                                proto_tree_add_expert(loc_tree_sub_tree, pinfo, &ei_nas_5gs_invalid_len, tvb, current_offset - 1, 1);
+                                break;
+                            }
                             /* field type  */
                             proto_tree_add_item_ret_uint(loc_tree_sub_tree, hf_nas_5gs_wlansp_loc_3gpp_loc_field_type, tvb, current_offset, 1, ENC_BIG_ENDIAN, &loc_field_type);
                             current_offset++;
@@ -11766,6 +11867,10 @@ de_nas_5gs_ue_policies_andsp_wlansp_rule(tvbuff_t* tvb, packet_info* pinfo _U_, 
                                     /* Length of WLAN location field */
                                 proto_tree_add_item_ret_uint(loc_tree_sub_tree, hf_nas_5gs_wlansp_loc_wlan_loc_field_len, tvb, current_offset, 1, ENC_BIG_ENDIAN, &wlan_sub_ent_len);
                                 current_offset++;
+                                if (wlan_sub_ent_len == 0) {
+                                    proto_tree_add_expert(loc_tree_sub_tree, pinfo, &ei_nas_5gs_invalid_len, tvb, current_offset - 1, 1);
+                                    break;
+                                }
                                 /* WLAN location field type */
                                 proto_tree_add_item_ret_uint(loc_tree_sub_tree, hf_nas_5gs_wlansp_loc_wlan_sub_ent_type, tvb, current_offset, 1, ENC_BIG_ENDIAN, &wlan_sub_ent_type);
                                 current_offset++;
@@ -12071,6 +12176,7 @@ de_nas_5gs_ue_policies_andsp(tvbuff_t* tvb, packet_info* pinfo _U_, proto_tree* 
             break;
         case 2: /* N3NAN TS 24.526 */
             de_nas_5gs_ue_policies_andsp_n3nan(tvb_new_subset_length(tvb, curr_offset, info_len), pinfo, sub_tree);
+            break;
         default:
             break;
         }
@@ -12140,6 +12246,11 @@ de_nas_5gs_updp_ue_policy_section_mgm_lst(tvbuff_t* tvb, proto_tree* tree, packe
                 proto_tree_add_item_ret_uint(sub_tree3, hf_nas_5gs_updp_policy_len, tvb, curr_offset, 2, ENC_BIG_ENDIAN, &policy_len);
                 curr_offset += 2;
                 proto_item_set_len(item, policy_len + 2);
+                if (policy_len == 0) {
+                    /* The length covers at least the UE policy part type octet */
+                    proto_tree_add_expert(sub_tree3, pinfo, &ei_nas_5gs_invalid_len, tvb, curr_offset - 2, 2);
+                    break;
+                }
                 /* UE policy part type */
                 proto_tree_add_item_ret_uint(sub_tree3, hf_nas_5gs_updp_ue_policy_part_type, tvb, curr_offset, 1, ENC_BIG_ENDIAN, &ue_policy_type);
                 curr_offset++;
@@ -12322,7 +12433,7 @@ static const value_string nas_5gs_updp_upds_cause_vals[] = {
     { 0x60, "Invalid mandatory information"},
     { 0x61, "Message type non-existent or not implemented"},
     { 0x62, "Message type not compatible with the protocol state"},
-    { 0x53, "Information element non-existent or not implemented"},
+    { 0x63, "Information element non-existent or not implemented"},
     { 0x64, "Conditional IE error"},
     { 0x6f, "Protocol error, unspecified"},
     { 0,    NULL }
@@ -13049,7 +13160,7 @@ const value_string nas_5gs_pdu_session_id_vals[] = {
 };
 
 static int
-dissect_nas_5gs_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, void* data)
+dissect_nas_5gs_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, void* data _U_)
 {
     proto_tree *sub_tree;
     uint32_t epd;
@@ -13088,7 +13199,7 @@ dissect_nas_5gs_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int 
     default:
         if ((epd & 0xf) == 15 && gsm_a_dtap_handle) {
             /* dissect Test Procedure messages */
-            return call_dissector_with_data(gsm_a_dtap_handle, tvb_new_subset_remaining(tvb, offset - 1), pinfo, sub_tree, data);
+            return call_dissector(gsm_a_dtap_handle, tvb_new_subset_remaining(tvb, offset - 1), pinfo, sub_tree);
         }
         proto_tree_add_expert_format_remaining(sub_tree, pinfo, &ei_nas_5gs_unknown_pd, tvb, offset, "Not a NAS 5GS PD %u (%s)",
             epd, val_to_str_const(epd, nas_5gs_epd_vals, "Unknown"));
@@ -13234,10 +13345,40 @@ de_nas_5gs_s1_mode_to_n1_mode_nas_transparent_cont(tvbuff_t *tvb, proto_tree *tr
 }
 
 /* 3GPP TS 29.502 chapter 6.1.6.4.2 and 29.518 chapter 6.1.6.4.2 */
+/* Cache of the parsed JSON part, so that it is parsed once per frame
+ * and not once per part that refers to it. */
+typedef struct {
+    tvbuff_t *json_tvb;
+    char *json_data;
+    jsmntok_t *tokens;
+} nas_5gs_json_cache_t;
+
+static nas_5gs_json_cache_t *
+nas_5gs_get_json(packet_info *pinfo, tvbuff_t *json_tvb)
+{
+    nas_5gs_json_cache_t *jc = (nas_5gs_json_cache_t *)p_get_proto_data(pinfo->pool, pinfo, proto_nas_5gs, 1);
+    int ret;
+
+    if (jc && jc->json_tvb == json_tvb)
+        return jc;
+    jc = wmem_new0(pinfo->pool, nas_5gs_json_cache_t);
+    jc->json_tvb = json_tvb;
+    jc->json_data = (char*)tvb_get_string_enc(pinfo->pool, json_tvb, 0, tvb_reported_length(json_tvb), ENC_UTF_8|ENC_NA);
+    ret = json_parse(jc->json_data, NULL, 0);
+    if (ret > 0) {
+        jc->tokens = wmem_alloc_array(pinfo->pool, jsmntok_t, ret);
+        if (json_parse(jc->json_data, jc->tokens, ret) <= 0)
+            jc->tokens = NULL;
+    }
+    p_remove_proto_data(pinfo->pool, pinfo, proto_nas_5gs, 1);
+    p_add_proto_data(pinfo->pool, pinfo, proto_nas_5gs, 1, jc);
+    return jc;
+}
+
 static int
 dissect_nas_5gs_media_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
 {
-    int ret;
+    nas_5gs_json_cache_t *jc;
     char *json_data;
     const char *n1_msg_class, *str;
     jsmntok_t *tokens, *cur_tok;
@@ -13248,13 +13389,11 @@ dissect_nas_5gs_media_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, 
     if (!json_tvb || !content_info || !content_info->content_id)
         return 0;
 
-    json_data = (char*)tvb_get_string_enc(pinfo->pool, json_tvb, 0, tvb_reported_length(json_tvb), ENC_UTF_8|ENC_NA);
-    ret = json_parse(json_data, NULL, 0);
-    if (ret <= 0)
+    jc = nas_5gs_get_json(pinfo, json_tvb);
+    if (!jc->tokens)
         return 0;
-    tokens = wmem_alloc_array(pinfo->pool, jsmntok_t, ret);
-    if (json_parse(json_data, tokens, ret) <= 0)
-        return 0;
+    json_data = jc->json_data;
+    tokens = jc->tokens;
     cur_tok = json_get_object(json_data, tokens, "n1MessageContainer");
     if (cur_tok) {
         n1_msg_class = json_get_string(json_data, cur_tok, "n1MessageClass");
@@ -14794,6 +14933,11 @@ proto_register_nas_5gs(void)
         { &hf_nas_5gs_nonsatlsp_b0,
         { "Non satellite lower PLMN selection (NonSATLSP)",   "nas-5gs.mm.nonsatlsp_b0",
             FT_BOOLEAN, 8, TFS(&tfs_supported_not_supported), 0x01,
+            NULL, HFILL }
+        },
+        { &hf_nas_5gs_lcscdl_b3,
+        { "Location service continuity between 5GS and EPS for deferred location (LCSCDL)",   "nas-5gs.mm.lcscdl_b3",
+            FT_BOOLEAN, 8, TFS(&tfs_supported_not_supported), 0x08,
             NULL, HFILL }
         },
         { &hf_nas_5gs_mm_type_id,
@@ -16409,6 +16553,11 @@ proto_register_nas_5gs(void)
             FT_BOOLEAN, 8, TFS(&tfs_supported_not_supported), 0x20,
             NULL, HFILL }
         },
+        { &hf_nas_5gs_tac_name,
+        { "TAC Name", "nas-5gs.tac_name",
+            FT_STRING, BASE_NONE, NULL, 0x0,
+            NULL, HFILL }
+        },
         { &hf_nas_5gs_tac,
         { "TAC",   "nas-5gs.tac",
             FT_UINT24, BASE_DEC, NULL, 0x0,
@@ -17624,7 +17773,7 @@ proto_register_nas_5gs(void)
         },
         { &hf_nas_5gs_mm_s_nssai_loc_valid_info_per_s_nssai_nb_nr_cgi,
         { "Number of NR CGIs", "nas-5gs.mm.s_nssai_loc_valid_info.nb_nr_cgi",
-            FT_UINT8, BASE_DEC, NULL, 0x0,
+            FT_UINT16, BASE_DEC, NULL, 0x0,
             NULL, HFILL }
         },
         { &hf_nas_5gs_mm_s_nssai_loc_valid_info_per_s_nssai_nr_cell_id,
@@ -18293,6 +18442,8 @@ proto_register_nas_5gs(void)
 
     static ei_register_info ei[] = {
     { &ei_nas_5gs_extraneous_data, { "nas-5gs.extraneous_data", PI_PROTOCOL, PI_NOTE, "Extraneous Data, dissector bug or later version spec (report to wireshark.org)", EXPFILL }},
+    { &ei_nas_5gs_invalid_len, { "nas-5gs.invalid_len", PI_MALFORMED, PI_ERROR, "Invalid length", EXPFILL }},
+    { &ei_nas_5gs_msg_cont_nesting, { "nas-5gs.msg_cont_nesting", PI_MALFORMED, PI_ERROR, "Too many nested NAS message containers", EXPFILL }},
     { &ei_nas_5gs_unknown_pd,{ "nas-5gs.unknown_pd", PI_PROTOCOL, PI_ERROR, "Unknown protocol discriminator", EXPFILL } },
     { &ei_nas_5gs_mm_unknown_msg_type,{ "nas-5gs.mm.unknown_msg_type", PI_PROTOCOL, PI_WARN, "Unknown Message Type", EXPFILL } },
     { &ei_nas_5gs_sm_unknown_msg_type,{ "nas-5gs.sm.unknown_msg_type", PI_PROTOCOL, PI_WARN, "Unknown Message Type", EXPFILL } },

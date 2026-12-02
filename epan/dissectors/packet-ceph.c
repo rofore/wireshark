@@ -12,6 +12,7 @@
 #include "config.h"
 
 #include <epan/packet.h>
+#include <epan/exceptions.h>
 #include <epan/expert.h>
 #include <epan/conversation.h>
 #include <epan/to_str.h>
@@ -743,6 +744,7 @@ static int ett_mds_release;
 static int ett_hitset_params;
 static int ett_snapinfo;
 static int ett_pgpool;
+static int ett_pgpool_flags;
 static int ett_pgpool_snap;
 static int ett_pgpool_snapdel;
 static int ett_pgpool_property;
@@ -1424,6 +1426,9 @@ c_node *c_node_copy(c_node *src, c_node *dst)
 typedef struct _c_conv_data {
 	c_node client; /* The node that initiated this connection. */
 	c_node server; /* The other node. */
+	bool roles_known; /* Client and server have been told apart. */
+	/* The last snapshot taken of this state, reused while it is unchanged. */
+	struct _c_conv_data *last_snap;
 } c_conv_data;
 
 static
@@ -1431,6 +1436,8 @@ void c_conv_data_init(c_conv_data *d)
 {
 	c_node_init(&d->client);
 	c_node_init(&d->server);
+	d->roles_known = false;
+	d->last_snap = NULL;
 }
 
 static
@@ -1438,14 +1445,46 @@ c_conv_data *c_conv_data_copy(c_conv_data *src, c_conv_data *dst)
 {
 	c_node_copy(&src->client, &dst->client);
 	c_node_copy(&src->server, &dst->server);
+	dst->roles_known = src->roles_known;
+	dst->last_snap = NULL;
 
 	return dst;
 }
 
 static
+bool c_str_equal(const char *a, const char *b)
+{
+	if (!a || !b)
+		return a == b;
+	return strcmp(a, b) == 0;
+}
+
+static
+bool c_node_equal(const c_node *a, const c_node *b)
+{
+	return a->port == b->port && a->state == b->state &&
+	       a->name.id == b->name.id && a->name.type == b->name.type &&
+	       c_str_equal(a->name.slug, b->name.slug) &&
+	       c_str_equal(a->name.type_str, b->name.type_str) &&
+	       addresses_equal(&a->addr, &b->addr);
+}
+
+static
+bool c_conv_data_equal(const c_conv_data *a, const c_conv_data *b)
+{
+	return a->roles_known == b->roles_known &&
+	       c_node_equal(&a->client, &b->client) &&
+	       c_node_equal(&a->server, &b->server);
+}
+
+/* Return a file-scope snapshot of d, shared with the previous one if equal. */
+static
 c_conv_data *c_conv_data_clone(c_conv_data *d)
 {
-	return c_conv_data_copy(d, wmem_new(wmem_file_scope(), c_conv_data));
+	if (d->last_snap && c_conv_data_equal(d->last_snap, d))
+		return d->last_snap;
+	d->last_snap = c_conv_data_copy(d, wmem_new(wmem_file_scope(), c_conv_data));
+	return d->last_snap;
 }
 
 static
@@ -1477,6 +1516,10 @@ void c_header_init(c_header *h)
 	memset(&h->src, 0, sizeof(h->src));
 }
 
+/* State changed on a visited pass is a private copy: keep it in the pool. */
+#define pinfo_pool_or_file(pinfo) \
+	((pinfo)->fd->visited ? (pinfo)->pool : wmem_file_scope())
+
 typedef struct _c_pkt_data {
 	conversation_t *conv;	/* The wireshark conversation. */
 	c_conv_data *convd;	/* The Ceph conversation data. */
@@ -1487,7 +1530,11 @@ typedef struct _c_pkt_data {
 	packet_info *pinfo;
 
 	c_header header;	/* The MSG header. */
+	unsigned index;		/* Position of this PDU among the calls of the frame. */
 } c_pkt_data;
+
+#define C_PKT_SNAP_KEY	0 /* File scope: array of state snapshots per PDU. */
+#define C_PKT_COUNT_KEY	1 /* Pool scope: number of PDUs started in this pass. */
 
 /** Initialize the packet data.
  *
@@ -1502,8 +1549,17 @@ typedef struct _c_pkt_data {
  * it was dissected initially.
  */
 static void
-c_pkt_data_init(c_pkt_data *d, packet_info *pinfo, unsigned off)
+c_pkt_data_init(c_pkt_data *d, packet_info *pinfo, unsigned off _U_)
 {
+	/*
+	 * Several calls to the dissector can happen in one frame, each with
+	 * its own offsets, so number the PDUs in the order they are started.
+	 */
+	d->index = GPOINTER_TO_UINT(p_get_proto_data(pinfo->pool, pinfo,
+						     proto_ceph, C_PKT_COUNT_KEY));
+	p_set_proto_data(pinfo->pool, pinfo, proto_ceph, C_PKT_COUNT_KEY,
+			 GUINT_TO_POINTER(d->index + 1));
+
 	/* Get conversation to store/retrieve connection data. */
 	d->conv = find_or_create_conversation(pinfo);
 	DISSECTOR_ASSERT_HINT(d->conv, "find_or_create_conversation() returned NULL");
@@ -1511,11 +1567,24 @@ c_pkt_data_init(c_pkt_data *d, packet_info *pinfo, unsigned off)
 	if (pinfo->fd->visited)
 	{
 		/* Retrieve the saved state. */
-		d->convd = (c_conv_data*)p_get_proto_data(wmem_file_scope(), pinfo,
-							  proto_ceph, off);
-		DISSECTOR_ASSERT_HINT(d->convd, "Frame visited, but no saved state.");
+		wmem_array_t *snaps = (wmem_array_t*)p_get_proto_data(wmem_file_scope(),
+								      pinfo, proto_ceph,
+								      C_PKT_SNAP_KEY);
+		d->convd = NULL;
+		if (snaps && d->index < wmem_array_get_count(snaps))
+			d->convd = *(c_conv_data**)wmem_array_index(snaps, d->index);
 		/* Make a copy and use that so we don't mess up the original. */
-		d->convd = c_conv_data_copy(d->convd, wmem_new(pinfo->pool, c_conv_data));
+		if (d->convd)
+			d->convd = c_conv_data_copy(d->convd, wmem_new(pinfo->pool, c_conv_data));
+		else
+		{
+			/*
+				Nothing was saved if the first pass stopped before the
+				first PDU of the frame; start over without storing it.
+			*/
+			d->convd = wmem_new(pinfo->pool, c_conv_data);
+			c_conv_data_init(d->convd);
+		}
 	}
 	else
 	{
@@ -1537,7 +1606,7 @@ c_pkt_data_init(c_pkt_data *d, packet_info *pinfo, unsigned off)
 	 * already set. Otherwise, we need to wait until we have enough
 	 * data to determine which is which.
 	 */
-	if (d->convd->client.port != 0xFFFF) {
+	if (d->convd->roles_known) {
 		if (addresses_equal(&d->convd->client.addr, &pinfo->src) &&
 		    d->convd->client.port == pinfo->srcport)
 		{
@@ -1566,15 +1635,35 @@ c_pkt_data_init(c_pkt_data *d, packet_info *pinfo, unsigned off)
  * This function only actually saves the state when necessary.
  */
 static
-void c_pkt_data_save(c_pkt_data *d, packet_info *pinfo, unsigned off)
+void c_pkt_data_save(c_pkt_data *d, packet_info *pinfo, unsigned off _U_)
 {
 	if (!pinfo->fd->visited)
 	{
 		/*
-			Save a copy of the state for next time we dissect this packet.
+			Save a copy of the state for next time we dissect this packet,
+			in the slot of this PDU.
 		*/
-		p_add_proto_data(wmem_file_scope(), pinfo, proto_ceph, off,
-						    c_conv_data_clone(d->convd));
+		wmem_array_t *snaps = (wmem_array_t*)p_get_proto_data(wmem_file_scope(),
+								      pinfo, proto_ceph,
+								      C_PKT_SNAP_KEY);
+		c_conv_data *snap = c_conv_data_clone(d->convd);
+
+		if (!snaps)
+		{
+			snaps = wmem_array_new(wmem_file_scope(), sizeof(c_conv_data*));
+			p_add_proto_data(wmem_file_scope(), pinfo, proto_ceph,
+					 C_PKT_SNAP_KEY, snaps);
+		}
+		/* PDUs that saved nothing leave an empty slot. */
+		while (wmem_array_get_count(snaps) < d->index)
+		{
+			c_conv_data *none = NULL;
+			wmem_array_append_one(snaps, none);
+		}
+		if (wmem_array_get_count(snaps) == d->index)
+			wmem_array_append_one(snaps, snap);
+		else
+			*(c_conv_data**)wmem_array_index(snaps, d->index) = snap;
 	}
 }
 
@@ -1718,6 +1807,34 @@ bool c_warn_size(proto_tree *tree,
 	else	       return c_warn_overrun(tree, tvb, exp, act, data);
 }
 
+/** Refuse a length that does not fit in the rest of the buffer.
+ *
+ * A length of 0xFFFFFFFF would be taken as -1 (to the end of the buffer) by
+ * proto_tree_add_item() and move the offset backwards.
+ */
+static
+void c_check_len(tvbuff_t *tvb, unsigned off, uint32_t len)
+{
+	if (len > (unsigned)tvb_reported_length_remaining(tvb, off))
+		THROW(ReportedBoundsError);
+}
+
+/** Finish an encoded struct: warn about a size mismatch and return its end.
+ *
+ * A struct that was dissected past its encoded end would be followed by a jump
+ * back, so the same bytes would be dissected again as the next items. Stop
+ * instead of rewinding.
+ */
+static
+unsigned c_enc_finish(proto_tree *tree, tvbuff_t *tvb, unsigned off,
+		      unsigned end, c_pkt_data *data)
+{
+	c_warn_size(tree, tvb, off, end, data);
+	if (off > end)
+		THROW(ReportedBoundsError);
+	return end;
+}
+
 /** Warn about version mismatches.
  *
  * Check that the version is within the supported range, otherwise warn about
@@ -1769,6 +1886,7 @@ unsigned c_dissect_blob(proto_tree *root, int hf, int hf_data, int hf_len,
 	uint32_t size;
 
 	size = tvb_get_letohl(tvb, off);
+	c_check_len(tvb, off + 4, size);
 
 	ti = proto_tree_add_item(root, hf, tvb, off, size+4, ENC_NA);
 	tree = proto_item_add_subtree(ti, ett_data);
@@ -2279,6 +2397,9 @@ unsigned c_dissect_encoded(proto_tree *tree, c_encoded *enc,
 			    tvb, off, 4, ENC_LITTLE_ENDIAN);
 	off += 4;
 
+	/* The callers continue at the end, which must not wrap back. */
+	if (enc->size > (unsigned)tvb_reported_length_remaining(tvb, off))
+		THROW(ReportedBoundsError);
 	enc->end = off + enc->size;
 
 	return off;
@@ -2372,11 +2493,10 @@ unsigned c_dissect_object_locator(proto_tree *root, int hf,
 
 	if (key.size && hash >= 0)
 	{
-		proto_tree_add_expert(tree, data->pinfo, &ei_oloc_both, NULL, 0, 0);
+		proto_tree_add_expert(tree, data->pinfo, &ei_oloc_both, tvb, off, 0);
 	}
 
-	c_warn_size(tree, tvb, off, enchdr.end, data);
-	off = enchdr.end;
+	off = c_enc_finish(tree, tvb, off, enchdr.end, data);
 
 	proto_item_set_end(ti, tvb, off);
 	return off;
@@ -2449,8 +2569,7 @@ unsigned c_dissect_pg_create(proto_tree *root, int hf,
 			    tvb, off, 4, ENC_LITTLE_ENDIAN);
 	off += 4;
 
-	c_warn_size(tree, tvb, off, enc.end, data);
-	off = enc.end;
+	off = c_enc_finish(tree, tvb, off, enc.end, data);
 
 	proto_item_set_end(ti, tvb, off);
 	return off;
@@ -2589,16 +2708,14 @@ unsigned c_dissect_hitset_params(proto_tree *root,
 			off += 4;
 		}
 
-		c_warn_size(tree, tvb, off, encimpl.end, data);
-		off = encimpl.end;
+		off = c_enc_finish(tree, tvb, off, encimpl.end, data);
 		break;
 	default:
 		expert_add_info(data->pinfo, ti2, &ei_union_unknown);
 		off = enc.end; /* Skip everything. */
 	}
 
-	c_warn_size(tree, tvb, off, enc.end, data);
-	off = enc.end;
+	off = c_enc_finish(tree, tvb, off, enc.end, data);
 
 	return off;
 }
@@ -2635,14 +2752,15 @@ unsigned c_dissect_snapinfo(proto_tree *root,
 
 	off = c_dissect_str(tree, hf_snapinfo_name, &name, tvb, data->pinfo, off);
 
-	proto_item_set_text(ti, ", ID: 0x%016"PRIX64
+	proto_item_append_text(ti, ", ID: 0x%016"PRIX64
 			    ", Name: %s, Date: %s",
 			    id,
 			    name.str,
 			    date);
 
-	c_warn_size(tree, tvb, off, enc.size, data);
-	off = enc.size;
+	off = c_enc_finish(tree, tvb, off, enc.end, data);
+
+	proto_item_set_end(ti, tvb, off);
 
 	return off;
 }
@@ -2665,10 +2783,6 @@ unsigned c_dissect_pgpool(proto_tree *root,
 		&hf_pgpool_flag_fake_ec_pool,
 		NULL
 	};
-	static int * const flags_high[] = {
-		NULL
-	};
-
 	/** pg_pool_t from ceph:/src/osd/osd_types.h */
 
 	ti   = proto_tree_add_item(root, hf_pgpool, tvb, off, -1, ENC_NA);
@@ -2754,11 +2868,11 @@ unsigned c_dissect_pgpool(proto_tree *root,
 			    tvb, off, 8, ENC_LITTLE_ENDIAN);
 	off += 8;
 
-	proto_tree_add_bitmask(tree, tvb, off, hf_pgpool_flags_low, hf_pgpool_flags_low,
+	proto_tree_add_bitmask(tree, tvb, off, hf_pgpool_flags_low, ett_pgpool_flags,
 			       flags_low, ENC_LITTLE_ENDIAN);
 	off += 4;
-	proto_tree_add_bitmask(tree, tvb, off, hf_pgpool_flags_high, hf_pgpool_flags_high,
-			       flags_high, ENC_LITTLE_ENDIAN);
+	/* No high flags are defined */
+	proto_tree_add_item(tree, hf_pgpool_flags_high, tvb, off, 4, ENC_LITTLE_ENDIAN);
 	off += 4;
 
 	proto_tree_add_item(tree, hf_pgpool_crash_reply_interval,
@@ -2864,8 +2978,7 @@ unsigned c_dissect_pgpool(proto_tree *root,
 			    tvb, off, 4, ENC_LITTLE_ENDIAN);
 	off += 4;
 
-	c_warn_size(tree, tvb, off, enc.end, data);
-	off = enc.end;
+	off = c_enc_finish(tree, tvb, off, enc.end, data);
 
 	proto_item_append_text(ti, ", Type: %s, Cache Mode: %s",
 			       c_pgpool_type_string(type, data->pinfo->pool),
@@ -2890,6 +3003,9 @@ unsigned c_dissect_monmap(proto_tree *root,
 	/** MonMap from ceph:/src/mon/MonMap.cc */
 
 	size = tvb_get_letohl(tvb, off);
+	/* A size that does not fit would wrap the end back. */
+	if (size > (unsigned)tvb_reported_length_remaining(tvb, off + 4))
+		THROW(ReportedBoundsError);
 	end = off + 4 + size;
 
 	/* No data here. */
@@ -2960,8 +3076,7 @@ unsigned c_dissect_osd_peerstat(proto_tree *root,
 			    tvb, off, 8, ENC_LITTLE_ENDIAN);
 	off += 8;
 
-	c_warn_size(tree, tvb, off, enc.end, data);
-	off = enc.end;
+	off = c_enc_finish(tree, tvb, off, enc.end, data);
 
 	proto_item_set_end(ti, tvb, off);
 	return off;
@@ -3109,8 +3224,7 @@ unsigned c_dissect_osd_superblock(proto_tree *root,
 		off += 4;
 	}
 
-	c_warn_size(tree, tvb, off, enc.end, data);
-	off = enc.end;
+	off = c_enc_finish(tree, tvb, off, enc.end, data);
 
 	proto_item_set_end(ti, tvb, off);
 	return off;
@@ -3203,8 +3317,7 @@ unsigned c_dissect_osd_xinfo(proto_tree *root, int hf,
 		off += 4;
 	}
 
-	c_warn_size(tree, tvb, off, enc.end, data);
-	off = enc.end;
+	off = c_enc_finish(tree, tvb, off, enc.end, data);
 	proto_item_set_end(ti, tvb, off);
 
 	return off;
@@ -3234,8 +3347,7 @@ unsigned c_dissect_perfstat(proto_tree *root, int hf,
 			    tvb, off, 4, ENC_LITTLE_ENDIAN);
 	off += 4;
 
-	c_warn_size(tree, tvb, off, enc.end, data);
-	off = enc.end;
+	off = c_enc_finish(tree, tvb, off, enc.end, data);
 
 	proto_item_set_end(ti, tvb, off);
 	return off;
@@ -3305,15 +3417,13 @@ unsigned c_dissect_osd_stat(proto_tree *root,
 			proto_tree_add_item(tree, hf_osdstat_opqueue,
 					    tvb, off, 4, ENC_LITTLE_ENDIAN);
 		off += 4*i; /* Skip older values because they are unitless and meaningless. */
-		c_warn_size(tree, tvb, off, enc2.end, data);
-		off = enc2.end;
+		off = c_enc_finish(tree, tvb, off, enc2.end, data);
 	}
 
 	if (enc.version >= 4)
 		off = c_dissect_perfstat(tree, hf_osdstat_fsperf, tvb, off, data);
 
-	c_warn_size(tree, tvb, off, enc.end, data);
-	off = enc.end;
+	off = c_enc_finish(tree, tvb, off, enc.end, data);
 
 	proto_item_set_end(ti, tvb, off);
 	return off;
@@ -3349,6 +3459,9 @@ unsigned c_dissect_osdmap(proto_tree *root,
 	/* OSDMap from ceph:/src/osd/OSDMap.cc */
 
 	size = tvb_get_letohl(tvb, off);
+	/* A size that does not fit would wrap the end back. */
+	if (size > (unsigned)tvb_reported_length_remaining(tvb, off + 4))
+		THROW(ReportedBoundsError);
 	end = off + 4 + size;
 
 	ti   = proto_tree_add_item(root, hf_osdmap, tvb, off, size, ENC_NA);
@@ -3566,8 +3679,7 @@ unsigned c_dissect_osdmap(proto_tree *root,
 		}
 	}
 
-	c_warn_size(subtree, tvb, off, enc2.end, data);
-	off = enc2.end;
+	off = c_enc_finish(subtree, tvb, off, enc2.end, data);
 	/*** End first inner ***/
 
 	/*** Start second inner ***/
@@ -3650,8 +3762,7 @@ unsigned c_dissect_osdmap(proto_tree *root,
 					   tvb, data->pinfo, off);
 	}
 
-	c_warn_size(subtree, tvb, off, enc2.end, data);
-	off = enc2.end;
+	off = c_enc_finish(subtree, tvb, off, enc2.end, data);
 	/*** End second inner ***/
 
 	proto_item_append_text(ti, ", FSID: %s, Created: %s, Modified: %s",
@@ -3677,6 +3788,9 @@ unsigned c_dissect_osdmap_inc(proto_tree *root,
 	/** OSDMap::Incremental from ceph:/src/osd/OSDMap.cc */
 
 	size = tvb_get_letohl(tvb, off);
+	/* A size that does not fit would wrap the end back. */
+	if (size > (unsigned)tvb_reported_length_remaining(tvb, off + 4))
+		THROW(ReportedBoundsError);
 	end = off + 4 + size;
 
 	ti   = proto_tree_add_item(root, hf_osdmap_inc, tvb, off, size, ENC_NA);
@@ -3700,8 +3814,7 @@ unsigned c_dissect_osdmap_inc(proto_tree *root,
 
 	/* @TODO: Dissect. */
 
-	c_warn_size(subtree, tvb, off, enc2.end, data);
-	off = enc2.end;
+	off = c_enc_finish(subtree, tvb, off, enc2.end, data);
 	/*** End first inner ***/
 
 	/*** Start second inner ***/
@@ -3712,8 +3825,7 @@ unsigned c_dissect_osdmap_inc(proto_tree *root,
 
 	/* @TODO: Dissect. */
 
-	c_warn_size(subtree, tvb, off, enc2.end, data);
-	off = enc2.end;
+	off = c_enc_finish(subtree, tvb, off, enc2.end, data);
 	/*** End second inner ***/
 
 	c_warn_size(tree, tvb, off, end, data);
@@ -3901,8 +4013,7 @@ unsigned c_dissect_redirect(proto_tree *root, int hf,
 			     hf_osd_redirect_osdinstr_data, hf_osd_redirect_osdinstr_len,
 			     tvb, data->pinfo, off);
 
-	c_warn_size(tree, tvb, off, enc.end, data);
-	off = enc.end;
+	off = c_enc_finish(tree, tvb, off, enc.end, data);
 
 	proto_item_set_end(ti, tvb, off);
 	return off;
@@ -3999,8 +4110,7 @@ unsigned c_dissect_statsum(proto_tree *tree,
 		off += 8;
 	}
 
-	c_warn_size(tree, tvb, off, enc.end, data);
-	off = enc.end;
+	off = c_enc_finish(tree, tvb, off, enc.end, data);
 
 	return off;
 }
@@ -4031,8 +4141,7 @@ unsigned c_dissect_statcollection(proto_tree *root, int key,
 		off = c_dissect_statsum(tree, tvb, off, data);
 	}
 
-	c_warn_size(tree, tvb, off, enc.end, data);
-	off = enc.end;
+	off = c_enc_finish(tree, tvb, off, enc.end, data);
 
 	proto_item_set_end(ti, tvb, off);
 	return off;
@@ -4201,8 +4310,7 @@ unsigned c_dissect_pg_stats(proto_tree *root, int hf,
 		off += 1;
 	}
 
-	c_warn_size(tree, tvb, off, enc.end, data);
-	off = enc.end;
+	off = c_enc_finish(tree, tvb, off, enc.end, data);
 
 	proto_item_set_end(ti, tvb, off);
 	return off;
@@ -4441,7 +4549,7 @@ unsigned c_dissect_msg_mon_sub(proto_tree *root,
 				    tvb, off, 1, ENC_LITTLE_ENDIAN);
 		off += 1;
 
-		proto_item_set_end(ti, tvb, off);
+		proto_item_set_end(subti, tvb, off);
 	}
 
 	return off;
@@ -5147,6 +5255,7 @@ unsigned c_dissect_msg_osd_op(proto_tree *root,
 
 	for (i = 0; i < opslen; i++)
 	{
+		c_check_len(tvb, off, ops[i].payload_size);
 		proto_tree_add_item(tree, hf_msg_osd_op_payload,
 				    tvb, off, ops[i].payload_size, ENC_NA);
 		off += ops[i].payload_size;
@@ -5257,6 +5366,7 @@ unsigned c_dissect_msg_osd_opreply(proto_tree *root,
 	{
 		for (i = 0; i < opslen; i++)
 		{
+			c_check_len(tvb, off, ops[i].payload_size);
 			proto_tree_add_item(tree, hf_msg_osd_opreply_payload,
 					    tvb, off, ops[i].payload_size, ENC_NA);
 			off += ops[i].payload_size;
@@ -5577,8 +5687,7 @@ unsigned c_dissect_msg_poolstatsreply(proto_tree *root,
 				    tvb, off, 8, ENC_LITTLE_ENDIAN);
 		off += 8;
 		/*** END pool_stat_t ***/
-		c_warn_size(subtree, tvb, off, encstat.end, data);
-		off = encstat.end;
+		off = c_enc_finish(subtree, tvb, off, encstat.end, data);
 	}
 
 	return off;
@@ -6132,6 +6241,7 @@ unsigned c_dissect_msg_client_caps(proto_tree *root,
 
 	off += 84; /* @TODO: Union. */
 
+	c_check_len(tvb, off, snap_trace_len);
 	proto_tree_add_item(tree, hf_msg_client_caps_snap,
 			    tvb, off, snap_trace_len, ENC_NA);
 	off += snap_trace_len;
@@ -6434,12 +6544,12 @@ unsigned c_dissect_msg(proto_tree *tree,
 	/* Save memory by copying only if different, they are *usually* the same. */
 	if (!data->src->name.slug ||
 	    strcmp(data->src->name.slug, data->header.src.slug) != 0)
-		data->src->name.slug = wmem_strdup(wmem_file_scope(),
-						   data->header.src.slug);
+		data->src->name.slug = wmem_strdup(
+			pinfo_pool_or_file(data->pinfo), data->header.src.slug);
 	if (!data->src->name.type_str ||
 	    strcmp(data->src->name.type_str, data->header.src.type_str) != 0)
-		data->src->name.type_str = wmem_strdup(wmem_file_scope(),
-						       data->header.src.type_str);
+		data->src->name.type_str = wmem_strdup(
+			pinfo_pool_or_file(data->pinfo), data->header.src.type_str);
 
 	data->src->name.type = data->header.src.type;
 	data->src->name.id   = data->header.src.id;
@@ -6609,6 +6719,7 @@ unsigned c_dissect_connect(proto_tree *root,
 	off = c_dissect_flags(tree, tvb, off, data);
 
 	/* @TODO: Parse auth. */
+	c_check_len(tvb, off, authsize);
 	proto_tree_add_item(tree, hf_connect_auth,
 			    tvb, off, authsize, ENC_NA);
 	off += authsize;
@@ -6663,6 +6774,7 @@ unsigned c_dissect_connect_reply(proto_tree *root,
 	off = c_dissect_flags(tree, tvb, off, data);
 
 	/* @TODO: Parse auth. */
+	c_check_len(tvb, off, authsize);
 	proto_tree_add_item(tree, hf_connect_auth,
 			    tvb, off, authsize, ENC_NA);
 	off += authsize;
@@ -6893,7 +7005,9 @@ unsigned c_pdu_end(tvbuff_t *tvb, packet_info *pinfo, unsigned off, c_pkt_data *
 	 * see whether the info after the first entity_addr_t looks like
 	 * another entity_addr_t.
 	 */
-	if (data->convd->client.port == 0xFFFF) {
+	if (!data->convd->roles_known) {
+		wmem_allocator_t *scope = pinfo->fd->visited ? pinfo->pool : wmem_file_scope();
+
 		if (!tvb_bytes_exist(tvb, off, C_BANNER_SIZE + C_SIZE_ENTITY_ADDR + 8 + 2))
 			return C_NEEDMORE;
 
@@ -6901,18 +7015,20 @@ unsigned c_pdu_end(tvbuff_t *tvb, packet_info *pinfo, unsigned off, c_pkt_data *
 		af = (c_inet)tvb_get_ntohs(tvb, off + C_BANNER_SIZE + C_SIZE_ENTITY_ADDR + 8);
 		if (af != C_IPv4 && af != C_IPv6) {
 			/* Client */
-			copy_address_wmem(wmem_file_scope(), &data->convd->client.addr, &pinfo->src);
+			copy_address_wmem(scope, &data->convd->client.addr, &pinfo->src);
 			data->convd->client.port = pinfo->srcport;
-			copy_address_wmem(wmem_file_scope(), &data->convd->server.addr, &pinfo->dst);
+			copy_address_wmem(scope, &data->convd->server.addr, &pinfo->dst);
 			data->convd->server.port = pinfo->destport;
+			data->convd->roles_known = true;
 			data->src = &data->convd->client;
 			data->dst = &data->convd->server;
 		} else {
 			/* Server */
-			copy_address_wmem(wmem_file_scope(), &data->convd->server.addr, &pinfo->src);
+			copy_address_wmem(scope, &data->convd->server.addr, &pinfo->src);
 			data->convd->server.port = pinfo->srcport;
-			copy_address_wmem(wmem_file_scope(), &data->convd->client.addr, &pinfo->dst);
+			copy_address_wmem(scope, &data->convd->client.addr, &pinfo->dst);
 			data->convd->client.port = pinfo->destport;
+			data->convd->roles_known = true;
 			data->src = &data->convd->server;
 			data->dst = &data->convd->client;
 		}
@@ -7008,7 +7124,8 @@ int dissect_ceph(tvbuff_t *tvb, packet_info *pinfo,
 			c_pkt_data_save(&data, pinfo, off);
 
 		offt = c_pdu_end(tvb, pinfo, off, &data);
-		if (offt == C_INVALID)
+		/* A length that wraps back to this PDU would never end. */
+		if (offt == C_INVALID || offt <= off)
 		{
 			return 0;
 		}
@@ -7715,8 +7832,8 @@ proto_register_ceph(void)
 			NULL, HFILL
 		} },
 		{ &hf_pg_stat_stats, {
-			"Stats", "ceph.pg_stat.stats",
-			FT_NONE, BASE_NONE, NULL, 0,
+			"Stats Category", "ceph.pg_stat.stats",
+			FT_STRING, BASE_NONE, NULL, 0,
 			NULL, HFILL
 		} },
 		{ &hf_pg_stat_logsize, {
@@ -8710,7 +8827,7 @@ proto_register_ceph(void)
 		} },
 		{ &hf_osd_redirect_obj, {
 			"Object Name", "ceph.osd_redirect.obj",
-			FT_BYTES, BASE_NONE, NULL, 0,
+			FT_STRING, BASE_NONE, NULL, 0,
 			"Redirect to this object.", HFILL
 		} },
 		{ &hf_osd_redirect_osdinstr, {
@@ -9622,7 +9739,7 @@ proto_register_ceph(void)
 		} },
 		{ &hf_msg_poolopreply_datai, {
 			"Data", "ceph.msg.poolopreply.datai",
-			FT_UINT32, BASE_DEC, NULL, 0,
+			FT_NONE, BASE_NONE, NULL, 0,
 			NULL, HFILL
 		} },
 		{ &hf_msg_poolopreply_data, {
@@ -10333,6 +10450,7 @@ proto_register_ceph(void)
 		&ett_hitset_params,
 		&ett_snapinfo,
 		&ett_pgpool,
+		&ett_pgpool_flags,
 		&ett_pgpool_snap,
 		&ett_pgpool_snapdel,
 		&ett_pgpool_property,

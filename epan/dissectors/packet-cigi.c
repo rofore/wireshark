@@ -23,6 +23,7 @@
 #include <epan/exceptions.h>
 #include <epan/expert.h>
 #include <epan/prefs.h>
+#include <epan/proto_data.h>
 #include <epan/to_str.h>
 #include <epan/tfs.h>
 
@@ -61,7 +62,7 @@ static int cigi2_add_collision_detection_segment_response(tvbuff_t*, proto_tree*
 static int cigi2_add_sensor_response(tvbuff_t*, proto_tree*, int);
 static int cigi2_add_height_of_terrain_response(tvbuff_t*, proto_tree*, int);
 static int cigi2_add_collision_detection_volume_response(tvbuff_t*, proto_tree*, int);
-static int cigi2_add_image_generator_message(tvbuff_t*, proto_tree*, int);
+static int cigi2_add_image_generator_message(tvbuff_t*, packet_info*, proto_tree*, unsigned);
 
 static void cigi3_add_tree(tvbuff_t*, packet_info*, proto_tree*);
 static int cigi3_add_ig_control(tvbuff_t*, packet_info*, proto_tree*, void*);
@@ -1163,46 +1164,8 @@ static int hf_cigi3_short_component_control_component_state;
 static int hf_cigi3_short_component_control_data_1;
 static int hf_cigi3_short_component_control_data_2;
 
-static const value_string cigi3_short_component_control_component_class_vals[] = {
-    {0, "Entity"},
-    {1, "View"},
-    {2, "View Group"},
-    {3, "Sensor"},
-    {4, "Regional Sea Surface"},
-    {5, "Regional Terrain Surface"},
-    {6, "Regional Layered Weather"},
-    {7, "Global Sea Surface"},
-    {8, "Global Terrain Surface"},
-    {9, "Global Layered Weather"},
-    {10, "Atmosphere"},
-    {11, "Celestial Sphere"},
-    {12, "Event"},
-    {13, "System"},
-    {0, NULL},
-};
-
 /* CIGI3_3 Short Component Control */
 static int hf_cigi3_3_short_component_control_component_class;
-
-static const value_string cigi3_3_short_component_control_component_class_vals[] = {
-    {0, "Entity"},
-    {1, "View"},
-    {2, "View Group"},
-    {3, "Sensor"},
-    {4, "Regional Sea Surface"},
-    {5, "Regional Terrain Surface"},
-    {6, "Regional Layered Weather"},
-    {7, "Global Sea Surface"},
-    {8, "Global Terrain Surface"},
-    {9, "Global Layered Weather"},
-    {10, "Atmosphere"},
-    {11, "Celestial Sphere"},
-    {12, "Event"},
-    {13, "System"},
-    {14, "Symbol Surface"},
-    {15, "Symbol"},
-    {0, NULL},
-};
 
 /* CIGI3 Articulated Part Control */
 #define CIGI3_PACKET_SIZE_ARTICULATED_PART_CONTROL 32
@@ -2752,6 +2715,14 @@ static int cigi_minor_version;
 /* The byte order of cigi to use; our default is big-endian */
 static int cigi_byte_order = ENC_BIG_ENDIAN;
 
+/* The values above as they were when a frame was first dissected, so
+ * that later passes over that frame start from the same state. */
+typedef struct {
+    int version;
+    int minor_version;
+    int byte_order;
+} cigi_frame_state_t;
+
 /*
  * Extract a 16-bit fixed-point value and convert it to a float.
  */
@@ -2999,33 +2970,51 @@ static void
 dissect_cigi_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
 {
     /* Set up structures needed to add the protocol subtree and manage it */
-    uint16_t packet_id = 0;
-
     proto_item *ti, *hidden_item;
     proto_tree *cigi_tree;
 
     const char* src_str;
     const char* dest_str;
-
-
-    if ((tvb_get_ntohs(tvb, 0) & 0xFF00) == 0) {
-        packet_id = tvb_get_uint16(tvb, 2, ENC_BIG_ENDIAN);     //packet_id is not at the same location
-    }
-    else {
-        packet_id = tvb_get_uint16(tvb, 2, ENC_LITTLE_ENDIAN);
-    }
+    cigi_frame_state_t *frame_state;
 
     /* Make entries in Protocol column and Info column on summary display */
     col_set_str(pinfo->cinfo, COL_PROTOCOL, "CIGI");
 
+    /* The version and byte order are carried from earlier frames. Remember
+     * them on the first pass and restore them on later passes. */
+    frame_state = (cigi_frame_state_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_cigi, pinfo->curr_layer_num);
+    if (frame_state == NULL) {
+        if (!PINFO_FD_VISITED(pinfo)) {
+            frame_state = wmem_new(wmem_file_scope(), cigi_frame_state_t);
+            frame_state->version = cigi_version;
+            frame_state->minor_version = cigi_minor_version;
+            frame_state->byte_order = cigi_byte_order;
+            p_add_proto_data(wmem_file_scope(), pinfo, proto_cigi, pinfo->curr_layer_num, frame_state);
+        }
+    } else {
+        /* Values set by the preferences are not stale */
+        if (global_cigi_version == CIGI_VERSION_FROM_PACKET) {
+            cigi_version = frame_state->version;
+            cigi_minor_version = frame_state->minor_version;
+        }
+        if (global_cigi_byte_order == CIGI_BYTE_ORDER_FROM_PACKET)
+            cigi_byte_order = frame_state->byte_order;
+    }
+
     /* If we have the start of frame or IG Control packet set the version
      * XXX - If another version of cigi is added to this dissector be sure to
      * place the IG Control and SOF packet id's in this comparison. */
-    if ( ( packet_id == CIGI2_PACKET_ID_IG_CONTROL || packet_id == CIGI2_PACKET_ID_START_OF_FRAME || packet_id == CIGI3_PACKET_ID_IG_CONTROL || packet_id == CIGI3_PACKET_ID_START_OF_FRAME ) && global_cigi_version == CIGI_VERSION_FROM_PACKET ) {
-        cigi_version = tvb_get_uint8(tvb, 2);
-    }
-    else if ((packet_id == CIGI4_PACKET_ID_IG_CONTROL || packet_id == CIGI4_PACKET_ID_START_OF_FRAME) && global_cigi_version == CIGI_VERSION_FROM_PACKET) {
-        cigi_version = tvb_get_uint8(tvb, 4);
+    if ( global_cigi_version == CIGI_VERSION_FROM_PACKET ) {
+        /* CIGI 2 and 3 have a one octet packet id at offset 0, CIGI 4 a two
+         * octet packet id at offset 2 (0x0000 and 0xFFFF in either byte order) */
+        uint8_t first_id = tvb_get_uint8(tvb, 0);
+        uint16_t cigi4_id = tvb_get_ntohs(tvb, 2);
+
+        if ( first_id == CIGI3_PACKET_ID_IG_CONTROL || first_id == CIGI3_PACKET_ID_START_OF_FRAME ) {
+            cigi_version = tvb_get_uint8(tvb, 2);
+        } else if ( cigi4_id == CIGI4_PACKET_ID_IG_CONTROL || cigi4_id == CIGI4_PACKET_ID_START_OF_FRAME ) {
+            cigi_version = tvb_get_uint8(tvb, 4);
+        }
     }
 
     /* Format the Info String */
@@ -3112,14 +3101,14 @@ cigi_add_tree(tvbuff_t *tvb, proto_tree *cigi_tree)
 
         /* a cigi packet must be at least 2 bytes long
            ( 1 - packet_id; 2 - packet_size ) */
-        if ( packet_size < 2 )
+        if ( packet_size < 2 || ( ( packet_id == 1 || packet_id == 101 ) && packet_size < 3 ) )
             return;
 
         /* If we have the start of frame or IG Control packet set the version.
          * Since we have no cigi version we assume that packet id 1 is the
          * IG Control and packet id 101 is the Start of Frame. */
         if ( ( packet_id == 1 || packet_id == 101 ) && global_cigi_version == CIGI_VERSION_FROM_PACKET ) {
-            cigi_version = tvb_get_uint8(tvb, 2);
+            cigi_version = tvb_get_uint8(tvb, offset + 2);
         }
 
         /* Add the subtree for the packet */
@@ -3197,7 +3186,7 @@ cigi2_add_tree(tvbuff_t *tvb, packet_info *pinfo, proto_tree *cigi_tree)
 
         /* If we have the start of frame or IG Control packet set the version */
         if ( ( packet_id == CIGI2_PACKET_ID_IG_CONTROL || packet_id == CIGI2_PACKET_ID_START_OF_FRAME ) && global_cigi_version == CIGI_VERSION_FROM_PACKET ) {
-            cigi_version = tvb_get_uint8(tvb, 2);
+            cigi_version = tvb_get_uint8(tvb, offset + 2);
         }
 
         /* Add the subtree for the packet */
@@ -3387,10 +3376,10 @@ cigi2_add_tree(tvbuff_t *tvb, packet_info *pinfo, proto_tree *cigi_tree)
             offset = cigi2_add_collision_detection_volume_response(tvb, cigi_packet_tree, offset);
             break;
         case CIGI2_PACKET_ID_IMAGE_GENERATOR_MESSAGE:
-            offset = cigi2_add_image_generator_message(tvb, cigi_packet_tree, offset);
+            offset = cigi2_add_image_generator_message(tvb, pinfo, cigi_packet_tree, offset);
             break;
         default:
-            offset = cigi_add_data(next_tvb, cigi_packet_tree, 0);
+            offset += cigi_add_data(next_tvb, cigi_packet_tree, 0);
             break;
         }
 
@@ -3428,18 +3417,17 @@ cigi3_add_tree(tvbuff_t *tvb, packet_info *pinfo, proto_tree *cigi_tree)
 
         packet_id = tvb_get_uint8(tvb, offset);
         packet_size = tvb_get_uint8(tvb, offset + 1);
-        byte_swap = tvb_get_ntohs(tvb, offset + 6);
 
         /* If we have the start of frame or IG Control packet set the version */
         if ( ( packet_id == CIGI3_PACKET_ID_IG_CONTROL || packet_id == CIGI3_PACKET_ID_START_OF_FRAME ) && global_cigi_version == CIGI_VERSION_FROM_PACKET ) {
-            cigi_version = tvb_get_uint8(tvb, 2);
+            cigi_version = tvb_get_uint8(tvb, offset + 2);
 
             /* CIGI Minor Version first appeared in CIGI 3.2. Note: It is in a
              * different location in IG Control vs Start of Frame. */
             if ( packet_size == CIGI3_2_PACKET_SIZE_IG_CONTROL && packet_id == CIGI3_PACKET_ID_IG_CONTROL ) {
-               cigi_minor_version = tvb_get_uint8(tvb, 4) >> 4;
+               cigi_minor_version = tvb_get_uint8(tvb, offset + 4) >> 4;
             } else if ( packet_size == CIGI3_2_PACKET_SIZE_START_OF_FRAME && packet_id == CIGI3_PACKET_ID_START_OF_FRAME ) {
-               cigi_minor_version = tvb_get_uint8(tvb, 5) >> 4;
+               cigi_minor_version = tvb_get_uint8(tvb, offset + 5) >> 4;
             } else {
                /* CIGI version prior to 3.2 */
                cigi_minor_version = 0;
@@ -3448,6 +3436,7 @@ cigi3_add_tree(tvbuff_t *tvb, packet_info *pinfo, proto_tree *cigi_tree)
 
         /* If we have the SOF or IG Control packet set the byte order */
         if ( ( packet_id == CIGI3_PACKET_ID_IG_CONTROL || packet_id == CIGI3_PACKET_ID_START_OF_FRAME ) && global_cigi_byte_order == CIGI_BYTE_ORDER_FROM_PACKET ) {
+            byte_swap = tvb_get_ntohs(tvb, offset + 6);
             if ( byte_swap == CIGI3_BYTE_SWAP_BIG_ENDIAN ) {
                 cigi_byte_order = ENC_BIG_ENDIAN;
             } else if ( byte_swap == CIGI3_BYTE_SWAP_LITTLE_ENDIAN ) {
@@ -3650,8 +3639,12 @@ cigi3_add_tree(tvbuff_t *tvb, packet_info *pinfo, proto_tree *cigi_tree)
             expert_add_info(pinfo, ti, &ei_cigi_invalid_len);
             break;
         }
-        /* If packet_size != packet_len for the fixed size packet IDs, attempt
-         * to dissect normally then add an expert info and abort afterwards below. */
+        /* The size field must match the size defined for the fixed size
+         * packet IDs, otherwise the next packet is at an unknown offset. */
+        if ((unsigned)packet_size != packet_length) {
+            expert_add_info(pinfo, ti, &ei_cigi_invalid_len);
+            break;
+        }
         offset++;
         next_tvb = tvb_new_subset_length(tvb, offset, packet_length - 2);
 
@@ -4436,7 +4429,7 @@ cigi2_add_collision_detection_volume_response(tvbuff_t *tvb, proto_tree *tree, i
 
 /* CIGI2 Image Generator Message */
 static int
-cigi2_add_image_generator_message(tvbuff_t *tvb, proto_tree *tree, int offset)
+cigi2_add_image_generator_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset)
 {
     uint8_t packet_size = 0;
 
@@ -4444,8 +4437,11 @@ cigi2_add_image_generator_message(tvbuff_t *tvb, proto_tree *tree, int offset)
 
     /* An image generator packet cannot be less than 4 bytes ( because every cigi packet
      * has a packet id (1 byte) and a packet size (1 byte) ). */
-    if ( packet_size < 4 )
-        return -1;
+    if ( packet_size < 4 ) {
+        proto_tree_add_expert_format(tree, pinfo, &ei_cigi_invalid_len, tvb, offset, 0,
+            "Image Generator Message packet size %u is less than 4", packet_size);
+        return offset;
+    }
 
     proto_tree_add_item(tree, hf_cigi2_image_generator_message_id, tvb, offset, 2, ENC_BIG_ENDIAN);
     offset += 2;
@@ -6651,11 +6647,12 @@ cigi4_add_symbol_text_definition(tvbuff_t* tvb, packet_info* pinfo _U_, proto_tr
 
 /* CIGI3_3 Symbol Circle Definition */
 static int
-cigi3_3_add_symbol_circle_definition(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, void *data _U_)
+cigi3_3_add_symbol_circle_definition(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
     unsigned offset = 0;
 
     int ncircles, c;
+    bool too_many = false;
 
     if (cigi_minor_version < 3) {
         return offset;
@@ -6679,9 +6676,13 @@ cigi3_3_add_symbol_circle_definition(tvbuff_t *tvb, packet_info *pinfo _U_, prot
     ncircles = tvb_reported_length_remaining(tvb, offset) / 24;
 
     /* The length of tvb is determined by a 1 octet packet length value and
-     * thus there should be fewer than 10 circles (CIGI 3.3 4.1.31)
+     * thus there should be fewer than 10 circles (CIGI 3.3 4.1.31).
+     * The tvb can be longer when reached through the dissector table.
      */
-    DISSECTOR_ASSERT_CMPINT(ncircles, <, 10);
+    if (ncircles > (int)array_length(hf_cigi3_3_symbol_circle_definition_center_u)) {
+        ncircles = (int)array_length(hf_cigi3_3_symbol_circle_definition_center_u);
+        too_many = true;
+    }
 
     for (c = 0; c < ncircles; c++) {
         proto_tree_add_item(tree, hf_cigi3_3_symbol_circle_definition_center_u[c], tvb, offset, 4, cigi_byte_order);
@@ -6701,6 +6702,12 @@ cigi3_3_add_symbol_circle_definition(tvbuff_t *tvb, packet_info *pinfo _U_, prot
 
         proto_tree_add_item(tree, hf_cigi3_3_symbol_circle_definition_end_angle[c], tvb, offset, 4, cigi_byte_order);
         offset += 4;
+    }
+
+    if (too_many) {
+        proto_tree_add_expert_format_remaining(tree, pinfo, &ei_cigi_invalid_len, tvb, offset,
+            "Too many circles (at most %u)", (unsigned)array_length(hf_cigi3_3_symbol_circle_definition_center_u));
+        offset = tvb_reported_length(tvb);
     }
 
     return offset;
@@ -6769,11 +6776,12 @@ cigi4_add_symbol_circle_definition(tvbuff_t* tvb, packet_info* pinfo _U_, proto_
 
 /* CIGI3_3 Symbol Line Definition */
 static int
-cigi3_3_add_symbol_line_definition(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, void *data _U_)
+cigi3_3_add_symbol_line_definition(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
     unsigned offset = 0;
 
     int nvertices, v;
+    bool too_many = false;
 
     if (cigi_minor_version < 3) {
         return offset;
@@ -6797,9 +6805,13 @@ cigi3_3_add_symbol_line_definition(tvbuff_t *tvb, packet_info *pinfo _U_, proto_
     nvertices = tvb_reported_length_remaining(tvb, offset) / 8;
 
     /* The length of tvb is determined by a 1 octet packet length value and
-     * thus there should be fewer than 30 vertices (CIGI 3.3 4.1.32)
+     * thus there should be fewer than 30 vertices (CIGI 3.3 4.1.32).
+     * The tvb can be longer when reached through the dissector table.
      */
-    DISSECTOR_ASSERT_CMPINT(nvertices, <, 30);
+    if (nvertices > (int)array_length(hf_cigi3_3_symbol_line_definition_vertex_u)) {
+        nvertices = (int)array_length(hf_cigi3_3_symbol_line_definition_vertex_u);
+        too_many = true;
+    }
 
     for(v=0; v<nvertices; v++) {
         proto_tree_add_item(tree, hf_cigi3_3_symbol_line_definition_vertex_u[v], tvb, offset, 4, cigi_byte_order);
@@ -6807,6 +6819,12 @@ cigi3_3_add_symbol_line_definition(tvbuff_t *tvb, packet_info *pinfo _U_, proto_
 
         proto_tree_add_item(tree, hf_cigi3_3_symbol_line_definition_vertex_v[v], tvb, offset, 4, cigi_byte_order);
         offset += 4;
+    }
+
+    if (too_many) {
+        proto_tree_add_expert_format_remaining(tree, pinfo, &ei_cigi_invalid_len, tvb, offset,
+            "Too many vertices (at most %u)", (unsigned)array_length(hf_cigi3_3_symbol_line_definition_vertex_u));
+        offset = tvb_reported_length(tvb);
     }
 
     return offset;
@@ -7181,7 +7199,7 @@ cigi4_add_symbol_circle_textured(tvbuff_t* tvb, packet_info *pinfo _U_, proto_tr
     ncircles = tvb_reported_length_remaining(tvb, offset) / 40;
 
     for (c = 0; c < ncircles; c++) {
-        tf = proto_tree_add_item(tree, hf_cigi4_symbol_circle_textured_definition_circles, tvb, offset, 1, cigi_byte_order);
+        tf = proto_tree_add_item(tree, hf_cigi4_symbol_circle_textured_definition_circles, tvb, offset, 40, cigi_byte_order);
         proto_item_append_text(tf, " %u", c);
         field_tree = proto_item_add_subtree(tf, ett_cigi4_symbol_circle_textured_definition_circles);
 
@@ -7249,7 +7267,7 @@ cigi4_add_symbol_polygon_textured(tvbuff_t* tvb, packet_info* pinfo _U_, proto_t
     nvertices = tvb_reported_length_remaining(tvb, offset) / 16;
 
     for (v = 0; v < nvertices; v++) {
-        tf = proto_tree_add_item(tree, hf_cigi4_symbol_polygon_textured_definition_vertices, tvb, offset, 1, cigi_byte_order);
+        tf = proto_tree_add_item(tree, hf_cigi4_symbol_polygon_textured_definition_vertices, tvb, offset, 16, cigi_byte_order);
         proto_item_append_text(tf, " %u", v);
         field_tree = proto_item_add_subtree(tf, ett_cigi4_symbol_polygon_textured_definition_vertices);
 
@@ -8265,9 +8283,9 @@ cigi4_add_tree(tvbuff_t *tvb, packet_info *pinfo, proto_tree *cigi_tree)
      * a new packet to dissect. */
     while ( offset < length ) {
 
-        byte_swap = tvb_get_ntohs(tvb, offset);
-        /* If we have the SOF or IG Control packet set the byte order */
-        //if ((packet_id == CIGI4_PACKET_ID_IG_CONTROL || packet_id == CIGI4_PACKET_ID_START_OF_FRAME) && global_cigi_byte_order == CIGI_BYTE_ORDER_FROM_PACKET) {
+        /* The first packet is the SOF or IG Control packet; it sets the byte order */
+        if (offset == 0) {
+            byte_swap = tvb_get_ntohs(tvb, offset);
             //If the parser detects a zero in the "leftmost" byte, then the message is in Big Endian byte
             if ((byte_swap & 0xFF00) == 0) {
                 cigi_byte_order = ENC_BIG_ENDIAN;
@@ -8275,17 +8293,17 @@ cigi4_add_tree(tvbuff_t *tvb, packet_info *pinfo, proto_tree *cigi_tree)
             else {
                 cigi_byte_order = ENC_LITTLE_ENDIAN;
             }
-        //}
+        }
         packet_id = tvb_get_uint16(tvb, offset + 2, cigi_byte_order);
         packet_size = tvb_get_uint16(tvb, offset, cigi_byte_order);
 
         /* If we have the start of frame or IG Control packet set the version */
         if ( ( packet_id == CIGI4_PACKET_ID_IG_CONTROL || packet_id == CIGI4_PACKET_ID_START_OF_FRAME ) && global_cigi_version == CIGI_VERSION_FROM_PACKET ) {
-            cigi_version = tvb_get_uint8(tvb, 4);
+            cigi_version = tvb_get_uint8(tvb, offset + 4);
 
             if (( packet_size == CIGI4_PACKET_SIZE_IG_CONTROL && packet_id == CIGI4_PACKET_ID_IG_CONTROL ) ||
                 ( packet_size == CIGI4_PACKET_SIZE_START_OF_FRAME && packet_id == CIGI4_PACKET_ID_START_OF_FRAME )) {
-               cigi_minor_version = tvb_get_uint8(tvb, 7) >> 4;
+               cigi_minor_version = tvb_get_uint8(tvb, offset + 7) >> 4;
             } else {
                cigi_minor_version = 0;
             }
@@ -8485,12 +8503,16 @@ cigi4_add_tree(tvbuff_t *tvb, packet_info *pinfo, proto_tree *cigi_tree)
             expert_add_info(pinfo, ti, &ei_cigi_invalid_len);
             break;
         }
+        /* The size field must match the size defined for the fixed size
+         * packet IDs, otherwise the next packet is at an unknown offset. */
+        if ((unsigned)packet_size != packet_length) {
+            expert_add_info(pinfo, ti, &ei_cigi_invalid_len);
+            break;
+        }
         offset += 2;
 
         proto_tree_add_item(cigi_packet_tree, hf_cigi4_packet_id, tvb, offset, 2, cigi_byte_order);
         offset += 2;
-        /* If packet_size != packet_len for the fixed size packet IDs, attempt
-         * to dissect normally then add an expert info and abort afterwards below. */
         next_tvb = tvb_new_subset_length(tvb, offset, packet_length - 4);
 
         int dissected = dissector_try_uint_with_data(cigi4_packet_id_table, packet_id,
@@ -9492,7 +9514,7 @@ proto_register_cigi(void)
         },
         { &hf_cigi3_short_component_control_component_class,
             { "Component Class", "cigi.short_component_control.component_class",
-                FT_UINT8, BASE_DEC, VALS(cigi3_short_component_control_component_class_vals), 0x0f,
+                FT_UINT8, BASE_DEC, VALS(cigi3_component_control_component_class_vals), 0x0f,
                 "Identifies the type of object to which the Instance ID parameter refers", HFILL }
         },
         { &hf_cigi3_short_component_control_component_state,
@@ -9514,7 +9536,7 @@ proto_register_cigi(void)
         /* CIGI3_3 Short Component Control */
         { &hf_cigi3_3_short_component_control_component_class,
             { "Component Class", "cigi.short_component_control.component_class",
-                FT_UINT8, BASE_DEC, VALS(cigi3_3_short_component_control_component_class_vals), 0x3f,
+                FT_UINT8, BASE_DEC, VALS(cigi3_3_component_control_component_class_vals), 0x3f,
                 "Identifies the type of object to which the Instance ID parameter refers", HFILL }
         },
 
@@ -9858,17 +9880,17 @@ proto_register_cigi(void)
         },
 
         /* CIGI4 Velocity Control */
-        { & hf_cigi4_velocity_control,
+        { &hf_cigi4_velocity_control,
             { "Rate Control", "cigi.rate_control",
                 FT_NONE, BASE_NONE, NULL, 0x0,
                 "Velocity Control Packet", HFILL }
         },
-        { & hf_cigi4_velocity_control_entity_id,
+        { &hf_cigi4_velocity_control_entity_id,
             { "Entity ID", "cigi.rate_control.entity_id",
                 FT_UINT16, BASE_DEC, NULL, 0x0,
                 "Specifies the entity to which the rate should be applied", HFILL }
         },
-        { & hf_cigi4_velocity_control_part_id,
+        { &hf_cigi4_velocity_control_part_id,
             { "Articulated Part ID", "cigi.rate_control.part_id",
                 FT_UINT8, BASE_DEC, NULL, 0x0,
                 "Specifies the articulated part to which the rate should be applied", HFILL }
@@ -9878,42 +9900,42 @@ proto_register_cigi(void)
                 FT_UINT8, BASE_HEX, NULL, 0x0,
                 NULL, HFILL }
         },
-        { & hf_cigi4_velocity_control_apply_to_part,
+        { &hf_cigi4_velocity_control_apply_to_part,
             { "Apply to Articulated Part", "cigi.rate_control.apply_to_part",
                 FT_BOOLEAN, 8, NULL, 0x01,
                 "Determines whether the rate is applied to the articulated part specified by the Articulated Part ID parameter", HFILL }
         },
-        { & hf_cigi4_velocity_control_coordinate_system,
+        { &hf_cigi4_velocity_control_coordinate_system,
             { "Coordinate System", "cigi.rate_control.coordinate_system",
                 FT_BOOLEAN, 8, TFS(&local_worldparent_tfs), 0x02,
                 "Specifies the reference coordinate system to which the linear and angular rates are applied", HFILL }
         },
-        { & hf_cigi4_velocity_control_x_rate,
+        { &hf_cigi4_velocity_control_x_rate,
             { "X Linear Rate (m/s)", "cigi.rate_control.x_rate",
                 FT_FLOAT, BASE_NONE, NULL, 0x0,
                 "Specifies the X component of a linear velocity vector", HFILL }
         },
-        { & hf_cigi4_velocity_control_y_rate,
+        { &hf_cigi4_velocity_control_y_rate,
             { "Y Linear Rate (m/s)", "cigi.rate_control.y_rate",
                 FT_FLOAT, BASE_NONE, NULL, 0x0,
                 "Specifies the Y component of a linear velocity vector", HFILL }
         },
-        { & hf_cigi4_velocity_control_z_rate,
+        { &hf_cigi4_velocity_control_z_rate,
             { "Z Linear Rate (m/s)", "cigi.rate_control.z_rate",
                 FT_FLOAT, BASE_NONE, NULL, 0x0,
                 "Specifies the Z component of a linear velocity vector", HFILL }
         },
-        { & hf_cigi4_velocity_control_roll_rate,
+        { &hf_cigi4_velocity_control_roll_rate,
             { "Roll Angular Rate (degrees/s)", "cigi.rate_control.roll_rate",
                 FT_FLOAT, BASE_NONE, NULL, 0x0,
                 "Specifies the angle of rotation of the articulated part submodel about its X axis after yaw and pitch have been applied", HFILL }
         },
-        { & hf_cigi4_velocity_control_pitch_rate,
+        { &hf_cigi4_velocity_control_pitch_rate,
             { "Pitch Angular Rate (degrees/s)", "cigi.rate_control.pitch_rate",
                 FT_FLOAT, BASE_NONE, NULL, 0x0,
                 "Specifies the angle of rotation of the articulated part submodel about its Y axis after yaw has been applied", HFILL }
         },
-        { & hf_cigi4_velocity_control_yaw_rate,
+        { &hf_cigi4_velocity_control_yaw_rate,
             { "Yaw Angular Rate (degrees/s)", "cigi.rate_control.yaw_rate",
                 FT_FLOAT, BASE_NONE, NULL, 0x0,
                 "Specifies the angle of rotation of the articulated part about its Z axis when its X axis is parallel to that of the entity", HFILL }
@@ -12485,6 +12507,11 @@ proto_register_cigi(void)
         },
 
         /* CIGI4 Symbol Circle Definition */
+        { &hf_cigi4_symbol_circle_definition_circles,
+            { "Circles", "cigi.symbol_circle_def.circles",
+                FT_BYTES, BASE_NONE, NULL, 0x0,
+                NULL, HFILL }
+        },
 
         /* CIGI3_3 Symbol Line Definition */
         { &hf_cigi3_3_symbol_line_definition,

@@ -135,6 +135,11 @@ static GHashTable* hash_packet;
 #define NTLMSSP_NEGOTIATE_KEY_EXCH                 0x40000000 // V
 #define NTLMSSP_NEGOTIATE_56                       0x80000000 // W
 
+/* [MS-NLMP] 2.2.2.1 MsvAvFlags */
+#define MSV_AV_FLAGS_CONSTRAINED_AUTHENTICATION 0x00000001
+#define MSV_AV_FLAGS_MIC_PRESENT                0x00000002
+#define MSV_AV_FLAGS_UNTRUSTED_TARGET_SPN       0x00000004
+
 static int proto_ntlmssp;
 static int hf_ntlmssp_auth;
 static int hf_ntlmssp_message_type;
@@ -216,6 +221,9 @@ static int hf_ntlmssp_challenge_target_info_dns_computer_name;
 static int hf_ntlmssp_challenge_target_info_dns_domain_name;
 static int hf_ntlmssp_challenge_target_info_dns_tree_name;
 static int hf_ntlmssp_challenge_target_info_flags;
+static int hf_ntlmssp_challenge_target_info_flags_constrained_authentication;
+static int hf_ntlmssp_challenge_target_info_flags_mic_present;
+static int hf_ntlmssp_challenge_target_info_flags_untrusted_target_spn;
 static int hf_ntlmssp_challenge_target_info_timestamp;
 static int hf_ntlmssp_challenge_target_info_restrictions;
 static int hf_ntlmssp_challenge_target_info_target_name;
@@ -231,6 +239,9 @@ static int hf_ntlmssp_ntlmv2_response_dns_computer_name;
 static int hf_ntlmssp_ntlmv2_response_dns_domain_name;
 static int hf_ntlmssp_ntlmv2_response_dns_tree_name;
 static int hf_ntlmssp_ntlmv2_response_flags;
+static int hf_ntlmssp_ntlmv2_response_flags_constrained_authentication;
+static int hf_ntlmssp_ntlmv2_response_flags_mic_present;
+static int hf_ntlmssp_ntlmv2_response_flags_untrusted_target_spn;
 static int hf_ntlmssp_ntlmv2_response_timestamp;
 static int hf_ntlmssp_ntlmv2_response_restrictions;
 static int hf_ntlmssp_ntlmv2_response_target_name;
@@ -270,6 +281,7 @@ static int hf_ntlmssp_NTLM_REMOTE_SUPPLEMENTAL_CREDENTIAL_EncryptedCreds;
 
 static int ett_ntlmssp;
 static int ett_ntlmssp_negotiate_flags;
+static int ett_ntlmssp_av_flags;
 static int ett_ntlmssp_string;
 static int ett_ntlmssp_blob;
 static int ett_ntlmssp_version;
@@ -332,7 +344,7 @@ typedef struct _ntlmssp_info {
    decrypted it once */
 typedef struct _ntlmssp_packet_info {
   uint8_t  *decrypted_payload;
-  uint8_t   payload_len;
+  uint32_t  payload_len;
   uint8_t   verifier[NTLMSSP_KEY_LEN];
   bool      payload_decrypted;
   bool      verifier_decrypted;
@@ -611,7 +623,7 @@ get_md4pass_list(wmem_allocator_t *pool, md4_pass** p_pass_list)
     return 0;
   }
   i = 0;
-  *p_pass_list = (md4_pass *)wmem_alloc0(pool, nb_pass*sizeof(md4_pass));
+  *p_pass_list = wmem_alloc0_array(pool, md4_pass, nb_pass);
   pass_list = *p_pass_list;
 
   /* Add UAT credentials */
@@ -692,6 +704,8 @@ create_ntlmssp_v2_key(const uint8_t *serverchallenge, const uint8_t *clientchall
   const md4_pass   *used_md4 = NULL;
   uint32_t          nb_pass = 0;
   bool              found = false;
+  uint8_t          *nt_proof_input;
+  size_t            nt_proof_input_len;
 
   /* We are going to try password encrypted in keytab as well, it's an idea of Stefan Metzmacher <metze@samba.org>
    * The idea is to be able to test all the key of domain in once and to be able to decode the NTLM dialogs */
@@ -722,6 +736,18 @@ create_ntlmssp_v2_key(const uint8_t *serverchallenge, const uint8_t *clientchall
     /* Unable to calculate the session not enough space in buffer, note this is unlikely to happen but ......*/
     return;
   }
+
+  /* The NT proof is computed over the server challenge followed by the
+   * NTLMv2 response after the NT proof itself (the NTLMv2_CLIENT_CHALLENGE,
+   * which includes the AV pairs, so its length is variable.) */
+  if (ntlm_response->length <= NTLMSSP_KEY_LEN) {
+    return;
+  }
+  nt_proof_input_len = 8 + ntlm_response->length - NTLMSSP_KEY_LEN;
+  nt_proof_input = (uint8_t *)wmem_alloc(pinfo->pool, nt_proof_input_len);
+  memcpy(nt_proof_input, serverchallenge, 8);
+  memcpy(nt_proof_input + 8, ntlm_response->contents + NTLMSSP_KEY_LEN, ntlm_response->length - NTLMSSP_KEY_LEN);
+
   while (i < nb_pass) {
     ws_debug("Turn %d", i);
     used_md4 = &pass_list[i];
@@ -748,10 +774,7 @@ create_ntlmssp_v2_key(const uint8_t *serverchallenge, const uint8_t *clientchall
     ws_log_buffer(lm_challenge_response, 24, "LM Response");
 
     /* NT proof = First NTLMSSP_KEY_LEN bytes of NT response */
-    memset(buf, 0, BUF_SIZE);
-    memcpy(buf, serverchallenge, 8);
-    memcpy(buf+8, ntlm_response->contents+NTLMSSP_KEY_LEN, MIN(BUF_SIZE - 8, ntlm_response->length-NTLMSSP_KEY_LEN));
-    if (ws_hmac_buffer(GCRY_MD_MD5, nt_proof, buf, ntlm_response->length-8, ntowfv2, NTLMSSP_KEY_LEN)) {
+    if (ws_hmac_buffer(GCRY_MD_MD5, nt_proof, nt_proof_input, nt_proof_input_len, ntowfv2, NTLMSSP_KEY_LEN)) {
       return;
     }
     ws_log_buffer(nt_proof, NTLMSSP_KEY_LEN, "NT proof");
@@ -895,7 +918,7 @@ create_ntlmssp_v1_key(const uint8_t *serverchallenge, const uint8_t *clientchall
     }
   }
 
-  if ((flags & NTLMSSP_NEGOTIATE_LM_KEY && !(flags & NoLMResponseNTLMv1)) || !(flags & NTLMSSP_NEGOTIATE_EXTENDED_SESSIONSECURITY)  || !(flags & NTLMSSP_NEGOTIATE_NTLM)) {
+  if ((flags & NTLMSSP_NEGOTIATE_LM_KEY && !NoLMResponseNTLMv1) || !(flags & NTLMSSP_NEGOTIATE_EXTENDED_SESSIONSECURITY)  || !(flags & NTLMSSP_NEGOTIATE_NTLM)) {
     /* Create a LM hash of the input password, even if empty */
     // LMOWFv1 as defined in https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/464551a8-9fc4-428e-b3d3-bc5bfb2e73a5
     /* LM hash requires plaintext password; skip if only NT hash is available */
@@ -1594,25 +1617,42 @@ static int *ntlmssp_hf_ntlmv2_response_hf_ptr_array[] = {
   &hf_ntlmssp_ntlmv2_response_channel_bindings
 };
 
+static int * const ntlmssp_challenge_av_flags[] = {
+  &hf_ntlmssp_challenge_target_info_flags_constrained_authentication,
+  &hf_ntlmssp_challenge_target_info_flags_mic_present,
+  &hf_ntlmssp_challenge_target_info_flags_untrusted_target_spn,
+  NULL
+};
+
+static int * const ntlmssp_ntlmv2_av_flags[] = {
+  &hf_ntlmssp_ntlmv2_response_flags_constrained_authentication,
+  &hf_ntlmssp_ntlmv2_response_flags_mic_present,
+  &hf_ntlmssp_ntlmv2_response_flags_untrusted_target_spn,
+  NULL
+};
+
 typedef struct _tif {
   int   *ett;
   int   *hf_item_type;
   int   *hf_item_length;
   int  **hf_attr_array_p;
+  int   * const *av_flags;
 } tif_t;
 
 static tif_t ntlmssp_challenge_target_info_tif = {
   &ett_ntlmssp_challenge_target_info_item,
   &hf_ntlmssp_challenge_target_info_item_type,
   &hf_ntlmssp_challenge_target_info_item_len,
-  ntlmssp_hf_challenge_target_info_hf_ptr_array
+  ntlmssp_hf_challenge_target_info_hf_ptr_array,
+  ntlmssp_challenge_av_flags
 };
 
 static tif_t ntlmssp_ntlmv2_response_tif = {
   &ett_ntlmssp_ntlmv2_response_item,
   &hf_ntlmssp_ntlmv2_response_item_type,
   &hf_ntlmssp_ntlmv2_response_item_len,
-  ntlmssp_hf_ntlmv2_response_hf_ptr_array
+  ntlmssp_hf_ntlmv2_response_hf_ptr_array,
+  ntlmssp_ntlmv2_av_flags
 };
 
 /** See [MS-NLMP] 2.2.2.1 */
@@ -1677,11 +1717,21 @@ dissect_ntlmssp_target_info_list(tvbuff_t *_tvb, packet_info *pinfo, proto_tree 
         break;
 
       case NTLM_TARGET_INFO_FLAGS:
-        proto_tree_add_item(target_info_tree, *hf_array_p[item_type], tvb, content_offset, content_length, ENC_LITTLE_ENDIAN);
-      break;
+        if (content_length == 4) {
+          proto_tree_add_bitmask(target_info_tree, tvb, content_offset, *hf_array_p[item_type],
+                                 ett_ntlmssp_av_flags, tif_p->av_flags, ENC_LITTLE_ENDIAN);
+        } else {
+          proto_tree_add_item(target_info_tree, *hf_array_p[item_type], tvb, content_offset, content_length, ENC_LITTLE_ENDIAN);
+        }
+        break;
 
       case NTLM_TARGET_INFO_TIMESTAMP:
-        dissect_nttime(tvb, target_info_tree, content_offset, *hf_array_p[item_type], ENC_LITTLE_ENDIAN);
+        if (content_length == 8) {
+          dissect_nttime(tvb, target_info_tree, content_offset, *hf_array_p[item_type], ENC_LITTLE_ENDIAN);
+        } else {
+          proto_tree_add_expert(target_info_tree, pinfo, &ei_ntlmssp_target_info_attr,
+                                tvb, content_offset, content_length);
+        }
         break;
 
       case NTLM_TARGET_INFO_RESTRICTIONS:
@@ -1952,6 +2002,15 @@ dissect_ntlmssp_challenge (tvbuff_t *tvb, packet_info *pinfo, int offset,
         if (conv_ntlmssp_info->rc4_handle_client && conv_ntlmssp_info->rc4_handle_server) {
           conv_ntlmssp_info->server_dest_port = pinfo->destport;
           conv_ntlmssp_info->rc4_state_initialized = true;
+        } else {
+          if (conv_ntlmssp_info->rc4_handle_client) {
+            gcry_cipher_close(conv_ntlmssp_info->rc4_handle_client);
+            conv_ntlmssp_info->rc4_handle_client = NULL;
+          }
+          if (conv_ntlmssp_info->rc4_handle_server) {
+            gcry_cipher_close(conv_ntlmssp_info->rc4_handle_server);
+            conv_ntlmssp_info->rc4_handle_server = NULL;
+          }
         }
       }
     }
@@ -2324,7 +2383,9 @@ dissect_ntlmssp_auth (tvbuff_t *tvb, packet_info *pinfo, int offset,
         if (conv_ntlmssp_info->rc4_state_initialized) {
           /* XXX - Do we really need to reinitialize the cipher contexts? */
           gcry_cipher_close(conv_ntlmssp_info->rc4_handle_server);
+          conv_ntlmssp_info->rc4_handle_server = NULL;
           gcry_cipher_close(conv_ntlmssp_info->rc4_handle_client);
+          conv_ntlmssp_info->rc4_handle_client = NULL;
         }
         conv_ntlmssp_info->rc4_state_initialized = false;
         ntlmssp_create_session_key(pinfo,
@@ -2355,6 +2416,15 @@ dissect_ntlmssp_auth (tvbuff_t *tvb, packet_info *pinfo, int offset,
           if (conv_ntlmssp_info->rc4_handle_server && conv_ntlmssp_info->rc4_handle_client) {
             conv_ntlmssp_info->server_dest_port = pinfo->destport;
             conv_ntlmssp_info->rc4_state_initialized = true;
+          } else {
+            if (conv_ntlmssp_info->rc4_handle_server) {
+              gcry_cipher_close(conv_ntlmssp_info->rc4_handle_server);
+              conv_ntlmssp_info->rc4_handle_server = NULL;
+            }
+            if (conv_ntlmssp_info->rc4_handle_client) {
+              gcry_cipher_close(conv_ntlmssp_info->rc4_handle_client);
+              conv_ntlmssp_info->rc4_handle_client = NULL;
+            }
           }
         }
       }
@@ -2445,7 +2515,7 @@ static void
 decrypt_verifier(tvbuff_t *tvb, packet_info *pinfo);
 
 static int
-dissect_ntlmssp_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
+dissect_ntlmssp_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
 {
   volatile int          offset              = 0;
   proto_tree *volatile  ntlmssp_tree        = NULL;
@@ -2457,6 +2527,13 @@ dissect_ntlmssp_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
   uint32_t              ntlm_magic_size     = 4;
   uint32_t              ntlm_signature_size = 8;
   uint32_t              ntlm_seq_size       = 4;
+  gssapi_encrypt_info_t *encrypt_info        = (gssapi_encrypt_info_t *)data;
+  tvbuff_t             *decr_tvb;
+
+  if (encrypt_info != NULL) {
+    encrypt_info->gssapi_data_encrypted = true;
+    encrypt_info->gssapi_decrypted_tvb = NULL;
+  }
 
   length = tvb_captured_length (tvb);
   /* signature + seq + real payload */
@@ -2502,7 +2579,11 @@ dissect_ntlmssp_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
     memset(key, 0, sizeof(key));
     tvb_memcpy(tvb, key, offset, ntlm_signature_size + ntlm_seq_size);
     /* Try to decrypt */
-    decrypt_data_payload (tvb, offset+(ntlm_signature_size + ntlm_seq_size), encrypted_block_length-(ntlm_signature_size + ntlm_seq_size), pinfo, ntlmssp_tree, key);
+    decr_tvb = decrypt_data_payload (tvb, offset+(ntlm_signature_size + ntlm_seq_size), encrypted_block_length-(ntlm_signature_size + ntlm_seq_size), pinfo, ntlmssp_tree, key);
+    /* Return the plaintext to the protocol using this GSS-API wrapper. */
+    if (encrypt_info != NULL) {
+      encrypt_info->gssapi_decrypted_tvb = decr_tvb;
+    }
     store_verifier (tvb, offset, ntlm_signature_size + ntlm_seq_size, pinfo);
     decrypt_verifier (tvb, pinfo);
     /* let's try to hook ourselves here */
@@ -2615,9 +2696,11 @@ decrypt_data_payload(tvbuff_t *tvb, int offset, uint32_t encrypted_block_length,
   }
 
  /* Show the decrypted buffer in a new window */
+  /* A cached payload may be shorter than this packet's block; never
+     expose more than the decrypted buffer holds. */
   decr_tvb = tvb_new_child_real_data(tvb, packet_ntlmssp_info->decrypted_payload,
-                                     encrypted_block_length,
-                                     encrypted_block_length);
+                                     packet_ntlmssp_info->payload_len,
+                                     packet_ntlmssp_info->payload_len);
 
   add_new_data_source(pinfo, decr_tvb,
                       "Decrypted data");
@@ -2729,7 +2812,7 @@ store_verifier(tvbuff_t *tvb, int offset, uint32_t encrypted_block_length, packe
   if (!packet_ntlmssp_info->verifier_decrypted) {
     /* Store all necessary info for later decryption */
     packet_ntlmssp_info->verifier_offset = offset;
-    packet_ntlmssp_info->verifier_block_length = encrypted_block_length;
+    packet_ntlmssp_info->verifier_block_length = MIN(encrypted_block_length, (uint32_t)sizeof(packet_ntlmssp_info->verifier));
     /* Setup the buffer to decrypt to */
     tvb_memcpy(tvb, packet_ntlmssp_info->verifier,
       offset, MIN(encrypted_block_length, sizeof(packet_ntlmssp_info->verifier)));
@@ -3607,6 +3690,21 @@ proto_register_ntlmssp(void)
         FT_UINT32, BASE_HEX, NULL, 0x0,
         NULL, HFILL }
     },
+    { &hf_ntlmssp_challenge_target_info_flags_constrained_authentication,
+      { "Constrained Authentication", "ntlmssp.challenge.target_info.flags.constrained_authentication",
+        FT_BOOLEAN, 32, TFS (&tfs_set_notset), MSV_AV_FLAGS_CONSTRAINED_AUTHENTICATION,
+        NULL, HFILL }
+    },
+    { &hf_ntlmssp_challenge_target_info_flags_mic_present,
+      { "MIC Present", "ntlmssp.challenge.target_info.flags.mic_present",
+        FT_BOOLEAN, 32, TFS (&tfs_set_notset), MSV_AV_FLAGS_MIC_PRESENT,
+        NULL, HFILL }
+    },
+    { &hf_ntlmssp_challenge_target_info_flags_untrusted_target_spn,
+      { "Untrusted Target SPN", "ntlmssp.challenge.target_info.flags.untrusted_target_spn",
+        FT_BOOLEAN, 32, TFS (&tfs_set_notset), MSV_AV_FLAGS_UNTRUSTED_TARGET_SPN,
+        NULL, HFILL }
+    },
     { &hf_ntlmssp_challenge_target_info_timestamp,
       { "Timestamp", "ntlmssp.challenge.target_info.timestamp",
         FT_ABSOLUTE_TIME, ABSOLUTE_TIME_LOCAL, NULL, 0,
@@ -3672,6 +3770,21 @@ proto_register_ntlmssp(void)
     { &hf_ntlmssp_ntlmv2_response_flags,
       { "Flags", "ntlmssp.ntlmv2_response.flags",
         FT_UINT32, BASE_HEX, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_ntlmssp_ntlmv2_response_flags_constrained_authentication,
+      { "Constrained Authentication", "ntlmssp.ntlmv2_response.flags.constrained_authentication",
+        FT_BOOLEAN, 32, TFS (&tfs_set_notset), MSV_AV_FLAGS_CONSTRAINED_AUTHENTICATION,
+        NULL, HFILL }
+    },
+    { &hf_ntlmssp_ntlmv2_response_flags_mic_present,
+      { "MIC Present", "ntlmssp.ntlmv2_response.flags.mic_present",
+        FT_BOOLEAN, 32, TFS (&tfs_set_notset), MSV_AV_FLAGS_MIC_PRESENT,
+        NULL, HFILL }
+    },
+    { &hf_ntlmssp_ntlmv2_response_flags_untrusted_target_spn,
+      { "Untrusted Target SPN", "ntlmssp.ntlmv2_response.flags.untrusted_target_spn",
+        FT_BOOLEAN, 32, TFS (&tfs_set_notset), MSV_AV_FLAGS_UNTRUSTED_TARGET_SPN,
         NULL, HFILL }
     },
     { &hf_ntlmssp_ntlmv2_response_timestamp,
@@ -3837,6 +3950,7 @@ proto_register_ntlmssp(void)
   static int *ett[] = {
     &ett_ntlmssp,
     &ett_ntlmssp_negotiate_flags,
+    &ett_ntlmssp_av_flags,
     &ett_ntlmssp_string,
     &ett_ntlmssp_blob,
     &ett_ntlmssp_version,

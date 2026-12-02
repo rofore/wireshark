@@ -8,15 +8,17 @@
 #
 '''Decryption tests'''
 
+import binascii
 import os.path
 import shutil
 import subprocess
-from subprocesstest import grep_output, count_output
 import sys
 import sysconfig
 import types
+
 import pytest
-import binascii
+from subprocesstest import count_output, grep_output
+
 
 class TestDecrypt80211:
     def test_80211_wep(self, cmd_tshark, capture_file, test_env):
@@ -153,9 +155,9 @@ class TestDecrypt80211:
                 '-o', 'wlan.enable_decryption: TRUE',
                 '-r', capture_file('wpa3-suiteb-192.pcapng.gz'),
                 '-Tfields',
-                '-e' 'wlan.rsn.ie.gtk_kde.gtk',
-                '-e' 'wlan.analysis.kck',
-                '-e' 'wlan.analysis.kek',
+                ('-e' 'wlan.rsn.ie.gtk_kde.gtk'),
+                ('-e' 'wlan.analysis.kck'),
+                ('-e' 'wlan.analysis.kek'),
                 ), encoding='utf-8', env=test_env)
         # Verify that correct PTKs (KCK, KEK) are derived and GTK correctly dissected
         assert count_output(stdout, '^29f92526ccda5a5dfa0ffa44c26f576ee2d45bae7c5f63369103b1edcab206ea\t' \
@@ -186,11 +188,11 @@ class TestDecrypt80211:
                 '-o', 'wlan.enable_decryption: TRUE',
                 '-r', capture_file('wpa_ptk_extended_key_id.pcap.gz'),
                 '-Tfields',
-                '-e' 'wlan.fc.type_subtype',
-                '-e' 'wlan.ra',
-                '-e' 'wlan.analysis.tk',
-                '-e' 'wlan.analysis.gtk',
-                '-e' 'wlan.rsn.ie.ptk.keyid',
+                ('-e' 'wlan.fc.type_subtype'),
+                ('-e' 'wlan.ra'),
+                ('-e' 'wlan.analysis.tk'),
+                ('-e' 'wlan.analysis.gtk'),
+                ('-e' 'wlan.rsn.ie.ptk.keyid'),
                 ), encoding='utf-8', env=test_env)
         # Verify frames are decoded with the correct key
         assert count_output(stdout, '^0x0020\t33:33:00:00:00:16\t\t234a9a6ddcca3cb728751cea49d01bb0\t$') == 5
@@ -504,7 +506,7 @@ class TestDecryptTLS:
         key_file = os.path.join(dirs.key_dir, 'dhe1_keylog.dat')
         stdout = subprocess.check_output((cmd_tshark,
                 '-r', capture_file('dhe1.pcapng.gz'),
-                '-o', 'ssl.keylog_file: {}'.format(key_file),
+                '-o', f'ssl.keylog_file: {key_file}',
                 '-o', 'tls.desegment_ssl_application_data: FALSE',
                 '-o', 'http.tls.port: 443',
                 '-Tfields',
@@ -569,19 +571,19 @@ class TestDecryptTLS:
         for cipher in ciphers:
             stdout = subprocess.check_output((cmd_tshark,
                     '-r', capture_file('tls12-chacha20poly1305.pcap'),
-                    '-o', 'tls.keylog_file: {}'.format(key_file),
+                    '-o', f'tls.keylog_file: {key_file}',
                     '-q',
-                    '-z', 'follow,tls,ascii,{}'.format(stream),
+                    '-z', f'follow,tls,ascii,{stream}',
                 ), encoding='utf-8', env=test_env)
             stream += 1
-            assert grep_output(stdout, 'Cipher is {}'.format(cipher))
+            assert grep_output(stdout, f'Cipher is {cipher}')
 
     def test_tls13_chacha20poly1305(self, cmd_tshark, dirs, features, capture_file, test_env):
         '''TLS 1.3 with ChaCha20-Poly1305'''
         key_file = os.path.join(dirs.key_dir, 'tls13-20-chacha20poly1305.keys')
         stdout = subprocess.check_output((cmd_tshark,
                 '-r', capture_file('tls13-20-chacha20poly1305.pcap'),
-                '-o', 'tls.keylog_file: {}'.format(key_file),
+                '-o', f'tls.keylog_file: {key_file}',
                 '-q',
                 '-z', 'follow,tls,ascii,0',
             ), encoding='utf-8', env=test_env)
@@ -592,7 +594,7 @@ class TestDecryptTLS:
         key_file = os.path.join(dirs.key_dir, 'tls13-rfc8446.keys')
         stdout = subprocess.check_output((cmd_tshark,
                 '-r', capture_file('tls13-rfc8446.pcap'),
-                '-otls.keylog_file:{}'.format(key_file),
+                f'-otls.keylog_file:{key_file}',
                 '-Y', 'http',
                 '-Tfields',
                 '-e', 'frame.number',
@@ -626,7 +628,7 @@ class TestDecryptTLS:
         key_file = os.path.join(dirs.key_dir, 'tls13-rfc8446-noearly.keys')
         stdout = subprocess.check_output((cmd_tshark,
                 '-r', capture_file('tls13-rfc8446.pcap'),
-                '-otls.keylog_file:{}'.format(key_file),
+                f'-otls.keylog_file:{key_file}',
                 '-Y', 'http',
                 '-Tfields',
                 '-e', 'frame.number',
@@ -864,12 +866,49 @@ class TestDecryptKerberos:
         stdout = subprocess.check_output((cmd_tshark,
                 '-r', capture_file('krb-816.pcap.gz'),
                 '-o', 'kerberos.decrypt: TRUE',
-                '-o', 'kerberos.file: {}'.format(keytab_file),
+                '-o', f'kerberos.file: {keytab_file}',
                 '-Tfields',
                 '-e', 'kerberos.keyvalue',
             ), encoding='utf-8', env=test_env)
         # keyvalue: ccda7d48219f73c3b28311c4ba7242b3
         assert grep_output(stdout, 'ccda7d48219f73c3b28311c4ba7242b3')
+
+    def test_kerberos_dsb(self, cmd_tshark, cmd_editcap, features, capture_file, result_file, test_env):
+        '''Kerberos keys from a pcapng key log, without the decrypt preference.'''
+        # Same keys as test/keys/krb-816.keytab: des-cbc-md5 and arcfour-hmac.
+        if not features.have_kerberos:
+            pytest.skip('Requires kerberos.')
+        keylog = result_file('krb-816.keys')
+        outfile = result_file('krb-816-dsb.pcapng')
+        with open(keylog, 'w') as f:
+            f.write('# encryption-type hex-key\n')
+            f.write('des-cbc-md5 b55eadb9df16f1ec\n')
+            f.write('23 3dbde697d71690a769204beb12283678\n')
+        subprocess.run((cmd_editcap,
+                '--inject-secrets', f'krb5,{keylog}',
+                capture_file('krb-816.pcap.gz'), outfile,
+            ), check=True, env=test_env)
+        # No kerberos.decrypt preference and no -K. The secrets block is enough.
+        stdout = subprocess.check_output((cmd_tshark,
+                '-r', outfile,
+                '-Tfields',
+                '-e', 'kerberos.keyvalue',
+            ), encoding='utf-8', env=test_env)
+        assert grep_output(stdout, 'ccda7d48219f73c3b28311c4ba7242b3')
+        stdout_2 = subprocess.check_output((cmd_tshark,
+                '-r', outfile,
+                '-2',
+                '-Tfields',
+                '-e', 'kerberos.keyvalue',
+            ), encoding='utf-8', env=test_env)
+        assert grep_output(stdout_2, 'ccda7d48219f73c3b28311c4ba7242b3')
+        # The same capture without the secrets block still does not decrypt.
+        plain = subprocess.check_output((cmd_tshark,
+                '-r', capture_file('krb-816.pcap.gz'),
+                '-Tfields',
+                '-e', 'kerberos.keyvalue',
+            ), encoding='utf-8', env=test_env)
+        assert 'ccda7d48219f73c3b28311c4ba7242b3' not in plain
 
 
 @pytest.fixture
@@ -877,7 +916,7 @@ def run_wireguard_test(cmd_tshark, capture_file, result_file, features, test_env
     def runOne(self, args, keylog=None, pcap_file='wireguard-ping-tcp.pcap'):
         if keylog:
             keylog_file = result_file('wireguard.keys')
-            args += ['-owg.keylog_file:%s' % keylog_file]
+            args += [f'-owg.keylog_file:{keylog_file}']
             with open(keylog_file, 'w') as f:
                 f.write("\n".join(keylog))
         stdout = subprocess.check_output([cmd_tshark, '-r', capture_file(pcap_file)] + args, encoding='utf-8', env=test_env)
@@ -912,8 +951,8 @@ class TestDecryptWireguard:
     def test_mac1_public(self, run_wireguard_test):
         """Check that MAC1 identification using public keys work."""
         lines = run_wireguard_test(self, [
-            '-ouat:wg_keys:"Public","%s"' % self.key_Spub_i,
-            '-ouat:wg_keys:"Public","%s"' % self.key_Spub_r,
+            f'-ouat:wg_keys:"Public","{self.key_Spub_i}"',
+            f'-ouat:wg_keys:"Public","{self.key_Spub_r}"',
             '-Y', 'wg.receiver_pubkey',
             '-Tfields',
             '-e', 'frame.number',
@@ -921,16 +960,16 @@ class TestDecryptWireguard:
             '-e', 'wg.receiver_pubkey.known_privkey',
         ])
         assert len(lines) == 4
-        assert '1\t%s\tFalse' % self.key_Spub_r in lines
-        assert '2\t%s\tFalse' % self.key_Spub_i in lines
-        assert '13\t%s\tFalse' % self.key_Spub_r in lines
-        assert '14\t%s\tFalse' % self.key_Spub_i in lines
+        assert f'1\t{self.key_Spub_r}\tFalse' in lines
+        assert f'2\t{self.key_Spub_i}\tFalse' in lines
+        assert f'13\t{self.key_Spub_r}\tFalse' in lines
+        assert f'14\t{self.key_Spub_i}\tFalse' in lines
 
     def test_mac1_private(self, run_wireguard_test):
         """Check that MAC1 identification using private keys work."""
         lines = run_wireguard_test(self, [
-            '-ouat:wg_keys:"Private","%s"' % self.key_Spriv_i,
-            '-ouat:wg_keys:"Private","%s"' % self.key_Spriv_r,
+            f'-ouat:wg_keys:"Private","{self.key_Spriv_i}"',
+            f'-ouat:wg_keys:"Private","{self.key_Spriv_r}"',
             '-Y', 'wg.receiver_pubkey',
             '-Tfields',
             '-e', 'frame.number',
@@ -938,15 +977,15 @@ class TestDecryptWireguard:
             '-e', 'wg.receiver_pubkey.known_privkey',
         ])
         assert len(lines) == 4
-        assert '1\t%s\tTrue' % self.key_Spub_r in lines
-        assert '2\t%s\tTrue' % self.key_Spub_i in lines
-        assert '13\t%s\tTrue' % self.key_Spub_r in lines
-        assert '14\t%s\tTrue' % self.key_Spub_i in lines
+        assert f'1\t{self.key_Spub_r}\tTrue' in lines
+        assert f'2\t{self.key_Spub_i}\tTrue' in lines
+        assert f'13\t{self.key_Spub_r}\tTrue' in lines
+        assert f'14\t{self.key_Spub_i}\tTrue' in lines
 
     def test_decrypt_initiation_sprivr(self, run_wireguard_test):
         """Check for partial decryption using Spriv_r."""
         lines = run_wireguard_test(self, [
-            '-ouat:wg_keys:"Private","%s"' % self.key_Spriv_r,
+            f'-ouat:wg_keys:"Private","{self.key_Spriv_r}"',
             '-Y', 'wg.type==1',
             '-Tfields',
             '-e', 'frame.number',
@@ -956,13 +995,13 @@ class TestDecryptWireguard:
             '-e', 'wg.timestamp.nanoseconds',
         ])
         # static pubkey is unknown because Spub_i is not added to wg_keys.
-        assert '1\t%s\tFalse\tFalse\t%s' % (self.key_Spub_i, '356537872') in lines
-        assert '13\t%s\tFalse\tFalse\t%s' % (self.key_Spub_i, '490514356') in lines
+        assert '1\t{}\tFalse\tFalse\t{}'.format(self.key_Spub_i, '356537872') in lines
+        assert '13\t{}\tFalse\tFalse\t{}'.format(self.key_Spub_i, '490514356') in lines
 
     def test_decrypt_initiation_ephemeral_only(self, run_wireguard_test):
         """Check for partial decryption using Epriv_i."""
         lines = run_wireguard_test(self, [
-            '-ouat:wg_keys:"Public","%s"' % self.key_Spub_r,
+            f'-ouat:wg_keys:"Public","{self.key_Spub_r}"',
             '-Y', 'wg.type==1',
             '-Tfields',
             '-e', 'frame.number',
@@ -970,13 +1009,13 @@ class TestDecryptWireguard:
             '-e', 'wg.static',
             '-e', 'wg.timestamp.nanoseconds',
         ], keylog=[
-            'LOCAL_EPHEMERAL_PRIVATE_KEY=%s' % self.key_Epriv_i0,
-            'LOCAL_EPHEMERAL_PRIVATE_KEY=%s' % self.key_Epriv_i1,
+            f'LOCAL_EPHEMERAL_PRIVATE_KEY={self.key_Epriv_i0}',
+            f'LOCAL_EPHEMERAL_PRIVATE_KEY={self.key_Epriv_i1}',
         ])
         # The current implementation tries to write as much decrypted data as
         # possible, even if the full handshake cannot be derived.
-        assert '1\tTrue\t%s\t%s' % (self.key_Spub_i, '') in lines
-        assert '13\tTrue\t%s\t%s' % (self.key_Spub_i, '') in lines
+        assert '1\tTrue\t{}\t{}'.format(self.key_Spub_i, '') in lines
+        assert '13\tTrue\t{}\t{}'.format(self.key_Spub_i, '') in lines
 
     def test_decrypt_full_initiator(self, run_wireguard_test):
         """
@@ -993,16 +1032,16 @@ class TestDecryptWireguard:
             '-e', 'icmp.type',
             '-e', 'tcp.dstport',
         ], keylog=[
-            '  REMOTE_STATIC_PUBLIC_KEY = %s' % self.key_Spub_r,
-            '  LOCAL_STATIC_PRIVATE_KEY = %s' % self.key_Spriv_i_alt,
-            '  LOCAL_EPHEMERAL_PRIVATE_KEY = %s' % self.key_Epriv_i0_alt,
-            '  LOCAL_EPHEMERAL_PRIVATE_KEY = %s' % self.key_Epriv_i1,
+            f'  REMOTE_STATIC_PUBLIC_KEY = {self.key_Spub_r}',
+            f'  LOCAL_STATIC_PRIVATE_KEY = {self.key_Spriv_i_alt}',
+            f'  LOCAL_EPHEMERAL_PRIVATE_KEY = {self.key_Epriv_i0_alt}',
+            f'  LOCAL_EPHEMERAL_PRIVATE_KEY = {self.key_Epriv_i1}',
         ])
-        assert '1\tTrue\t%s\t%s\t\t\t' % (self.key_Spub_i, '356537872') in lines
+        assert '1\tTrue\t{}\t{}\t\t\t'.format(self.key_Spub_i, '356537872') in lines
         assert '2\tFalse\t\t\tTrue\t\t' in lines
         assert '3\t\t\t\t\t8\t' in lines
         assert '4\t\t\t\t\t0\t' in lines
-        assert '13\tTrue\t%s\t%s\t\t\t' % (self.key_Spub_i, '490514356') in lines
+        assert '13\tTrue\t{}\t{}\t\t\t'.format(self.key_Spub_i, '490514356') in lines
         assert '14\tFalse\t\t\tTrue\t\t' in lines
         assert '17\t\t\t\t\t\t443' in lines
         assert '18\t\t\t\t\t\t49472' in lines
@@ -1023,11 +1062,11 @@ class TestDecryptWireguard:
             '-e', 'icmp.type',
             '-e', 'tcp.dstport',
         ], pcap_file='wireguard-ping-tcp-dsb.pcapng')
-        assert '1\tTrue\t%s\t%s\t\t\t' % (self.key_Spub_i, '356537872') in lines
+        assert '1\tTrue\t{}\t{}\t\t\t'.format(self.key_Spub_i, '356537872') in lines
         assert '2\tFalse\t\t\tTrue\t\t' in lines
         assert '3\t\t\t\t\t8\t' in lines
         assert '4\t\t\t\t\t0\t' in lines
-        assert '13\tTrue\t%s\t%s\t\t\t' % (self.key_Spub_i, '490514356') in lines
+        assert '13\tTrue\t{}\t{}\t\t\t'.format(self.key_Spub_i, '490514356') in lines
         assert '14\tFalse\t\t\tTrue\t\t' in lines
         assert '17\t\t\t\t\t\t443' in lines
         assert '18\t\t\t\t\t\t49472' in lines
@@ -1044,16 +1083,16 @@ class TestDecryptWireguard:
             '-e', 'icmp.type',
             '-e', 'tcp.dstport',
         ], keylog=[
-            'REMOTE_STATIC_PUBLIC_KEY=%s' % self.key_Spub_i,
-            'LOCAL_STATIC_PRIVATE_KEY=%s' % self.key_Spriv_r,
-            'LOCAL_EPHEMERAL_PRIVATE_KEY=%s' % self.key_Epriv_r0,
-            'LOCAL_EPHEMERAL_PRIVATE_KEY=%s' % self.key_Epriv_r1,
+            f'REMOTE_STATIC_PUBLIC_KEY={self.key_Spub_i}',
+            f'LOCAL_STATIC_PRIVATE_KEY={self.key_Spriv_r}',
+            f'LOCAL_EPHEMERAL_PRIVATE_KEY={self.key_Epriv_r0}',
+            f'LOCAL_EPHEMERAL_PRIVATE_KEY={self.key_Epriv_r1}',
         ])
-        assert '1\tFalse\t%s\t%s\t\t\t' % (self.key_Spub_i, '356537872') in lines
+        assert '1\tFalse\t{}\t{}\t\t\t'.format(self.key_Spub_i, '356537872') in lines
         assert '2\tTrue\t\t\tTrue\t\t' in lines
         assert '3\t\t\t\t\t8\t' in lines
         assert '4\t\t\t\t\t0\t' in lines
-        assert '13\tFalse\t%s\t%s\t\t\t' % (self.key_Spub_i, '490514356') in lines
+        assert '13\tFalse\t{}\t{}\t\t\t'.format(self.key_Spub_i, '490514356') in lines
         assert '14\tTrue\t\t\tTrue\t\t' in lines
         assert '17\t\t\t\t\t\t443' in lines
         assert '18\t\t\t\t\t\t49472' in lines
@@ -1065,12 +1104,12 @@ class TestDecryptWireguard:
             '-e', 'frame.number',
             '-e', 'wg.handshake_ok',
         ], keylog=[
-            'REMOTE_STATIC_PUBLIC_KEY = %s' % self.key_Spub_r,
-            'LOCAL_STATIC_PRIVATE_KEY = %s' % self.key_Spriv_i,
-            'LOCAL_EPHEMERAL_PRIVATE_KEY=%s' % self.key_Epriv_i2,
-            'PRESHARED_KEY=%s' % self.key_psk2,
-            'LOCAL_EPHEMERAL_PRIVATE_KEY=%s' % self.key_Epriv_r3,
-            'PRESHARED_KEY=%s' % self.key_psk3,
+            f'REMOTE_STATIC_PUBLIC_KEY = {self.key_Spub_r}',
+            f'LOCAL_STATIC_PRIVATE_KEY = {self.key_Spriv_i}',
+            f'LOCAL_EPHEMERAL_PRIVATE_KEY={self.key_Epriv_i2}',
+            f'PRESHARED_KEY={self.key_psk2}',
+            f'LOCAL_EPHEMERAL_PRIVATE_KEY={self.key_Epriv_r3}',
+            f'PRESHARED_KEY={self.key_psk3}',
         ], pcap_file='wireguard-psk.pcap')
         assert '2\tTrue' in lines
         assert '4\tTrue' in lines
@@ -1082,20 +1121,20 @@ class TestDecryptWireguard:
             '-e', 'frame.number',
             '-e', 'wg.handshake_ok',
         ], keylog=[
-            'REMOTE_STATIC_PUBLIC_KEY=%s' % self.key_Spub_i,
-            'LOCAL_STATIC_PRIVATE_KEY=%s' % self.key_Spriv_r,
+            f'REMOTE_STATIC_PUBLIC_KEY={self.key_Spub_i}',
+            f'LOCAL_STATIC_PRIVATE_KEY={self.key_Spriv_r}',
             # Epriv_r2 needs psk2. This tests handling of duplicate ephemeral
             # keys with multiple PSKs. It should not have adverse effects.
-            'LOCAL_EPHEMERAL_PRIVATE_KEY=%s' % self.key_Epriv_r2,
-            'PRESHARED_KEY=%s' % self.key_dummy,
-            'LOCAL_EPHEMERAL_PRIVATE_KEY=%s' % self.key_Epriv_r2,
-            'PRESHARED_KEY=%s' % self.key_psk2,
-            'LOCAL_EPHEMERAL_PRIVATE_KEY=%s' % self.key_Epriv_i3,
-            'PRESHARED_KEY=%s' % self.key_psk3,
+            f'LOCAL_EPHEMERAL_PRIVATE_KEY={self.key_Epriv_r2}',
+            f'PRESHARED_KEY={self.key_dummy}',
+            f'LOCAL_EPHEMERAL_PRIVATE_KEY={self.key_Epriv_r2}',
+            f'PRESHARED_KEY={self.key_psk2}',
+            f'LOCAL_EPHEMERAL_PRIVATE_KEY={self.key_Epriv_i3}',
+            f'PRESHARED_KEY={self.key_psk3}',
             # Epriv_i3 needs psk3, this tests that additional keys again have no
             # bad side-effects.
-            'LOCAL_EPHEMERAL_PRIVATE_KEY=%s' % self.key_Epriv_i3,
-            'PRESHARED_KEY=%s' % self.key_dummy,
+            f'LOCAL_EPHEMERAL_PRIVATE_KEY={self.key_Epriv_i3}',
+            f'PRESHARED_KEY={self.key_dummy}',
         ], pcap_file='wireguard-psk.pcap')
         assert '2\tTrue' in lines
         assert '4\tTrue' in lines
@@ -1107,12 +1146,12 @@ class TestDecryptWireguard:
             '-e', 'frame.number',
             '-e', 'wg.handshake_ok',
         ], keylog=[
-            'REMOTE_STATIC_PUBLIC_KEY=%s' % self.key_Spub_i,
-            'LOCAL_STATIC_PRIVATE_KEY=%s' % self.key_Spriv_r,
-            'LOCAL_EPHEMERAL_PRIVATE_KEY=%s' % self.key_Epriv_r2,
-            'LOCAL_EPHEMERAL_PRIVATE_KEY=%s' % self.key_Epriv_i3,
-            'PRESHARED_KEY=%s' % self.key_psk2, # note: swapped with previous line
-            'PRESHARED_KEY=%s' % self.key_psk3,
+            f'REMOTE_STATIC_PUBLIC_KEY={self.key_Spub_i}',
+            f'LOCAL_STATIC_PRIVATE_KEY={self.key_Spriv_r}',
+            f'LOCAL_EPHEMERAL_PRIVATE_KEY={self.key_Epriv_r2}',
+            f'LOCAL_EPHEMERAL_PRIVATE_KEY={self.key_Epriv_i3}',
+            f'PRESHARED_KEY={self.key_psk2}', # note: swapped with previous line
+            f'PRESHARED_KEY={self.key_psk3}',
         ], pcap_file='wireguard-psk.pcap')
         assert '2\tFalse' in lines
         assert '4\tFalse' in lines
@@ -1278,7 +1317,7 @@ def softhsm(softhsm_paths, home_path, base_env):
     db_path = os.path.join(home_path, 'softhsm-test-tokens')
     os.makedirs(db_path)
     with open(conf_path, 'w') as f:
-        f.write('directories.tokendir = %s\n' % db_path)
+        f.write(f'directories.tokendir = {db_path}\n')
         f.write('objectstore.backend = file\n')
         # Avoid syslog spam
         f.write('log.level = ERROR\n')
@@ -1287,7 +1326,7 @@ def softhsm(softhsm_paths, home_path, base_env):
     tool_env = base_env.copy()
     if sys.platform == 'win32':
         # Ensure that softhsm2-util can find the library.
-        tool_env['PATH'] += ';%s' % os.path.dirname(provider)
+        tool_env['PATH'] += f';{os.path.dirname(provider)}'
 
     # Initialize tokens store.
     token_name = 'Wireshark-Test-Tokens'
@@ -1303,18 +1342,18 @@ def softhsm(softhsm_paths, home_path, base_env):
     def import_key(keyfile):
         '''Returns a PKCS #11 URI to identify the imported key.'''
         label = os.path.basename(keyfile)
-        obj_id = '%x' % next(ids)
+        obj_id = f'{next(ids):x}'
         if not use_p11tool:
             tool_args = [softhsm_tool, '--import', keyfile, '--label', label,
                     '--id', obj_id, '--pin', pin, '--token', token_name]
         else:
             # Fallback for SoftHSM < 2.3.0
             tool_args = ['p11tool', '--provider', provider, '--batch',
-                    '--login', '--write', 'pkcs11:token=%s' % token_name,
+                    '--login', '--write', f'pkcs11:token={token_name}',
                     '--load-privkey', keyfile, '--label', label, '--id', obj_id]
         subprocess.check_call(tool_args, env=tool_env)
         id_str = '%{}{}%{}{}'.format(*obj_id)
-        return 'pkcs11:token=%s;id=%s;type=private' % (token_name, id_str)
+        return f'pkcs11:token={token_name};id={id_str};type=private'
 
     return types.SimpleNamespace(import_key=import_key, provider=provider, pin=pin)
 
@@ -1329,7 +1368,7 @@ class TestDecryptPkcs11:
         stdout = subprocess.check_output((cmd_tshark,
                 '-r', capture_file('rsa-p-lt-q.pcap'),
                 '-o', 'uat:pkcs11_libs:"{}"'.format(softhsm.provider.replace('\\', '\\x5c')),
-                '-o', 'uat:rsa_keys:"{}","{}"'.format(key_uri, softhsm.pin),
+                '-o', f'uat:rsa_keys:"{key_uri}","{softhsm.pin}"',
                 '-Tfields',
                 '-e', 'http.request.uri',
                 '-Y', 'http',
@@ -1343,7 +1382,7 @@ class TestDecryptSmb2:
     def check_bad_key(cmd_tshark, cap, disp_filter, sesid, seskey, s2ckey, c2skey, env=None):
         stdout = subprocess.check_output((cmd_tshark,
                 '-r', cap,
-                '-o', 'uat:smb2_seskey_list:{},{},{},{}'.format(sesid, seskey, s2ckey, c2skey),
+                '-o', f'uat:smb2_seskey_list:{sesid},{seskey},{s2ckey},{c2skey}',
                 '-Y', disp_filter,
         ), encoding='utf-8', env=env)
         assert 'Encrypted SMB' in stdout
@@ -1411,7 +1450,7 @@ class TestDecryptSmb2:
     def check_tree(cmd_tshark, cap, tree, sesid, seskey, s2ckey, c2skey, env=None):
         stdout = subprocess.check_output((cmd_tshark,
                 '-r', cap,
-                '-o', 'uat:smb2_seskey_list:{},{},{},{}'.format(sesid, seskey, s2ckey, c2skey),
+                '-o', f'uat:smb2_seskey_list:{sesid},{seskey},{s2ckey},{c2skey}',
                 '-Tfields',
                 '-e', 'smb2.tree',
                 '-Y', 'smb2.tree == "{}"'.format(tree.replace('\\', '\\\\')),
@@ -1545,3 +1584,134 @@ class TestDecryptVNCExtendedClipboard:
         assert grep_output(stdout, '😀😃😄😁😆😅😂🤣😊😇')
         assert grep_output(stdout, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')
         assert grep_output(stdout, 'абвгдежзийклмнопрстуфхцчшщъыьэюя')
+
+
+class TestDecryptSRTCP:
+    # srtcp-mcptt.pcap is synthetic (generated with libgcrypt; the key
+    # derivation and AES-GCM steps were checked against the test vectors of
+    # RFC 3711 B.3 and RFC 7714 section 17). It holds MCPTT floor control
+    # packets protected with these keys: AES-CM-128 with
+    # HMAC-SHA1-80 and an MKI, AES-GCM-128, AES-CM-256 with HMAC-SHA1-32 for
+    # any SSRC, and NULL encryption with HMAC-SHA1-80. Frame 5 has a bad tag.
+    keys = (
+        '-o', 'uat:srtcp_keys:"0x11223344",00000001,e1f97a0d3e018be0d64fa32c06de4139,0ec675ad498afeebb6960b3aabe6,"AES-CM-128","HMAC-SHA1-80","client"',
+        '-o', 'uat:srtcp_keys:"0x55667788","",101112131415161718191a1b1c1d1e1f,202122232425262728292a2b,"AES-GCM-128","HMAC-SHA1-80","server"',
+        '-o', 'uat:srtcp_keys:"","",303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f,505152535455565758595a5b5c5d,"AES-CM-256","HMAC-SHA1-32","any"',
+        '-o', 'uat:srtcp_keys:"0x99999999","",606162636465666768696a6b6c6d6e6f,707172737475767778797a7b7c7d,"NULL","HMAC-SHA1-80","null"',
+    )
+
+    def test_srtcp_mcptt(self, cmd_tshark, capture_file, test_env):
+        '''SRTCP decryption of MCPTT floor control with keys from the preferences'''
+        stdout = subprocess.check_output((cmd_tshark,
+                '-r', capture_file('srtcp-mcptt.pcap'),
+                *self.keys,
+                '-Tfields',
+                '-e', 'frame.number',
+                '-e', 'srtcp.key_entry',
+                '-e', 'srtcp.auth_tag.status',
+                '-e', 'rtcp.app_data.mcptt.duration',
+                '-e', '_ws.col.info',
+                '-E', 'separator=|',
+            ), encoding='utf-8', env=test_env)
+        lines = [line.strip() for line in stdout.splitlines()]
+        assert lines[0] == '1|1|1||(MCPT) Floor Request'
+        assert lines[1] == '2|2|1|30|(MCPT) Floor Granted'
+        assert lines[2].startswith('3|2|1||Receiver Report')
+        assert lines[2].endswith('(MCPT) Floor Idle')
+        assert lines[3] == '4|3|1||(MCPT) Floor Release'
+        assert lines[4].startswith('5|||')
+        assert lines[5] == '6|4|1||(MCPT) Floor Taken'
+
+    def test_srtcp_no_keys(self, cmd_tshark, capture_file, test_env):
+        '''SRTCP is not decrypted without keys'''
+        stdout = subprocess.check_output((cmd_tshark,
+                '-r', capture_file('srtcp-mcptt.pcap'),
+                '-Y', 'srtcp.key_entry || rtcp.app.name == "MCPT"',
+            ), encoding='utf-8', env=test_env)
+        assert count_output(stdout, 'MCPT') == 0
+
+    def test_srtcp_bad_tag(self, cmd_tshark, capture_file, test_env):
+        '''SRTCP packet whose authentication tag does not match the key'''
+        stdout = subprocess.check_output((cmd_tshark,
+                '-r', capture_file('srtcp-mcptt.pcap'),
+                *self.keys,
+                '-d', 'udp.port==50000,srtcp',
+                '-Y', 'srtcp.auth_failed',
+                '-Tfields',
+                '-e', 'frame.number',
+            ), encoding='utf-8', env=test_env)
+        assert stdout.split() == ['5']
+
+
+class TestDecryptSRTCPMCX:
+    # srtcp-mcx.pcap is synthetic (generated with libgcrypt; the derived
+    # master keys and salts were checked against an independent
+    # implementation). It holds MCPTT floor control packets protected with
+    # AES-GCM-128 and keys derived from a CSK (frames 1-3, CS-ID 6 then 8,
+    # SSRCs 0x11111111 and 0x22222222) and from an SPK (frames 4-5, CS-ID 6,
+    # SSRCs 0x33333333 and 0x44444444) as in 3GPP TS 33.180 clause 9.4.6.
+    # Frame 6 carries the SPK-ID but was protected with another SPK-RAND.
+    # Frames 7 (SPK, SSRC 0x55555555) and 8 (CSK) carry no MKI.
+    keys = (
+        '-o', 'uat:srtcp_mcx_keys:20000001,000102030405060708090a0b0c0d0e0f,f0e1d2c3b4a5968778695a4b3c2d1e0f,"","","client-server"',
+        '-o', 'uat:srtcp_mcx_keys:30000abc,a0a1a2a3a4a5a6a7a8a9aaabacadaeaf,b0b1b2b3b4b5b6b7b8b9babbbcbdbebf,"6","","inter-server"',
+    )
+
+    def test_srtcp_csk_spk(self, cmd_tshark, capture_file, test_env):
+        '''SRTCP decryption with keys derived from a CSK and an SPK for any SSRC'''
+        stdout = subprocess.check_output((cmd_tshark,
+                '-r', capture_file('srtcp-mcx.pcap'),
+                *self.keys,
+                '-Tfields',
+                '-e', 'frame.number',
+                '-e', 'srtcp.mcx.key_entry',
+                '-e', 'srtcp.mcx.cs_id',
+                '-e', 'srtcp.mcx.key_id',
+                '-e', 'srtcp.mcx.purpose_tag',
+                '-e', 'srtcp.auth_tag.status',
+                '-e', '_ws.col.info',
+                '-E', 'separator=|',
+            ), encoding='utf-8', env=test_env)
+        lines = [line.strip() for line in stdout.splitlines()]
+        assert lines[0] == '1|1|6|0x20000001|2|1|(MCPT) Floor Request'
+        assert lines[1] == '2|1|6|0x20000001|2|1|(MCPT) Floor Granted'
+        assert lines[2] == '3|1|8|0x20000001|2|1|(MCPT) Floor Idle'
+        assert lines[3] == '4|2|6|0x30000abc|3|1|(MCPT) Floor Taken'
+        assert lines[4] == '5|2|6|0x30000abc|3|1|(MCPT) Floor Release'
+        assert lines[5].startswith('6||||||')
+        assert lines[6] == '7|2|6|||1|(MCPT) Floor Taken'
+        assert lines[7] == '8|1|6|||1|(MCPT) Floor Revoke'
+
+    def test_srtcp_single_key(self, cmd_tshark, capture_file, test_env):
+        '''A single SPK decrypts its packets, with or without MKI, and leaves the others'''
+        stdout = subprocess.check_output((cmd_tshark,
+                '-r', capture_file('srtcp-mcx.pcap'),
+                '-o', 'uat:srtcp_mcx_keys:30000abc,a0a1a2a3a4a5a6a7a8a9aaabacadaeaf,b0b1b2b3b4b5b6b7b8b9babbbcbdbebf,"","",""',
+                '-Y', 'srtcp.mcx.key_entry || srtcp.auth_failed',
+                '-Tfields',
+                '-e', 'frame.number',
+                '-e', 'srtcp.mcx.key_entry',
+            ), encoding='utf-8', env=test_env)
+        assert stdout.split() == ['4', '1', '5', '1', '6', '7', '1']
+
+    def test_srtcp_spk_ssrc(self, cmd_tshark, capture_file, test_env):
+        '''An SPK bound to one SSRC decrypts only that flow'''
+        stdout = subprocess.check_output((cmd_tshark,
+                '-r', capture_file('srtcp-mcx.pcap'),
+                '-o', 'uat:srtcp_mcx_keys:30000abc,a0a1a2a3a4a5a6a7a8a9aaabacadaeaf,b0b1b2b3b4b5b6b7b8b9babbbcbdbebf,"","0x33333333",""',
+                '-Y', 'srtcp.mcx.key_entry',
+                '-Tfields',
+                '-e', 'frame.number',
+            ), encoding='utf-8', env=test_env)
+        assert stdout.split() == ['4']
+
+    def test_srtcp_spk_bad_rand(self, cmd_tshark, capture_file, test_env):
+        '''SRTCP packet protected with a key derived from another RAND'''
+        stdout = subprocess.check_output((cmd_tshark,
+                '-r', capture_file('srtcp-mcx.pcap'),
+                *self.keys,
+                '-Y', 'srtcp.auth_failed',
+                '-Tfields',
+                '-e', 'frame.number',
+            ), encoding='utf-8', env=test_env)
+        assert stdout.split() == ['6']

@@ -19,6 +19,8 @@
 #include "config.h"
 
 #include <epan/packet.h>
+#include <epan/expert.h>
+#include <epan/prefs.h>
 #include <epan/oids.h>
 #include <epan/asn1.h>
 #include <epan/proto_data.h>
@@ -308,17 +310,18 @@ static int ett_cms_HardwareModuleName;
 static int ett_cms_FirmwarePackageMessageDigest;
 static int ett_cms_CMSAlgorithmProtection;
 
-static dissector_handle_t cms_handle;
+static expert_field ei_cms_too_deep;
+
+//static dissector_handle_t cms_handle;
 
 static unsigned dissect_cms_OCTET_STRING(bool implicit_tag _U_, tvbuff_t *tvb, unsigned offset, asn1_ctx_t *actx, proto_tree *tree, int hf_index _U_) ; /* XXX kill a compiler warning until asn2wrs stops generating these silly wrappers */
 
 struct cms_private_data {
   const char *object_identifier_id;
   tvbuff_t *content_tvb;
+  proto_tree *top_tree;
+  proto_tree *cap_tree;
 };
-
-static proto_tree *top_tree;
-static proto_tree *cap_tree;
 
 #define HASH_SHA1 "1.3.14.3.2.26"
 
@@ -370,12 +373,17 @@ cms_get_private_data(packet_info *pinfo)
 }
 
 static void
-cms_verify_msg_digest(proto_item *pi, tvbuff_t *content, const char *alg, tvbuff_t *tvb, int offset)
+cms_verify_msg_digest(proto_item *pi, tvbuff_t *content, const char *alg, tvbuff_t *tvb, int offset, uint32_t digest_len)
 {
   int i, buffer_size = 0;
 
   /* we only support two algorithms at the moment  - if we do add SHA2
-     we should add a registration process to use a registration process */
+     we should add a registration process and use it */
+
+  if (alg == NULL) {
+    proto_item_append_text(pi, " [unable to verify]");
+    return;
+  }
 
   if(strcmp(alg, HASH_SHA1) == 0) {
     gcry_md_hash_buffer(GCRY_MD_SHA1, digest_buf, tvb_get_ptr(content, 0, tvb_captured_length(content)), tvb_captured_length(content));
@@ -389,11 +397,13 @@ cms_verify_msg_digest(proto_item *pi, tvbuff_t *content, const char *alg, tvbuff
   if(buffer_size) {
     /* compare our computed hash with what we have received */
 
-    if(tvb_bytes_exist(tvb, offset, buffer_size) &&
+    /* a missing, short or long digest is not correct either */
+    if(digest_len != (uint32_t)buffer_size ||
+       !tvb_bytes_exist(tvb, offset, buffer_size) ||
        (tvb_memeql(tvb, offset, digest_buf, buffer_size) != 0)) {
       proto_item_append_text(pi, " [incorrect, should be ");
       for(i = 0; i < buffer_size; i++)
-	proto_item_append_text(pi, "%02X", digest_buf[i]);
+        proto_item_append_text(pi, "%02X", digest_buf[i]);
 
       proto_item_append_text(pi, "]");
     }
@@ -410,6 +420,17 @@ cms_dissect_by_last_oid(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
   struct cms_private_data *cms_data = cms_get_private_data(pinfo);
 
   return call_ber_oid_callback(cms_data->object_identifier_id, tvb, 0, pinfo, tree, data);
+}
+
+/* The content can hold another ContentInfo; stop before the layer limit */
+static unsigned
+cms_call_content(const char *oid, tvbuff_t *tvb, unsigned offset, asn1_ctx_t *actx, proto_tree *tree)
+{
+  if (wmem_list_count(actx->pinfo->layers) + 16 >= prefs.gui_max_tree_depth) {
+    proto_tree_add_expert_remaining(tree, actx->pinfo, &ei_cms_too_deep, tvb, offset);
+    return tvb_reported_length(tvb);
+  }
+  return call_ber_oid_callback(oid, tvb, offset, actx->pinfo, tree, NULL);
 }
 
 
@@ -437,7 +458,7 @@ dissect_cms_ContentType(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offse
 static unsigned
 dissect_cms_T_content(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
   struct cms_private_data *cms_data = cms_get_private_data(actx->pinfo);
-  offset=call_ber_oid_callback(cms_data->object_identifier_id, tvb, offset, actx->pinfo, tree, NULL);
+  offset=cms_call_content(cms_data->object_identifier_id, tvb, offset, actx, tree);
 
 
 
@@ -453,11 +474,16 @@ static const ber_sequence_t ContentInfo_sequence[] = {
 
 unsigned
 dissect_cms_ContentInfo(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
-  top_tree = tree;
+  struct cms_private_data *cms_data = cms_get_private_data(actx->pinfo);
+  /* Do not verify a digest against the content of another ContentInfo */
+  tvbuff_t *saved_content_tvb = cms_data->content_tvb;
+  cms_data->content_tvb = NULL;
+  cms_data->top_tree = tree;
     offset = dissect_ber_sequence(implicit_tag, actx, tree, tvb, offset,
                                    ContentInfo_sequence, hf_index, ett_cms_ContentInfo);
 
-  top_tree = NULL;
+  cms_data->top_tree = NULL;
+  cms_data->content_tvb = saved_content_tvb;
 
 
   return offset;
@@ -516,7 +542,7 @@ dissect_cms_T_eContent(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset
   if(cms_data->content_tvb) {
     proto_item_set_text(actx->created_item, "eContent (%u bytes)", tvb_reported_length(cms_data->content_tvb));
 
-    call_ber_oid_callback(cms_data->object_identifier_id, cms_data->content_tvb, 0, actx->pinfo, top_tree ? top_tree : tree, NULL);
+    cms_call_content(cms_data->object_identifier_id, cms_data->content_tvb, 0, actx, cms_data->top_tree ? cms_data->top_tree : tree);
   }
 
 
@@ -1602,6 +1628,7 @@ dissect_cms_MessageDigest(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned off
   struct cms_private_data *cms_data = cms_get_private_data(actx->pinfo);
   proto_item *pi;
   int old_offset = offset;
+  uint32_t digest_len = 0;
 
     offset = dissect_ber_octet_string(implicit_tag, actx, tree, tvb, offset, hf_index,
                                        NULL);
@@ -1611,10 +1638,10 @@ dissect_cms_MessageDigest(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned off
 
   /* move past TLV */
   old_offset = get_ber_identifier(tvb, old_offset, NULL, NULL, NULL);
-  old_offset = get_ber_length(tvb, old_offset, NULL, NULL);
+  old_offset = get_ber_length(tvb, old_offset, &digest_len, NULL);
 
   if(cms_data->content_tvb)
-    cms_verify_msg_digest(pi, cms_data->content_tvb, x509af_get_last_algorithm_id(), tvb, old_offset);
+    cms_verify_msg_digest(pi, cms_data->content_tvb, x509af_get_last_algorithm_id(), tvb, old_offset, digest_len);
 
 
   return offset;
@@ -1683,13 +1710,14 @@ dissect_cms_KeyWrapAlgorithm(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned 
 static unsigned
 dissect_cms_RC2ParameterVersion(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
   uint32_t length = 0;
+  struct cms_private_data *cms_data = cms_get_private_data(actx->pinfo);
 
     offset = dissect_ber_integer(implicit_tag, actx, tree, tvb, offset, hf_index,
                                                 &length);
 
 
-  if(cap_tree != NULL)
-    proto_item_append_text(cap_tree, " (%d bits)", length);
+  if(cms_data->cap_tree != NULL)
+    proto_item_append_text(cms_data->cap_tree, " (%d bits)", length);
 
 
   return offset;
@@ -1768,7 +1796,7 @@ dissect_cms_T_capability(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offs
   if(cms_data->object_identifier_id) {
     name = oid_resolved_from_string(actx->pinfo->pool, cms_data->object_identifier_id);
     proto_item_append_text(tree, " %s", name ? name : cms_data->object_identifier_id);
-    cap_tree = tree;
+    cms_data->cap_tree = tree;
   }
 
 
@@ -1796,8 +1824,15 @@ static const ber_sequence_t SMIMECapability_sequence[] = {
 
 static unsigned
 dissect_cms_SMIMECapability(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
-  offset = dissect_ber_sequence(implicit_tag, actx, tree, tvb, offset,
+  struct cms_private_data *cms_data = cms_get_private_data(actx->pinfo);
+  cms_data->cap_tree = NULL;
+
+    offset = dissect_ber_sequence(implicit_tag, actx, tree, tvb, offset,
                                    SMIMECapability_sequence, hf_index, ett_cms_SMIMECapability);
+
+
+  cms_data->cap_tree = NULL;
+
 
   return offset;
 }
@@ -3540,11 +3575,17 @@ void proto_register_cms(void) {
   /* Register protocol */
   proto_cms = proto_register_protocol("Cryptographic Message Syntax", "CMS", "cms");
 
-  cms_handle = register_dissector("cms", dissect_cms, proto_cms);
+  /* cms_handle = */ register_dissector("cms", dissect_cms, proto_cms);
 
   /* Register fields and subtrees */
   proto_register_field_array(proto_cms, hf, array_length(hf));
   proto_register_subtree_array(ett, array_length(ett));
+
+  static ei_register_info ei[] = {
+    { &ei_cms_too_deep, { "cms.too_deep", PI_UNDECODED, PI_WARN, "Content nested too deeply", EXPFILL }},
+  };
+  expert_module_t *expert_cms = expert_register_protocol(proto_cms);
+  expert_register_field_array(expert_cms, ei, array_length(ei));
 
   register_ber_syntax_dissector("ContentInfo", proto_cms, dissect_ContentInfo_PDU);
   register_ber_syntax_dissector("SignedData", proto_cms, dissect_SignedData_PDU);
@@ -3587,7 +3628,7 @@ void proto_reg_handoff_cms(void) {
   register_ber_oid_dissector("2.16.840.1.101.3.4.1.46", dissect_GCMParameters_PDU, proto_cms, "id-aes256-GCM");
   register_ber_oid_dissector("2.16.840.1.101.3.4.1.7", dissect_CCMParameters_PDU, proto_cms, "id-aes128-CCM");
   register_ber_oid_dissector("2.16.840.1.101.3.4.1.27", dissect_CCMParameters_PDU, proto_cms, "id-aes192-CCM");
-  register_ber_oid_dissector("2.16.840.1.101.3.4.1.44", dissect_CCMParameters_PDU, proto_cms, "id-aes256-CCM");
+  register_ber_oid_dissector("2.16.840.1.101.3.4.1.47", dissect_CCMParameters_PDU, proto_cms, "id-aes256-CCM");
   register_ber_oid_dissector("1.3.133.16.840.63.0.2", dissect_KeyWrapAlgorithm_PDU, proto_cms, "dhSinglePass-stdDH-sha1kdf-scheme");
   register_ber_oid_dissector("1.3.132.1.11.0", dissect_KeyWrapAlgorithm_PDU, proto_cms, "dhSinglePass-stdDH-sha224kdf-scheme");
   register_ber_oid_dissector("1.3.132.1.11.1", dissect_KeyWrapAlgorithm_PDU, proto_cms, "dhSinglePass-stdDH-sha256kdf-scheme");

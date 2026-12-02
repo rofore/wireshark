@@ -267,6 +267,7 @@ de_gsm_r_uus1_chpc_collect(tvbuff_t *tvb, proto_tree *tree, uint32_t offset)
     proto_tree_add_item(sub_tree, hf_gsm_r_uus1_elem_tag, tvb, offset, 1, ENC_NA);
     proto_tree_add_item(sub_tree, hf_gsm_r_uus1_chpc_ack_cause, tvb, offset+1, 1, ENC_NA);
 
+    /* Tag and acknowledgement cause: no length byte in this form */
     return 2;
 }
 
@@ -436,7 +437,7 @@ de_gsm_r_uus1_elda(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_, uint
     curr_offset += 3;
 
     /* TODO: would be nice to add masks to the items below and dispense with messy calls to get bit values with explicit offsets */
-    bit_offset = 55;
+    bit_offset = (offset + 2) * 8 + 55;
 
     /* Height, Speed, Heading */
 
@@ -478,7 +479,8 @@ de_gsm_r_uus1_elda(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_, uint
     t_val = tvb_get_bits8(tvb, bit_offset, 5);
     proto_tree_add_uint(sub_tree, hf_gsm_r_uus1_elda_spare, tvb, curr_offset, 4, t_val);
 
-    return 16;
+    /* The length byte says how long the element is */
+    return tvb_get_uint8(tvb, offset+1) + 2;
 }
 
 /*
@@ -540,9 +542,9 @@ de_gsm_r_uus1_alert_controller(tvbuff_t *tvb, proto_tree *tree, packet_info *pin
 
     proto_tree_add_item_ret_display_string(sub_tree, hf_gsm_r_uus1_alert_controller_gref, tvb, curr_offset, 4, ENC_BCD_DIGITS_0_9|ENC_LITTLE_ENDIAN, pinfo->pool, &gref_str);
     proto_item_append_text(item, ": %s", gref_str);
-    curr_offset += 4;
 
-    return (curr_offset - offset);
+    /* The length byte says how long the element is */
+    return len + 2;
 }
 
 
@@ -602,10 +604,36 @@ dissect_gsm_r_uus1(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *da
 static bool
 dissect_gsm_r_uus1_heur(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
 {
-    if (dissect_gsm_r_uus1(tvb, pinfo, tree, data) > 0)
-        return false;
+    unsigned offset = 0;
+    unsigned captured = tvb_captured_length(tvb);
 
-    return true;
+    /* Check that the payload is a sequence of known elements, each with a
+     * length that fits, before anything is added to the tree. */
+    if (captured == 0 || captured != tvb_reported_length(tvb))
+        return false;
+    while (offset < captured) {
+        uint8_t tag = tvb_get_uint8(tvb, offset);
+        unsigned elem_len;
+
+        if (tag < 2 || tag > 12 || tag == 4 || captured - offset < 2)
+            return false;
+        elem_len = tvb_get_uint8(tvb, offset + 1);
+        if ((tag == 2 || tag == 3) && elem_len != 13) {
+            /* CHPC for collecting network device: tag and cause only */
+            offset += 2;
+            continue;
+        }
+        if (elem_len > captured - offset - 2)
+            return false;
+        if ((tag >= 6 && tag <= 8 && elem_len < 14) || (tag == 12 && elem_len < 4))
+            return false;
+        offset += 2 + elem_len;
+    }
+
+    if (dissect_gsm_r_uus1(tvb, pinfo, tree, data) > 0)
+        return true;
+
+    return false;
 }
 
 
@@ -788,7 +816,7 @@ proto_register_gsm_r_uus1(void)
         },
         { &hf_gsm_r_uus1_elda_heading,
           { "Heading (deg)", "gsm-r-uus1.elda.heading",
-            FT_UINT8, BASE_DEC, NULL, 0x0,
+            FT_UINT16, BASE_DEC, NULL, 0x0,
             NULL, HFILL }
         },
         { &hf_gsm_r_uus1_elda_e_time,

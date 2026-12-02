@@ -11720,6 +11720,11 @@ dissect_eti_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *d
                     DISSECTOR_ASSERT_CMPUINT(top, ==, 1);
                     ++top;
                 } else {
+                    /* skip the usage flags of the empty group's members */
+                    for (unsigned i = fields[fidx].field_handle_idx; fields[i].type != ETI_EOF; ++i) {
+                        if (fields[i].type != ETI_PADDING)
+                            ++uidx;
+                    }
                     ++fidx;
                 }
                 break;
@@ -12765,7 +12770,7 @@ proto_register_eti(void)
           }
         , { &hf_eti[NETTINGCOEFFICIENT_FH_IDX],
               { "NettingCoefficient", "eti.nettingcoefficient",
-                FT_UINT64, BASE_DEC, NULL, 0x0,
+                FT_INT64, BASE_DEC, NULL, 0x0,
                 NULL, HFILL }
           }
         , { &hf_eti[NETWORKMSGID_FH_IDX],
@@ -14020,7 +14025,7 @@ proto_register_eti(void)
           }
         , { &hf_eti[TRADETOQUOTERATIO_FH_IDX],
               { "TradeToQuoteRatio", "eti.tradetoquoteratio",
-                FT_UINT64, BASE_DEC, NULL, 0x0,
+                FT_INT64, BASE_DEC, NULL, 0x0,
                 NULL, HFILL }
           }
         , { &hf_eti[TRADETOQUOTERATIOPOSITION_FH_IDX],
@@ -14035,7 +14040,7 @@ proto_register_eti(void)
           }
         , { &hf_eti[TRADETOREQUESTRATIO_FH_IDX],
               { "TradeToRequestRatio", "eti.tradetorequestratio",
-                FT_UINT64, BASE_DEC, NULL, 0x0,
+                FT_INT64, BASE_DEC, NULL, 0x0,
                 NULL, HFILL }
           }
         , { &hf_eti[TRADINGCAPACITY_FH_IDX],

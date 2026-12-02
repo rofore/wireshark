@@ -13,6 +13,7 @@
 #include "config.h"
 
 #include <epan/packet.h>
+#include <epan/expert.h>
 #include <epan/capture_dissectors.h>
 #include <wsutil/pint.h>
 #include <wsutil/802_11-utils.h>
@@ -64,6 +65,8 @@ static int hf_wlancap_padding;
 
 static int ett_wlancap;
 
+static expert_field ei_wlancap_bad_length;
+
 static dissector_handle_t wlancap_handle;
 static capture_dissector_handle_t wlancap_cap_handle;
 static capture_dissector_handle_t ieee80211_cap_handle;
@@ -76,7 +79,7 @@ capture_wlancap(const unsigned char *pd, int offset, int len, capture_packet_inf
   if (!BYTES_ARE_IN_FRAME(offset, len, sizeof(uint32_t)*2))
     return false;
 
-  length = pntohu32(pd+sizeof(uint32_t));
+  length = pntohu32(pd + offset + sizeof(uint32_t));
 
   if (!BYTES_ARE_IN_FRAME(offset, len, length))
     return false;
@@ -353,7 +356,7 @@ dissect_wlancap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data 
     uint32_t channel;
     unsigned   frequency;
     int     calc_channel;
-    uint32_t datarate;
+    uint64_t datarate;
     uint32_t ssi_type;
     int32_t dbm;
     uint32_t antnoise;
@@ -375,6 +378,14 @@ dissect_wlancap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data 
     length = tvb_get_ntohl(tvb, offset+4);
 
     col_add_fstr(pinfo->cinfo, COL_INFO, "AVS WLAN Capture v%x, Length %d",version, length);
+
+    if (version <= 2 && length < (version == 2 ? 80U : 64U)) {
+      /* Shorter than the AVS header, so the 802.11 frame can't start there. */
+      proto_tree_add_expert_format(tree, pinfo, &ei_wlancap_bad_length,
+                                   tvb, 0, tvb_captured_length(tvb),
+                                   "Header length %u is shorter than the AVS header", length);
+      return tvb_captured_length(tvb);
+    }
 
     if (version > 2) {
       goto skip;
@@ -497,23 +508,23 @@ dissect_wlancap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data 
     }
 
     col_add_fstr(pinfo->cinfo, COL_TX_RATE, "%u.%u",
-                   datarate / 1000000,
-                   ((datarate % 1000000) > 500000) ? 5 : 0);
+                   (unsigned)(datarate / 1000000),
+                   ((datarate % 1000000) >= 500000) ? 5 : 0);
     if (datarate != 0) {
       /* 0 is obviously bogus; it may be used for "unknown" */
       /* Can this be expressed in .5 MHz units? */
       if ((datarate % 500000) == 0) {
         /* Yes. */
         phdr.has_data_rate = true;
-        phdr.data_rate = datarate / 500000;
+        phdr.data_rate = (uint16_t)(datarate / 500000);
       }
     }
     if (tree) {
       proto_tree_add_uint64_format_value(wlan_tree, hf_wlancap_data_rate, tvb, offset, 4,
                                    datarate,
                                    "%u.%u Mb/s",
-                                   datarate/1000000,
-                                   ((datarate % 1000000) > 500000) ? 5 : 0);
+                                   (unsigned)(datarate/1000000),
+                                   ((datarate % 1000000) >= 500000) ? 5 : 0);
     }
     offset+=4;
 
@@ -849,6 +860,12 @@ static int *ett[] = {
 
 void proto_register_ieee80211_wlancap(void)
 {
+  static ei_register_info ei[] = {
+    { &ei_wlancap_bad_length, { "wlancap.length.invalid", PI_MALFORMED, PI_ERROR,
+        "Header length is shorter than the AVS header", EXPFILL }},
+  };
+  expert_module_t *expert_wlancap;
+
   proto_wlancap = proto_register_protocol("AVS WLAN Capture header",
                                           "AVS WLANCAP", "wlancap");
   proto_register_field_array(proto_wlancap, hf_wlancap,
@@ -858,6 +875,8 @@ void proto_register_ieee80211_wlancap(void)
   dissector_add_uint("wtap_encap", WTAP_ENCAP_IEEE_802_11_AVS,
                      wlancap_handle);
   proto_register_subtree_array(ett, array_length(ett));
+  expert_wlancap = expert_register_protocol(proto_wlancap);
+  expert_register_field_array(expert_wlancap, ei, array_length(ei));
 
   wlancap_cap_handle = register_capture_dissector("wlancap", capture_wlancap, proto_wlancap);
 }

@@ -9,14 +9,22 @@
 #
 '''BGP SR Policy dissector tests (Tunnel Encapsulation Attribute, Type 23)'''
 
+import struct
 import subprocess
 
+import pytest
+from change_select import TSHARK
+
+pytestmark = pytest.mark.affected_by(
+    'epan/dissectors/packet-bgp*',
+    'test/captures/bgp*',
+    TSHARK,
+)
 
 # ---------------------------------------------------------------------------
 # Helper
 # ---------------------------------------------------------------------------
 
-import struct
 
 
 def _bgp_fields(cmd_tshark, cmd_text2pcap, pcap_path, txt_path, msg_bytes, fields, env):

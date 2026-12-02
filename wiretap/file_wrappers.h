@@ -72,6 +72,47 @@ WS_DLL_PUBLIC int64_t file_tell(FILE_T stream);
 extern int64_t file_tell_raw(FILE_T stream);
 
 /**
+ * @brief Get file input buffer size.
+ *
+ * Returns the size, in bytes, of the input buffer.
+ *
+ * @note When reading from a @ref wtap->ispipe "pipe", a heuristic open routine
+ * should read no farther than this into a stream before deciding whether to
+ * accept, so that the stream can seek back to the beginning for the next
+ * routine to try.
+ *
+ * @param stream File handle
+ * @return Current input buffer size
+ */
+WS_DLL_PUBLIC unsigned file_bufsize(FILE_T stream);
+
+/**
+ * @brief Mark the current position as one we'll seek back to.
+ *
+ * Until this is called again, the stream can seek back to the marked
+ * position, even when reading from a @ref wtap->ispipe "pipe", as long as
+ * nothing has read more than file_bufsize() bytes past it.
+ *
+ * Initially, the mark is at the beginning of the file; that's how a
+ * heuristic open routine, which shouldn't read more than file_bufsize()
+ * bytes on a pipe, can seek back to the beginning for the next routine.
+ *
+ * wtap_read() sets the mark before calling the read routine, so a
+ * sequential read routine can read past the end of its record and seek
+ * back. It needs to call this itself only to keep data from an earlier
+ * position, or to start the file_bufsize() bytes from a later one.
+ *
+ * A seek to a position before the mark isn't guaranteed to work on a pipe.
+ * Setting the mark is cheap: it only records the position. Data before
+ * it is discarded, and data after it moved, only when the I/O routines'
+ * buffer is next refilled, so a routine can still seek back to wherever
+ * it could before it set the mark, until it reads more.
+ *
+ * @param stream File handle
+ */
+WS_DLL_PUBLIC void file_set_seek_mark(FILE_T stream);
+
+/**
  * @brief Get file status information.
  *
  * @param stream File handle.
@@ -124,29 +165,15 @@ WS_DLL_PUBLIC int file_peekc(FILE_T stream);
 WS_DLL_PUBLIC int file_getc(FILE_T stream);
 
 /**
- * @brief Read a line from the file.
+ * @brief Read a line from the file, returning the number of bytes read..
  *
- * Reads up to @p len - 1 characters into @p buf, stopping at newline or EOF.
- *
- * @param buf Destination buffer.
- * @param len Buffer size.
- * @param stream File handle.
- * @return @p buf on success, or NULL on error or EOF.
- */
-WS_DLL_PUBLIC char *file_gets(char *buf, int len, FILE_T stream);
-
-/**
- * @brief Read a line from the file, returning a pointer to the end.
- *
- * Similar to file_gets(), but returns a pointer to the terminating '\0'
- * in buf on success.
  *
  * @param buf Destination buffer.
  * @param len Buffer size.
  * @param stream File handle.
- * @return @p to the terminating '\0' on success, or NULL on error or EOF.
+ * @return -1 on error, 0 on EOF, number of characters read on success.
  */
-WS_DLL_PUBLIC char *file_getsp(char *buf, int len, FILE_T stream);
+WS_DLL_PUBLIC int file_read_line(char *buf, int len, FILE_T stream);
 
 /**
  * @brief Check for end-of-file.

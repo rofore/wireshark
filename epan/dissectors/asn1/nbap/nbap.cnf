@@ -592,7 +592,7 @@ actx->pinfo->link_dir=P2P_DIR_UL;
   wmem_list_t *list = NULL;
   wmem_list_frame_t *curr_frame;
   uint8_t *final_arr;
-  uint8_t final_byte_off = 0;
+  uint32_t final_byte_off = 0;
   uint8_t final_bit_off = 0x80;
   uint8_t *source;
   uint32_t bit_length;
@@ -988,7 +988,7 @@ uint32_t payload_crc_value;
 %(DEFAULT_BODY)s
   nbap_get_private_data(actx->pinfo)->ul_scrambling_code = ul_scrambling_code;
   com_context_id = nbap_get_private_data(actx->pinfo)->com_context_id;
-  if(ul_scrambling_code != 0 && com_context_id != 0) {
+  if(!PINFO_FD_VISITED(actx->pinfo) && ul_scrambling_code != 0 && com_context_id != 0) {
     wmem_tree_insert32(nbap_scrambling_code_crncc_map,ul_scrambling_code,GUINT_TO_POINTER(com_context_id));
   }
 
@@ -1169,7 +1169,9 @@ nbap_private_data->num_items = 1;
     ws_debug("    commontransportchannelid %%u next ch %%u",common_transport_channel_id, nbap_dch_chnl_info[i].next_dch);
 
     umts_fp_conversation_info->dch_ids_in_flow_list[0] = common_transport_channel_id;
-    while(nbap_dch_chnl_info[i].next_dch != 0 && umts_fp_conversation_info->num_dch_in_flow < FP_maxNrOfDCHs){
+    /* Inside the loop num_dch_in_flow is the index of the last entry
+     * added; it becomes the count afterwards. */
+    while(nbap_dch_chnl_info[i].next_dch != 0 && umts_fp_conversation_info->num_dch_in_flow + 1 < FP_maxNrOfDCHs){
       i = nbap_dch_chnl_info[i].next_dch;
       umts_fp_conversation_info->num_dch_in_flow++;
       umts_fp_conversation_info->dch_ids_in_flow_list[umts_fp_conversation_info->num_dch_in_flow] = i;
@@ -1191,7 +1193,6 @@ nbap_private_data->num_items = 1;
 
     ws_debug("    num_dch_in_flow %%u", umts_fp_conversation_info->num_dch_in_flow);
 
-    umts_fp_conversation_info->dch_ids_in_flow_list[umts_fp_conversation_info->num_dch_in_flow] = i;
     set_umts_fp_conv_data(conversation, umts_fp_conversation_info);
 
     /* Add Setup Conversation to list, we need it in response msg */
@@ -1274,7 +1275,9 @@ nbap_private_data->transport_format_set_type = NBAP_CPCH;
     /* Set data for associated DCH's if we have any */
     i = common_physical_channel_id;
     umts_fp_conversation_info->dch_ids_in_flow_list[0] = common_physical_channel_id;
-    while(nbap_dch_chnl_info[i].next_dch != 0 && umts_fp_conversation_info->num_dch_in_flow < FP_maxNrOfDCHs){
+    /* Inside the loop num_dch_in_flow is the index of the last entry
+     * added; it becomes the count afterwards. */
+    while(nbap_dch_chnl_info[i].next_dch != 0 && umts_fp_conversation_info->num_dch_in_flow + 1 < FP_maxNrOfDCHs){
       i = nbap_dch_chnl_info[i].next_dch;
       umts_fp_conversation_info->num_dch_in_flow++;
       umts_fp_conversation_info->dch_ids_in_flow_list[umts_fp_conversation_info->num_dch_in_flow] = i;
@@ -1293,7 +1296,6 @@ nbap_private_data->transport_format_set_type = NBAP_CPCH;
       }
     }
     umts_fp_conversation_info->num_dch_in_flow++;
-    umts_fp_conversation_info->dch_ids_in_flow_list[umts_fp_conversation_info->num_dch_in_flow] = i;
     set_umts_fp_conv_data(conversation, umts_fp_conversation_info);
 
     /* Add Setup Conversation to list, we need it in response msg */
@@ -1362,91 +1364,28 @@ nbap_private_data->transport_format_set_type = NBAP_CPCH;
     nbap_get_private_data(actx->pinfo)->num_items = 0;
 
 #.FN_HDR TransportFormatSet-DynamicPartList/_item
-    nbap_get_private_data(actx->pinfo)->num_items++;
+nbap_private_data_t* nbap_private_data = nbap_get_private_data(actx->pinfo);
+    nbap_private_data->num_items++;
+    nbap_private_data->tf_num_tbs = 0;
+    nbap_private_data->tf_tb_size = 0;
+    nbap_private_data->tf_tb_size_present = false;
+
+#.FN_FTR TransportFormatSet-DynamicPartList/_item
+    nbap_store_transport_format(actx, actx->created_item);
 
 #.FN_BODY TransportFormatSet-NrOfTransportBlocks VAL_PTR = &NrOfTransportBlocks
 uint32_t NrOfTransportBlocks;
-unsigned num_items;
-uint32_t dch_id;
-uint32_t common_physical_channel_id;
-uint32_t common_transport_channel_id;
-nbap_dch_channel_info_t* nbap_dch_chnl_info;
-nbap_private_data_t* nbap_private_data = nbap_get_private_data(actx->pinfo);
-nbap_dch_chnl_info = nbap_private_data->nbap_dch_chnl_info;
 
 %(DEFAULT_BODY)s
-
-    if(nbap_private_data->num_items>0){
-        num_items = nbap_private_data->num_items;
-        dch_id = nbap_private_data->dch_id;
-        if (num_items > 0 && num_items < MAX_FP_CHANS + 1 && dch_id != 0xffffffff) {
-            common_physical_channel_id = nbap_private_data->common_physical_channel_id;
-            common_transport_channel_id = nbap_private_data->common_transport_channel_id;
-            switch(nbap_private_data->transport_format_set_type){
-                case NBAP_DCH_UL:
-                    nbap_dch_chnl_info[dch_id].num_ul_chans++;
-                    nbap_dch_chnl_info[dch_id].ul_chan_num_tbs[num_items-1] = NrOfTransportBlocks;
-                    break;
-                case NBAP_DCH_DL:
-                    nbap_dch_chnl_info[dch_id].num_dl_chans++;
-                    nbap_dch_chnl_info[dch_id].dl_chan_num_tbs[num_items-1] = NrOfTransportBlocks;
-                    break;
-                case NBAP_CPCH:
-                    nbap_dch_chnl_info[common_physical_channel_id].num_ul_chans++;
-                    nbap_dch_chnl_info[common_physical_channel_id].ul_chan_num_tbs[num_items-1] = NrOfTransportBlocks;
-                    nbap_dch_chnl_info[common_physical_channel_id].num_dl_chans++;
-                    nbap_dch_chnl_info[common_physical_channel_id].dl_chan_num_tbs[num_items-1] = NrOfTransportBlocks;
-                    break;
-                case NBAP_PCH:
-                    nbap_dch_chnl_info[common_transport_channel_id].num_ul_chans++;
-                    nbap_dch_chnl_info[common_transport_channel_id].ul_chan_num_tbs[num_items-1] = NrOfTransportBlocks;
-                    nbap_dch_chnl_info[common_transport_channel_id].num_dl_chans++;
-                    nbap_dch_chnl_info[common_transport_channel_id].dl_chan_num_tbs[num_items-1] = NrOfTransportBlocks;
-                    break;
-                default:
-                    break;
-            }
-        }
-    }
+    nbap_get_private_data(actx->pinfo)->tf_num_tbs = NrOfTransportBlocks;
 
 #.FN_BODY TransportFormatSet-TransportBlockSize VAL_PTR = &TransportBlockSize
 uint32_t TransportBlockSize;
-unsigned num_items;
-uint32_t dch_id;
-uint32_t common_physical_channel_id;
-uint32_t common_transport_channel_id;
-nbap_dch_channel_info_t* nbap_dch_chnl_info;
 nbap_private_data_t* nbap_private_data = nbap_get_private_data(actx->pinfo);
-nbap_dch_chnl_info = nbap_private_data->nbap_dch_chnl_info;
 
 %(DEFAULT_BODY)s
-
-    if(nbap_private_data->num_items>0){
-        num_items = nbap_private_data->num_items;
-        dch_id = nbap_private_data->dch_id;
-        if (num_items > 0 && num_items < MAX_FP_CHANS + 1 && dch_id != 0xffffffff) {
-            common_physical_channel_id = nbap_private_data->common_physical_channel_id;
-            common_transport_channel_id = nbap_private_data->common_transport_channel_id;
-            switch(nbap_private_data->transport_format_set_type){
-                case NBAP_DCH_UL:
-                    nbap_dch_chnl_info[dch_id].ul_chan_tf_size[num_items-1] = TransportBlockSize;
-                    break;
-                case NBAP_DCH_DL:
-                    nbap_dch_chnl_info[dch_id].dl_chan_tf_size[num_items-1] = TransportBlockSize;
-                    break;
-                case NBAP_CPCH:
-                    nbap_dch_chnl_info[common_physical_channel_id].ul_chan_tf_size[num_items-1] = TransportBlockSize;
-                    nbap_dch_chnl_info[common_physical_channel_id].dl_chan_tf_size[num_items-1] = TransportBlockSize;
-                    break;
-                case NBAP_PCH:
-                    nbap_dch_chnl_info[common_transport_channel_id].ul_chan_tf_size[num_items-1] = TransportBlockSize;
-                    nbap_dch_chnl_info[common_transport_channel_id].dl_chan_tf_size[num_items-1] = TransportBlockSize;
-                    break;
-                default:
-                    break;
-            }
-        }
-    }
+    nbap_private_data->tf_tb_size = TransportBlockSize;
+    nbap_private_data->tf_tb_size_present = true;
 
 #.FN_FTR RL-Specific-DCH-Info-Item/dCH-id
     nbap_get_private_data(actx->pinfo)->dch_id = nbap_get_private_data(actx->pinfo)->t_dch_id;
@@ -1536,7 +1475,9 @@ nbap_private_data->dch_id = 0xFFFFFFFF;
                     /* Set data for associated DCH's if we have any */
                     i = dch_id;
                     umts_fp_conversation_info->dch_ids_in_flow_list[0] = dch_id;
-                    while(nbap_dch_chnl_info[i].next_dch != 0 && umts_fp_conversation_info->num_dch_in_flow < FP_maxNrOfDCHs){
+                    /* Inside the loop num_dch_in_flow is the index of the last entry
+                     * added; it becomes the count afterwards. */
+                    while(nbap_dch_chnl_info[i].next_dch != 0 && umts_fp_conversation_info->num_dch_in_flow + 1 < FP_maxNrOfDCHs){
                         i = nbap_dch_chnl_info[i].next_dch;
                         umts_fp_conversation_info->num_dch_in_flow++;
                         umts_fp_conversation_info->dch_ids_in_flow_list[umts_fp_conversation_info->num_dch_in_flow] = i;   /*Set transport channel id*/
@@ -1557,7 +1498,6 @@ nbap_private_data->dch_id = 0xFFFFFFFF;
                         }
                     }
                     umts_fp_conversation_info->num_dch_in_flow++;
-                    umts_fp_conversation_info->dch_ids_in_flow_list[umts_fp_conversation_info->num_dch_in_flow] = i;
                     set_umts_fp_conv_data(conversation, umts_fp_conversation_info);
                 }
                 ws_debug("Frame %%u RL-Specific-DCH-Info-Item Start", actx->pinfo->num);
@@ -1708,6 +1648,12 @@ nbap_edch_channel_info = nbap_private_data->nbap_edch_channel_info;
         return offset;
 
     no_ddi_entries = fp_edch_channel_info->no_ddi_entries = nbap_edch_channel_info[e_dch_macdflow_id].no_ddi_entries;
+    /* The count comes from the shared num_items, which nested lists in
+     * extensions can change, so it is not bounded by the PER constraint. */
+    if (no_ddi_entries > MAX_EDCH_DDIS) {
+        no_ddi_entries = fp_edch_channel_info->no_ddi_entries = MAX_EDCH_DDIS;
+        expert_add_info(actx->pinfo, NULL, &ei_nbap_too_many_ddi_entries);
+    }
     for (i = 0; i < no_ddi_entries; i++) {
         fp_edch_channel_info->edch_ddi[i]            = nbap_edch_channel_info[e_dch_macdflow_id].edch_ddi[i];
         fp_edch_channel_info->edch_macd_pdu_size[i]  = nbap_edch_channel_info[e_dch_macdflow_id].edch_macd_pdu_size[i];
@@ -1891,6 +1837,12 @@ nbap_private_data->num_items = 1;
         return offset;
 
     no_ddi_entries = fp_edch_channel_info->no_ddi_entries = nbap_edch_channel_info[e_dch_macdflow_id].no_ddi_entries;
+    /* The count comes from the shared num_items, which nested lists in
+     * extensions can change, so it is not bounded by the PER constraint. */
+    if (no_ddi_entries > MAX_EDCH_DDIS) {
+        no_ddi_entries = fp_edch_channel_info->no_ddi_entries = MAX_EDCH_DDIS;
+        expert_add_info(actx->pinfo, NULL, &ei_nbap_too_many_ddi_entries);
+    }
     for (i = 0; i < no_ddi_entries; i++) {
         fp_edch_channel_info->edch_ddi[i]            = nbap_edch_channel_info[e_dch_macdflow_id].edch_ddi[i];
         fp_edch_channel_info->edch_macd_pdu_size[i]  = nbap_edch_channel_info[e_dch_macdflow_id].edch_macd_pdu_size[i];
@@ -2511,9 +2463,13 @@ nbap_hsdsch_channel_info = nbap_private_data->nbap_hsdsch_channel_info;
                                CONVERSATION_UDP, nbap_hsdsch_channel_info[i].crnc_port, 0, NO_ADDR_B);
             if(conversation != NULL){
                 umts_fp_conversation_info = (umts_fp_conversation_info_t *)conversation_get_proto_data(conversation, proto_fp);
-                DISSECTOR_ASSERT(umts_fp_conversation_info != NULL);
+                /* Only HS-DSCH conversations have an fp_hsdsch_channel_info_t */
+                if (umts_fp_conversation_info == NULL || umts_fp_conversation_info->channel_specific_info == NULL ||
+                    (umts_fp_conversation_info->channel != CHANNEL_HSDSCH &&
+                     umts_fp_conversation_info->channel != CHANNEL_HSDSCH_COMMON)) {
+                    continue;
+                }
                 fp_hsdsch_channel_info = (fp_hsdsch_channel_info_t*)umts_fp_conversation_info->channel_specific_info;
-                DISSECTOR_ASSERT(fp_hsdsch_channel_info != NULL);
                 fp_hsdsch_channel_info->hrnti = nbap_private_data->hrnti;
             }
          }

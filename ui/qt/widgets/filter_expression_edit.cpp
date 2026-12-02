@@ -15,10 +15,10 @@
 #include <ui/qt/models/filter_history_model.h>
 #include <ui/qt/models/bookmark_model.h>
 #include <ui/qt/utils/font_manager.h>
-#include <ui/qt/utils/stock_icon.h>
+#include <ui/qt/utils/zoom_scaling.h>
 #include <ui/qt/utils/theme_manager.h>
 #include <ui/qt/utils/themes/themed_icon.h>
-#include <ui/qt/utils/theme_manager.h>
+#include <ui/qt/utils/themes/contrast_adapt_icon.h>
 
 #include <ui/recent.h>
 
@@ -54,8 +54,9 @@ public:
         QWidget(parent)
     {
         QHBoxLayout *layout = new QHBoxLayout(this);
-        layout->setContentsMargins(12, 3, 12, 3);
-        layout->setSpacing(18);
+        layout->setContentsMargins(ZoomScaling::scaledPixels(12), ZoomScaling::scaledPixels(3),
+                                   ZoomScaling::scaledPixels(12), ZoomScaling::scaledPixels(3));
+        layout->setSpacing(ZoomScaling::scaledPixels(18));
 
         // Monospace expression, sized to match the surrounding menu text.
         QLabel *expr_label = new QLabel(expr, this);
@@ -144,7 +145,7 @@ FilterExpressionEdit::FilterExpressionEdit(QWidget *parent) :
     save_action_ = bookmark_menu_->addAction(tr("Save this filter"));
     remove_action_ = bookmark_menu_->addAction(tr("Remove this filter"));
     manage_action_ = bookmark_menu_->addAction(tr("Manage Saved Filters"));
-    preferences_action_ = bookmark_menu_->addAction(tr("Filter Button Preferences..."));
+    preferences_action_ = bookmark_menu_->addAction(tr("Filter Button Preferences…"));
     static_separator_ = bookmark_menu_->addSeparator();
 
     connect(save_action_, &QAction::triggered, this, [this]() {
@@ -172,7 +173,8 @@ FilterExpressionEdit::FilterExpressionEdit(QWidget *parent) :
     bookmark_button_ = new AdaptiveToolButton(this);
     bookmark_button_->setIconPadding(1);
     bookmark_button_->setBaseIconSize(QSize(14, 14));
-    bookmark_button_->setIcon(StockIcon("x-capture-filter-bookmark"));
+    bookmark_button_->setIcon(ContrastAdaptIcon(QStringLiteral(":/svg_icons/bookmark-capture.svg"),
+                                                QPalette::Base));
     bookmark_button_->setToolTip(tr("Manage saved filters"));
     bookmark_button_->setVisible(false);
     connect(bookmark_button_, &QAbstractButton::clicked, this, [this]() {
@@ -183,10 +185,10 @@ FilterExpressionEdit::FilterExpressionEdit(QWidget *parent) :
     clear_button_ = new AdaptiveToolButton(this);
     clear_button_->setIconPadding(1);
     clear_button_->setBaseIconSize(QSize(14, 14));
-    // Neutral at rest, red on hover (QIcon::Active) — the old "x-filter-clear"
-    // gray→scarlet behaviour, now theme-token driven.
-    clear_button_->setIcon(ThemedIcon(":/svg_icons/x-filter-clear.svg",
-                                      ThemeManager::PaletteText, ThemeManager::FilterClear));
+    // Neutral grey at rest, the theme's FilterClear on hover/press. The SVG's
+    // <ws:map-token> carries this, and both are contrast-adapted to the field.
+    clear_button_->setIcon(ContrastAdaptIcon(QStringLiteral(":/svg_icons/filter-clear.svg"),
+                                             QPalette::Base));
     clear_button_->setToolTip(tr("Clear the filter"));
     clear_button_->setVisible(false);
     connect(clear_button_, &QAbstractButton::clicked, this, [this]() {
@@ -195,38 +197,33 @@ FilterExpressionEdit::FilterExpressionEdit(QWidget *parent) :
         emit cleared();
     });
 
-    // Blue when there is something to apply (item 6). The state tint stays in
-    // the text area (paintEvent fences the icon strips with the neutral field
-    // bg), so the blue glyph reads as its own affordance rather than clashing
-    // with a green "valid" field. Disabled (nothing to apply) dims via the
-    // engine's Disabled mode.
+    // Painted with the theme's FilterApply when there is something to apply.
+    // The state tint stays in the text area (paintEvent fences the
+    // icon strips with the neutral field bg), so the glyph reads as its own
+    // affordance rather than clashing with a green "valid" field. Disabled
+    // (nothing to apply) dims via the engine's Disabled mode.
     apply_button_ = new AdaptiveToolButton(this);
     apply_button_->setIconPadding(1);
-    apply_button_->setIcon(ThemedIcon(":/svg_icons/x-filter-apply.svg", ThemeManager::FilterApply));
+    apply_button_->setIcon(ContrastAdaptIcon(QStringLiteral(":/svg_icons/filter-apply.svg"),
+                                             QPalette::Base));
     apply_button_->setToolTip(tr("Apply this filter"));
-    // The apply glyph is a wide 24x14 chevron (its native SVG size); set that
-    // fixed so a square box doesn't squeeze it short. AdaptiveToolButton scales
-    // width and height independently, so the 24:14 aspect holds under zoom.
-    apply_button_->setBaseIconSize(QSize(24, 14));
+    // The apply glyph is a wide 36x24 arrow (its native SVG size). Set a fixed
+    // base icon size with the correct (3:2) aspect ratio and height so that a
+    // square box doesn't squeeze it short. AdaptiveToolButton scales its width
+    // and height independently, so the 3:2 aspect ratio holds under zoom.
+    apply_button_->setBaseIconSize(QSize(21, 14));
     apply_button_->setVisible(false);
     connect(apply_button_, &QAbstractButton::clicked, this, &FilterExpressionEdit::applyExpression);
 
     history_button_ = new AdaptiveToolButton(this);
     history_button_->setIconPadding(1);
-    // Dimmed disclosure caret at rest (FilterHistory ≈ the classic combo-arrow
-    // gray), brightening to the brand colour on hover and press so the arrow
-    // reads as a button. The stateful ThemedIcon supplies the per-mode glyph
-    // colours QToolButton requests on hover/press; QSS cannot recolour an SVG
-    // fill, so the feedback has to live on the icon, as it does for clear.
-    history_button_->setIcon(ThemedIcon(":/svg_icons/x-filter-history.svg",
-                                        ThemeManager::FilterHistory,
-                                        ThemeManager::BrandPrimary));
+    history_button_->setIcon(ContrastAdaptIcon(QStringLiteral(":/svg_icons/filter-history.svg"),
+                                               QPalette::Base));
     history_button_->setToolTip(tr("Recent filters"));
-    // Size the recent-filters dropdown like a disclosure arrow rather than a full
-    // action glyph. QStyle exposes no tree-arrow metric; PM_MenuButtonIndicator
-    // is the dropdown-indicator size and the closest equivalent.
-    const int arrow = style()->pixelMetric(QStyle::PM_MenuButtonIndicator, nullptr, this);
-    history_button_->setBaseIconSize(QSize(arrow, arrow) * 2);
+    // Fixed, like the other glyphs, rather than derived from a style metric:
+    // PM_MenuButtonIndicator (12px in QCommonStyle) is 20px on Breeze, which
+    // made the box far wider than the caret drawn in it.
+    history_button_->setBaseIconSize(QSize(14, 14));
     history_button_->setVisible(false);
     connect(history_button_, &QAbstractButton::clicked, this, [this]() {
         populateHistoryMenu();
@@ -238,10 +235,9 @@ FilterExpressionEdit::FilterExpressionEdit(QWidget *parent) :
 
     // Lay the buttons out inside the field. rebuildInlineLayout() places them for
     // the current alignment; hidden buttons take no layout space, so the row
-    // tightens as conditions change.
-    const int frame = style()->pixelMetric(QStyle::PM_DefaultFrameWidth, nullptr, this);
+    // tightens as conditions change. The layout's side insets are set by
+    // updateInlineMargins(), alongside the text margins they must agree with.
     inline_layout_ = new QHBoxLayout(this);
-    inline_layout_->setContentsMargins(frame + 1, 0, frame + 1, 0);
     inline_layout_->setSpacing(inline_button_spacing_);
     rebuildInlineLayout();
 
@@ -258,12 +254,20 @@ FilterExpressionEdit::FilterExpressionEdit(QWidget *parent) :
         emit validityChanged(s == FilterEdit::SyntaxState::Valid ||
                              s == FilterEdit::SyntaxState::Deprecated);
     });
+    // updateApplyEnabled() holds the apply action off while a debounced
+    // validation is pending (the state is stale); re-evaluate once it has run.
+    connect(this, &FilterEdit::validated, this, &FilterExpressionEdit::updateApplyEnabled);
     connect(this, &QLineEdit::returnPressed, this, &FilterExpressionEdit::applyExpression);
 
     // Button widths change with zoom; keep the reserved text margins in step so
     // the text/affordance boundary stays correct.
     connect(FontManager::instance(), &FontManager::zoomChanged,
             this, &FilterExpressionEdit::updateInlineMargins);
+
+    // The entries carry explicit point sizes and margins taken when they were
+    // built, so rebuild them once the menu font has been updated for a zoom step.
+    connect(FontManager::instance(), &FontManager::applicationFontChanged,
+            this, &FilterExpressionEdit::rebuildBookmarkEntries);
 
     updateClearVisible();
     updateApplyEnabled();
@@ -404,7 +408,8 @@ void FilterExpressionEdit::rebuildBookmarkEntries()
     QFont header_font = base;
     header_font.setPointSizeF(qMax(1.0, base.pointSizeF() - 1.0));
     header->setFont(header_font);
-    header->setContentsMargins(12, 5, 12, 2);
+    header->setContentsMargins(ZoomScaling::scaledPixels(12), ZoomScaling::scaledPixels(5),
+                               ZoomScaling::scaledPixels(12), ZoomScaling::scaledPixels(2));
 
     QWidgetAction *header_action = new QWidgetAction(this);
     header_action->setDefaultWidget(header);
@@ -456,16 +461,29 @@ void FilterExpressionEdit::updateClearVisible()
 {
     // Reflow only when the clear button's presence actually flips, so typing
     // doesn't re-reserve text margins on every keystroke.
-    const bool show = !text().isEmpty();
+    // Stay visible for an empty field while a filter is still applied, so the
+    // button can clear that filter.
+    const bool show = !text().isEmpty() || !applied_expression_.isEmpty();
     if (show == !clear_button_->isHidden())
         return;
     clear_button_->setVisible(show);
     updateInlineMargins();
 }
 
+void FilterExpressionEdit::setAppliedExpression(const QString &expression)
+{
+    applied_expression_ = expression;
+    updateClearVisible();
+    updateApplyEnabled();
+}
+
 void FilterExpressionEdit::updateApplyEnabled()
 {
-    apply_button_->setEnabled(apply_visible_ && !text().isEmpty() &&
+    // Empty text is a valid thing to apply (it clears the active filter), so it
+    // is only "nothing to do" when no filter is currently applied.
+    apply_button_->setEnabled(apply_visible_ &&
+                              text() != applied_expression_ &&
+                              !isValidationPending() &&
                               state() != FilterEdit::SyntaxState::Invalid);
 }
 
@@ -499,14 +517,26 @@ void FilterExpressionEdit::setButtonsLeftAligned(bool left)
     rebuildInlineLayout();
 }
 
+int FilterExpressionEdit::inlineEdge() const
+{
+    // Distance from the widget edge to the outermost buttons: the frame plus a
+    // 1px gap. Query this only through here, so the layout insets, the text
+    // margins and the dividers all see the same value. Before the widget is
+    // polished, the style sheet rule isn't applied yet and the style reports
+    // its native line edit frame width (e.g. 6px on Breeze) instead of the
+    // 1px QSS border; event() re-syncs once polished.
+    return style()->pixelMetric(QStyle::PM_DefaultFrameWidth, nullptr, this) + 1;
+}
+
 QMargins FilterExpressionEdit::inlineMargins() {
     // Reserve text margins matching the shown buttons so the text never runs
     // under one, and so QLineEdit's sizeHint accounts for them (keeping the
-    // toolbar from compressing the field under its neighbours). The dividers in
-    // paintEvent() use the buttons' real geometry, so a slight over-reservation
-    // here is harmless. Use isHidden(), not isVisible(): this runs before the
-    // field is first shown, when isVisible() is still false for every child.
-    const int edge = style()->pixelMetric(QStyle::PM_DefaultFrameWidth, nullptr, this) + 1;
+    // toolbar from compressing the field under its neighbours). paintEvent()
+    // places the dividers and the neutral strips from these margins too, so
+    // they must match the layout exactly. Use isHidden(), not isVisible():
+    // this runs before the field is first shown, when isVisible() is still
+    // false for every child.
+    const int edge = inlineEdge();
 
     auto zone = [](const AdaptiveToolButton *b) {
         return b->isHidden() ? 0 : b->sizeHint().width() + inline_button_spacing_;
@@ -524,15 +554,20 @@ QMargins FilterExpressionEdit::inlineMargins() {
 
 void FilterExpressionEdit::updateInlineMargins()
 {
+    const int edge = inlineEdge();
+    inline_layout_->setContentsMargins(edge, 0, edge, 0);
     setTextMargins(inlineMargins());
 }
 
 void FilterExpressionEdit::updateRemoveEnabled()
 {
     // Always present; enabled only when the current text exactly matches a
-    // saved entry. Centralises logic the old edits duplicated in checkFilter().
-    const bool match = bookmarkModel_ && bookmarkModel_->contains(text());
+    // saved entry that can be removed, not one inherited from a parent profile.
+    // Centralises logic the old edits duplicated in checkFilter().
+    const bool match = bookmarkModel_ && bookmarkModel_->isRemovable(text());
     remove_action_->setEnabled(match);
+    const bool inherited = bookmarkModel_ && bookmarkModel_->contains(text()) && !match;
+    remove_action_->setToolTip(inherited ? tr("This filter is included from a parent profile. Remove it there.") : QString());
 }
 
 void FilterExpressionEdit::updateBookmarkState()
@@ -546,21 +581,63 @@ void FilterExpressionEdit::updateBookmarkState()
     bookmark_button_->setIcon(saved ? matching_bookmark_icon_ : normal_bookmark_icon_);
 }
 
+void FilterExpressionEdit::updateButtonTranslations()
+{
+    bookmark_button_->setToolTip(tr("Manage saved filters"));
+    clear_button_->setToolTip(tr("Clear the filter"));
+    apply_button_->setToolTip(tr("Apply this filter"));
+    history_button_->setToolTip(tr("Recent filters"));
+}
+
+void FilterExpressionEdit::updateTranslations()
+{
+    setBookmarkMenuLabels(tr("Saved Filters"),
+                          tr("Save this filter"),
+                          tr("Remove this filter"),
+                          tr("Manage Saved Filters"),
+                          tr("Filter Button Preferences…"));
+    updateButtonTranslations();
+}
+
+void FilterExpressionEdit::changeEvent(QEvent *event)
+{
+    switch (event->type()) {
+    case QEvent::LanguageChange:
+        updateTranslations();
+        break;
+    case QEvent::StyleChange:
+        updateInlineMargins();
+        break;
+    default:
+        break;
+    }
+    FilterEdit::changeEvent(event);
+}
+
+bool FilterExpressionEdit::event(QEvent *event)
+{
+    const bool ret = FilterEdit::event(event);
+    // Sent once the style (and so any style sheet rule) has been applied, which
+    // can change the frame width inlineEdge() depends on.
+    if (event->type() == QEvent::Polish)
+        updateInlineMargins();
+    return ret;
+}
+
 void FilterExpressionEdit::paintEvent(QPaintEvent *event)
 {
     FilterEdit::paintEvent(event);
 
-    // QLineEdit's icon button sits its glyph near the button's own right edge, so
-    // the only gap before the text is the line edit's small text margin. The line
-    // sits a single pixel past the edge to land midway between glyph and text.
-    // Tune kGapInset if it drifts toward either side.
+    // Each divider sits kGapInset pixels inside the reserved text margin, toward
+    // the buttons, to land midway between glyph and text. The neutral strip fill
+    // stops at the divider, so it is also the boundary of the state tint.
     const int kGapInset = 2;
 
     ThemeManager * tm = ThemeManager::instance();
 
     QMargins margins = inlineMargins();
     const QColor field = tm->color(ThemeManager::PaletteBase);
-    const QColor tint_divider = tm->color(ThemeManager::FieldBorder);
+    const QColor tint_divider = tm->color(ThemeManager::BorderField);
 
     QPainter painter(this);
 
@@ -574,15 +651,16 @@ void FilterExpressionEdit::paintEvent(QPaintEvent *event)
 
     // clear the background for the buttons on the left and right
     if (margins.left() > 0) {
+        const int x = inner.left() + margins.left() - kGapInset;
         painter.fillRect(QRect(QPoint(inner.left(), inner.top()),
-                QPoint(inner.left() + margins.left(), inner.bottom())), field);
-        auto x = inner.left() + margins.left() - kGapInset;
-        painter.drawLine(x, inner.top() + 2, x, inner.bottom() - 2);
+                QPoint(x - 1, inner.bottom())), field);
+        painter.drawLine(x, inner.top(), x, inner.bottom() + 1);
     }
     if (margins.right() > 0) {
-        painter.fillRect(QRect(QPoint(inner.right() - margins.right(), inner.top()),
+        const int x = inner.right() - margins.right() + kGapInset;
+        painter.fillRect(QRect(QPoint(x, inner.top()),
                 QPoint(inner.right(), inner.bottom())), field);
-        auto x = inner.right() - margins.right() + kGapInset;
-        painter.drawLine(x, inner.top() + 2, x, inner.bottom() - 2);
+        if (!text().isEmpty())
+            painter.drawLine(x, inner.top(), x, inner.bottom() + 1);
     }
 }

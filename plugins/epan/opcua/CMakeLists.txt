@@ -14,9 +14,13 @@ set_module_info(opcua 1 0 0 0)
 
 set(DISSECTOR_SRC
 	opcua.c
+	packet-opcua-pubsub.c
 )
 
 set(DISSECTOR_SUPPORT_SRC
+	infomodel_elements.c
+	infomodel_parser.c
+	opcua_infomodel.c
 	opcua_transport_layer.c
 	opcua_security_layer.c
 	opcua_application_layer.c
@@ -32,8 +36,7 @@ set(DISSECTOR_SUPPORT_SRC
 )
 
 add_wireshark_epan_plugin_library(opcua
-	PLUGIN_LIBS ${GCRYPT_LIBRARIES}
-	PLUGIN_INCS ${GCRYPT_INCLUDE_DIRS}
+	PLUGIN_LIBS GCrypt::GCrypt
 )
 
 #

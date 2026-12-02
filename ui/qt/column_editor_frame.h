@@ -52,13 +52,13 @@ protected:
      * @brief Handles the show event for the frame.
      * @param event The show event details.
      */
-    virtual void showEvent(QShowEvent *event);
+    virtual void showEvent(QShowEvent *event) override;
 
     /**
      * @brief Handles key press events, typically for accepting/rejecting the dialog.
      * @param event The key press event details.
      */
-    virtual void keyPressEvent(QKeyEvent *event);
+    virtual void keyPressEvent(QKeyEvent *event) override;
 
 private slots:
     /**
@@ -124,6 +124,14 @@ private:
      * @param index The index of the newly selected column type.
      */
     void typeChanged(int index);
+
+    /**
+     * @brief Sets the width limits that derive from size hints.
+     *
+     * The size hints follow the font, so this runs at construction and
+     * after every zoom step.
+     */
+    void updateWidthLimits();
 };
 
 #endif // COLUMN_EDITOR_FRAME_H

@@ -25,6 +25,8 @@
 void proto_reg_handoff_fortinet_fgcp(void);
 void proto_register_fortinet_fgcp(void);
 
+static expert_field ei_fortinet_fgcp_hb_bad_length;
+
 static int proto_fortinet_fgcp_hb;
 static int hf_fortinet_fgcp_hb_magic;
 static int hf_fortinet_fgcp_hb_flag;
@@ -205,6 +207,11 @@ dissect_fortinet_fgcp_hb(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     if (flags & 0x02) { /* Authentication ? */
         /* the payload finish with 32bits of authentication (hash ?) */
         auth_len = 32;
+        if (tvb_reported_length_remaining(tvb, offset) < auth_len) {
+            proto_tree_add_expert_format_remaining(fortinet_hb_tree, pinfo, &ei_fortinet_fgcp_hb_bad_length, tvb, offset,
+                "Payload too short for the authentication field");
+            return tvb_captured_length(tvb);
+        }
     }
 
     if (flags & 0x01) { /* Encrypted Payload ?*/
@@ -219,9 +226,16 @@ dissect_fortinet_fgcp_hb(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 
         while (offset < next_offset) {
                 uint32_t type, len;
+                unsigned tlv_end;
                 proto_item *ti_tlv;
                 proto_tree *tlv_tree;
 
+                if (next_offset - offset < 4) {
+                    proto_tree_add_expert_format_remaining(fortinet_hb_tree, pinfo, &ei_fortinet_fgcp_hb_bad_length, tvb, offset,
+                        "Payload too short for a TLV header");
+                    offset = next_offset;
+                    break;
+                }
                 ti_tlv = proto_tree_add_item(fortinet_hb_tree, hf_fortinet_fgcp_hb_tlv, tvb, offset, 3, ENC_NA);
                 tlv_tree = proto_item_add_subtree(ti_tlv, ett_fortinet_fgcp_hb_tlv);
                 proto_tree_add_item_ret_uint(tlv_tree, hf_fortinet_fgcp_hb_tlv_type, tvb, offset, 2, ENC_LITTLE_ENDIAN, &type);
@@ -230,42 +244,52 @@ dissect_fortinet_fgcp_hb(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
                 offset += 2;
 
                 proto_item_append_text(ti_tlv, ": (t=%u,l=%d) %s", type, len, val_to_str_const(type, fortinet_fgcp_hb_tlv_vals ,"Unknown type") );
+                if (len > next_offset - offset) {
+                    proto_tree_add_expert_format_remaining(tlv_tree, pinfo, &ei_fortinet_fgcp_hb_bad_length, tvb, offset,
+                        "TLV length %u exceeds the remaining payload", len);
+                    proto_item_set_len(ti_tlv, 2 + 2);
+                    offset = next_offset;
+                    break;
+                }
                 proto_item_set_len(ti_tlv, 2 + 2 + len);
+                tlv_end = offset + len;
 
                 proto_tree_add_item(tlv_tree, hf_fortinet_fgcp_hb_tlv_value, tvb, offset, len, ENC_NA);
                 switch (type) {
                 case HB_TLV_VCLUSTER_ID:{
                     uint32_t vcluster_id;
+                    if (len < 1)
+                        break;
                     proto_tree_add_item_ret_uint(tlv_tree, hf_fortinet_fgcp_hb_tlv_vcluster_id, tvb, offset, 1, ENC_NA, &vcluster_id);
                     proto_item_append_text(ti_tlv, ": %u", vcluster_id);
-                    offset += 1;
                     }
                 break;
                 case HB_TLV_PRIORITY:{
                     uint32_t priority;
+                    if (len < 1)
+                        break;
                     proto_tree_add_item_ret_uint(tlv_tree, hf_fortinet_fgcp_hb_tlv_priority, tvb, offset, 1, ENC_NA, &priority);
                     proto_item_append_text(ti_tlv, ": %u", priority);
-                    offset += 1;
                     }
                 break;
                 case HB_TLV_OVERRIDE:{
                     uint32_t override;
+                    if (len < 1)
+                        break;
                     proto_tree_add_item_ret_uint(tlv_tree, hf_fortinet_fgcp_hb_tlv_override, tvb, offset, 1, ENC_NA, &override);
                     if (override){
                         proto_item_append_text(ti_tlv, ": True");
                     } else {
                         proto_item_append_text(ti_tlv, ": False");
                     }
-                    offset += 1;
                     }
                 break;
                 case HB_TLV_HA_CHECKSUM:{
+                    if (len < 48)
+                        break;
                     proto_tree_add_item(tlv_tree, hf_fortinet_fgcp_hb_tlv_ha_checksum_global, tvb, offset, 16, ENC_NA);
-                    offset += 16;
-                    proto_tree_add_item(tlv_tree, hf_fortinet_fgcp_hb_tlv_ha_checksum_vdom, tvb, offset, 16, ENC_NA);
-                    offset += 16;
-                    proto_tree_add_item(tlv_tree, hf_fortinet_fgcp_hb_tlv_ha_checksum_root, tvb, offset, 16, ENC_NA);
-                    offset += 16;
+                    proto_tree_add_item(tlv_tree, hf_fortinet_fgcp_hb_tlv_ha_checksum_vdom, tvb, offset + 16, 16, ENC_NA);
+                    proto_tree_add_item(tlv_tree, hf_fortinet_fgcp_hb_tlv_ha_checksum_root, tvb, offset + 32, 16, ENC_NA);
                 }
                 break;
                 case HB_TLV_INTERFACE_INVENTORY:{
@@ -274,9 +298,12 @@ dissect_fortinet_fgcp_hb(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
                     unsigned    coffset = 0;
                     proto_item *ti_interface;
                     proto_tree *interface_tree;
+                    if (len < 2) {
+                        proto_tree_add_expert(tlv_tree, pinfo, &ei_fortinet_fgcp_hb_bad_length, tvb, offset, len);
+                        break;
+                    }
                     proto_tree_add_item_ret_uint(tlv_tree, hf_fortinet_fgcp_hb_tlv_interface_inventory_number, tvb, offset, 2, ENC_LITTLE_ENDIAN, &number);
-                    offset += 2;
-                    compressed_tvb = tvb_child_uncompress_zlib(tvb, tvb, offset, len-2);
+                    compressed_tvb = tvb_child_uncompress_zlib(tvb, tvb, offset + 2, len-2);
                     if (compressed_tvb) {
                         add_new_data_source(pinfo, compressed_tvb, "Decompressed Data");
                         proto_tree_add_item(tlv_tree, hf_fortinet_fgcp_hb_tlv_interface_inventory, compressed_tvb, 0, -1, ENC_NA);
@@ -284,7 +311,7 @@ dissect_fortinet_fgcp_hb(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
                             ti_interface = proto_tree_add_item(tlv_tree, hf_fortinet_fgcp_hb_tlv_interface_inventory_interface, compressed_tvb, coffset, 16+6+1, ENC_NA);
                             interface_tree = proto_item_add_subtree(ti_interface, ett_fortinet_fgcp_hb_tlv_interface);
                             proto_tree_add_item(interface_tree, hf_fortinet_fgcp_hb_tlv_interface_inventory_name, compressed_tvb, coffset, 16, ENC_ASCII);
-                            proto_item_append_text(ti_interface, ": %s", tvb_get_stringz_enc(pinfo->pool, compressed_tvb, coffset, NULL, ENC_ASCII) );
+                            proto_item_append_text(ti_interface, ": %s", tvb_get_stringzpad(pinfo->pool, compressed_tvb, coffset, 16, ENC_ASCII));
                             coffset += 16;
                             proto_tree_add_item(interface_tree, hf_fortinet_fgcp_hb_tlv_interface_inventory_mac, compressed_tvb, coffset, 6, ENC_NA);
                             coffset += 6;
@@ -308,14 +335,13 @@ dissect_fortinet_fgcp_hb(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
                         }
 
                     }
-                    offset += (len-2);
                 }
                 break;
 
                 default:
-                    offset += len;
                 break;
                 }
+                offset = tlv_end;
             }
     }
 
@@ -357,6 +383,11 @@ dissect_fortinet_fgcp_session(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tre
 void
 proto_register_fortinet_fgcp(void)
 {
+    expert_module_t *expert_fgcp;
+
+    static ei_register_info ei[] = {
+        { &ei_fortinet_fgcp_hb_bad_length, { "fortinet_fgcp.hb.bad_length", PI_MALFORMED, PI_ERROR, "Bad length", EXPFILL }},
+    };
 
     static hf_register_info hf[] = {
         /* HeartBeat */
@@ -588,6 +619,8 @@ proto_register_fortinet_fgcp(void)
     /* Required function calls to register the header fields and subtrees */
     proto_register_field_array(proto_fortinet_fgcp_hb, hf, array_length(hf));
     proto_register_subtree_array(ett, array_length(ett));
+    expert_fgcp = expert_register_protocol(proto_fortinet_fgcp_hb);
+    expert_register_field_array(expert_fgcp, ei, array_length(ei));
 
     fortinet_fgcp_hb_handle = register_dissector("fortinet_fgcp_hb", dissect_fortinet_fgcp_hb,
             proto_fortinet_fgcp_hb);

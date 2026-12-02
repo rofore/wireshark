@@ -18,6 +18,7 @@
 #include <epan/packet.h>
 #include <epan/tfs.h>
 #include <epan/expert.h>
+#include <epan/proto_data.h>
 
 #include <wsutil/ws_padding_to.h>
 
@@ -172,19 +173,22 @@ dissect_fcfzs_zoneset(tvbuff_t *tvb, packet_info* pinfo, proto_tree *tree, unsig
                     proto_tree_add_item(tree, hf_fcfzs_mbrid_fcwwn, tvb,
                                           offset+4, 8, ENC_NA);
                     proto_tree_add_item(tree, hf_fcfzs_mbrid_lun, tvb,
-                                        offset+8, 8, ENC_NA);
+                                        offset+12, 8, ENC_NA);
+                    offset += 8;
                     break;
                 case FC_FZS_ZONEMBR_DP_LUN:
                     proto_tree_add_item(tree, hf_fcfzs_mbrid_uint,
                                                  tvb, offset+4, 3, ENC_BIG_ENDIAN);
                     proto_tree_add_item(tree, hf_fcfzs_mbrid_lun, tvb,
-                                        offset+4, 8, ENC_NA);
+                                        offset+8, 8, ENC_NA);
+                    offset += 4;
                     break;
                 case FC_FZS_ZONEMBR_FCID_LUN:
                     proto_tree_add_item(tree, hf_fcfzs_mbrid_fc, tvb,
                                           offset+4, 3, ENC_NA);
                     proto_tree_add_item(tree, hf_fcfzs_mbrid_lun, tvb,
-                                        offset+4, 8, ENC_NA);
+                                        offset+8, 8, ENC_NA);
+                    offset += 4;
                     break;
                 default:
                     expert_add_info(pinfo, ti, &ei_fcfzs_mbrid);
@@ -247,9 +251,9 @@ dissect_fcfzs_gzsn(tvbuff_t *tvb, proto_tree *tree, bool isreq)
             for (i = 0; i < numrec; i++) {
                 proto_tree_add_item_ret_uint(tree, hf_fcfzs_zonesetnmlen, tvb, offset,
                     1, ENC_BIG_ENDIAN, &len);
-                proto_tree_add_item(tree, hf_fcfzs_zonesetname, tvb, offset+1,
+                proto_tree_add_item(tree, hf_fcfzs_zonesetname, tvb, offset+4,
                                     len, ENC_ASCII);
-                offset += len + 1 + (len % 4);
+                offset += 4 + len + WS_PADDING_TO_4(len);
                 proto_tree_add_item(tree, hf_fcfzs_numzones, tvb, offset,
                                     4, ENC_BIG_ENDIAN);
                 offset += 4;
@@ -279,9 +283,9 @@ dissect_fcfzs_gzd(tvbuff_t *tvb, proto_tree *tree, bool isreq)
             for (i = 0; i < numrec; i++) {
                 proto_tree_add_item_ret_uint(tree, hf_fcfzs_zonenmlen, tvb, offset,
                     1, ENC_BIG_ENDIAN, &len);
-                proto_tree_add_item(tree, hf_fcfzs_zonename, tvb, offset+1,
+                proto_tree_add_item(tree, hf_fcfzs_zonename, tvb, offset+4,
                                     len, ENC_ASCII);
-                offset += len + 1 + (len % 4);
+                offset += 4 + len + WS_PADDING_TO_4(len);
                 proto_tree_add_item(tree, hf_fcfzs_nummbrs, tvb, offset,
                                     4, ENC_BIG_ENDIAN);
                 offset += 4;
@@ -404,22 +408,21 @@ dissect_fcfzs_dzs(tvbuff_t *tvb _U_, proto_tree *tree _U_, bool isreq _U_)
 static void
 dissect_fcfzs_arzm(tvbuff_t *tvb, packet_info* pinfo, proto_tree *tree, bool isreq)
 {
-    uint32_t numrec, i, len, plen, mbrtype;
+    uint32_t numrec, i, len, mbrtype;
+    int plen;
     unsigned offset = 16;            /* past the fc_ct header */
     proto_item* ti;
 
         if (isreq) {
             proto_tree_add_item_ret_uint(tree, hf_fcfzs_zonenmlen, tvb, offset,
                 1, ENC_BIG_ENDIAN, &len);
-            proto_tree_add_item(tree, hf_fcfzs_zonename, tvb, offset+1,
+            proto_tree_add_item(tree, hf_fcfzs_zonename, tvb, offset+4,
                                 len, ENC_ASCII);
 
-            len += (len % 4);
-            plen = tvb_reported_length(tvb) - offset - len;
+            offset += 4 + len + WS_PADDING_TO_4(len);
+            plen = tvb_reported_length_remaining(tvb, offset);
 
-            numrec = plen/12;   /* each mbr rec is 12 bytes long */
-
-            offset += len;
+            numrec = plen > 0 ? plen/12 : 0;   /* each mbr rec is 12 bytes long */
             for (i = 0; i < numrec; i++) {
                 ti = proto_tree_add_item_ret_uint(tree, hf_fcfzs_mbrtype, tvb, offset, 1, ENC_BIG_ENDIAN, &mbrtype);
                 switch (mbrtype) {
@@ -456,8 +459,7 @@ dissect_fcfzs_arzd(tvbuff_t *tvb, proto_tree *tree, bool isreq)
                 1, ENC_BIG_ENDIAN, &len);
             proto_tree_add_item(tree, hf_fcfzs_zonesetname, tvb, offset+4,
                                 len, ENC_ASCII);
-            len += (len % 4);
-            offset += len;
+            offset += 4 + len + WS_PADDING_TO_4(len);
 
             proto_tree_add_item_ret_uint(tree, hf_fcfzs_zonenmlen, tvb, offset,
                 1, ENC_BIG_ENDIAN, &len);
@@ -492,6 +494,7 @@ dissect_fcfzs(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
     int                failed_opcode = 0;
     conversation_t    *conversation;
     fcfzs_conv_data_t *cdata;
+    uint32_t *req_opcode = NULL;
     fcfzs_conv_key_t   ckey, *req_key;
     bool               isreq         = true;
     fc_hdr *fchdr;
@@ -506,8 +509,8 @@ dissect_fcfzs(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
 
 
     tvb_memcpy(tvb, (uint8_t *)&cthdr, offset, FCCT_PRMBL_SIZE);
-    cthdr.revision = tvb_get_uint8(tvb, offset+1);
-    cthdr.in_id = tvb_get_ntoh24(tvb, offset);
+    cthdr.revision = tvb_get_uint8(tvb, offset);
+    cthdr.in_id = tvb_get_ntoh24(tvb, offset+1);
     cthdr.opcode = g_ntohs(cthdr.opcode);
     opcode = cthdr.opcode;
     cthdr.maxres_size = g_ntohs(cthdr.maxres_size);
@@ -541,7 +544,8 @@ dissect_fcfzs(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
              * case of another request using the same exchange as a previous
              * req.
              */
-            cdata->opcode = opcode;
+            if (!PINFO_FD_VISITED(pinfo))
+                cdata->opcode = opcode;
         }
         else {
             req_key = wmem_new(wmem_file_scope(), fcfzs_conv_key_t);
@@ -578,11 +582,22 @@ dissect_fcfzs(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
 
             cdata = (fcfzs_conv_data_t *)wmem_map_lookup(fcfzs_req_hash, &ckey);
 
-            if (cdata != NULL) {
+            /* The exchange may have been reused by a later request, so
+             * keep the opcode each reply was matched with on the first
+             * pass and use it on later passes.
+             */
+            req_opcode = (uint32_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_fcfzs, 0);
+            if (!PINFO_FD_VISITED(pinfo) && cdata != NULL && req_opcode == NULL) {
+                req_opcode = wmem_new(wmem_file_scope(), uint32_t);
+                *req_opcode = cdata->opcode;
+                p_add_proto_data(wmem_file_scope(), pinfo, proto_fcfzs, 0, req_opcode);
+            }
+
+            if (req_opcode != NULL) {
                 if (opcode == FCCT_MSG_ACC)
-                    opcode = cdata->opcode;
+                    opcode = *req_opcode;
                 else
-                    failed_opcode = cdata->opcode;
+                    failed_opcode = *req_opcode;
             }
 
             if (opcode != FCCT_MSG_RJT) {
@@ -596,7 +611,7 @@ dissect_fcfzs(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
                                         fc_fzs_opcode_val, "0x%x"));
             }
 
-            if ((cdata == NULL) && (opcode != FCCT_MSG_RJT)) {
+            if ((req_opcode == NULL) && (opcode != FCCT_MSG_RJT)) {
                 /* No record of what this accept is for. Can't decode */
                 proto_tree_add_expert_format_remaining(fcfzs_tree, pinfo, &ei_fcfzs_no_exchange, tvb, 0,
                                     "No record of Exchg. Unable to decode MSG_ACC/RJT");

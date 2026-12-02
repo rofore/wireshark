@@ -19,7 +19,10 @@
 #include <QAbstractItemModel>
 #include <QList>
 #include <QMap>
+#include <QSet>
+#include <optional>
 #include <epan/uat.h>
+#include <wsutil/profile_inherit.h>
 
 /**
  * @brief Table model for representing and managing User Accessible Tables (UAT).
@@ -47,7 +50,7 @@ public:
      * @param index The model index.
      * @return The item flags (e.g., selectable, editable).
      */
-    Qt::ItemFlags flags(const QModelIndex &index) const;
+    Qt::ItemFlags flags(const QModelIndex &index) const override;
 
     /**
      * @brief Retrieves data for a given index and role.
@@ -55,7 +58,7 @@ public:
      * @param role The requested data role.
      * @return The data as a QVariant.
      */
-    QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const;
+    QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
 
     /**
      * @brief Retrieves header data for the table.
@@ -65,21 +68,21 @@ public:
      * @return The header data as a QVariant.
      */
     QVariant headerData(int section, Qt::Orientation orientation,
-                        int role = Qt::DisplayRole) const;
+                        int role = Qt::DisplayRole) const override;
 
     /**
      * @brief Returns the number of rows under a given parent.
      * @param parent The parent model index.
      * @return The number of rows.
      */
-    int rowCount(const QModelIndex &parent = QModelIndex()) const;
+    int rowCount(const QModelIndex &parent = QModelIndex()) const override;
 
     /**
      * @brief Returns the number of columns under a given parent.
      * @param parent The parent model index.
      * @return The number of columns.
      */
-    int columnCount(const QModelIndex &parent = QModelIndex()) const;
+    int columnCount(const QModelIndex &parent = QModelIndex()) const override;
 
     /**
      * @brief Sets the data for a specific index.
@@ -88,7 +91,7 @@ public:
      * @param role The role for the data being set.
      * @return True if successful, false otherwise.
      */
-    bool setData(const QModelIndex &index, const QVariant &value, int role = Qt::EditRole);
+    bool setData(const QModelIndex &index, const QVariant &value, int role = Qt::EditRole) override;
 
     /**
      * @brief Inserts a specified number of rows into the model.
@@ -97,7 +100,7 @@ public:
      * @param parent The parent model index.
      * @return True if successful, false otherwise.
      */
-    bool insertRows(int row, int count, const QModelIndex &parent = QModelIndex());
+    bool insertRows(int row, int count, const QModelIndex &parent = QModelIndex()) override;
 
     /**
      * @brief Removes a specified number of rows from the model.
@@ -106,7 +109,7 @@ public:
      * @param parent The parent model index.
      * @return True if successful, false otherwise.
      */
-    bool removeRows(int row, int count, const QModelIndex &parent = QModelIndex());
+    bool removeRows(int row, int count, const QModelIndex &parent = QModelIndex()) override;
 
     /**
      * @brief Appends a new entry to the end of the table.
@@ -118,9 +121,10 @@ public:
     /**
      * @brief Copies an existing row and inserts the copy.
      * @param original The model index of the row to copy.
+     * @param row The row to insert the copy at, after the own rows if -1.
      * @return The model index of the new copied row.
      */
-    QModelIndex copyRow(QModelIndex original);
+    QModelIndex copyRow(QModelIndex original, int row = -1);
 
     /**
      * @brief Moves a row from one position to another.
@@ -139,14 +143,14 @@ public:
      * @param destinationChild The destination row index.
      * @return True if the move was successful, false otherwise.
      */
-    bool moveRows(const QModelIndex &sourceParent, int sourceRow, int count, const QModelIndex &destinationParent, int destinationChild);
+    bool moveRows(const QModelIndex &sourceParent, int sourceRow, int count, const QModelIndex &destinationParent, int destinationChild) override;
 
     //Drag & drop functionality
     /**
      * @brief Returns the supported drag and drop actions for the model.
      * @return The supported drop actions.
      */
-    Qt::DropActions supportedDropActions() const;
+    Qt::DropActions supportedDropActions() const override;
 
     /**
      * @brief Handles dropped MIME data to perform drag and drop operations.
@@ -157,7 +161,7 @@ public:
      * @param parent The target parent index.
      * @return True if the drop was successfully handled, false otherwise.
      */
-    bool dropMimeData(const QMimeData *data, Qt::DropAction action, int row, int column, const QModelIndex &parent);
+    bool dropMimeData(const QMimeData *data, Qt::DropAction action, int row, int column, const QModelIndex &parent) override;
 
     /**
      * @brief Reloads the UAT data from the underlying structure.
@@ -169,11 +173,6 @@ public:
      * @return True if there are errors, false otherwise.
      */
     bool hasErrors() const;
-
-    /**
-     * @brief Clears all entries from the model.
-     */
-    void clearAll();
 
     /**
      * If the UAT has changed, save the contents to file and invoke the UAT
@@ -201,7 +200,65 @@ public:
      */
     QModelIndex findRowForColumnContent(QVariant columnContent, int columnToCheckAgainst, int role = Qt::DisplayRole);
 
+    /**
+     * @brief Selects whether the parent profiles are included, reloading the inherited records.
+     * @param include_parent Whether the parent profiles are included.
+     * @param error Set to an error message on failure.
+     * @return True if successful.
+     */
+    bool setIncludeParent(bool include_parent, QString &error);
+
+    /**
+     * @brief Whether the parent profiles are included.
+     * @return true if inherited.
+     */
+    bool includesParent() const;
+
+    /**
+     * @brief The number of the profile's own records, which come first.
+     * @return The number of own rows.
+     */
+    int ownRowCount() const;
+
+    /**
+     * @brief Whether a row is a record inherited from a parent profile.
+     * @param row The row.
+     * @return True if inherited.
+     */
+    bool isInherited(int row) const;
+
+    /**
+     * @brief The parent profile a record is inherited from.
+     * @param row The row.
+     * @return The profile name, empty for an own record.
+     */
+    QString sourceProfile(int row) const;
+
+    /**
+     * @brief Whether a row is an inherited record not used, as an own record has the same key.
+     * @param row The row.
+     * @return true if the record is inherited and overridden.
+     */
+    bool isOverridden(int row) const;
+
+    /**
+     * @brief Marks the profile's own records as changed, e.g. after copying from another profile.
+     */
+    void markOwnChanged() { ownEdited(); }
+
 private:
+    /** @brief Marks the own records as changed by the user. */
+    void ownEdited();
+
+    /** @brief Shows the inherited records not duplicated by an own record, after the own records, once the current edit is done. */
+    void refreshInherited();
+
+    /** @brief Replaces the inherited records, if the keys of the own records changed. */
+    void doRefreshInherited();
+
+    /** @brief The keys identifying the own records. */
+    QSet<QString> ownKeys() const;
+
     /**
      * @brief Validates the contents of a specific field.
      * @param row The row index.
@@ -237,6 +294,24 @@ private:
 
     /** @brief Flag indicating if an apply operation is currently in progress. */
     bool applying_;
+
+    /** @brief Set while a refresh of the inherited rows is pending. */
+    bool refresh_pending_;
+
+    /** @brief Rows read but not yet announced, which rowCount() does not count. */
+    int unannounced_rows_;
+
+    /** @brief The keys of the own records the inherited records were last read for; none to read them again. */
+    std::optional<QSet<QString>> refreshed_for_keys_;
+
+    /** Per row: an inherited record overridden by an own record, kept up to date as the rows change. */
+    QVector<bool> overridden_;
+
+    /** @brief Works out overridden_ for the current rows. */
+    void updateOverridden();
+
+    /** @brief Updates overridden_ whenever the rows change. */
+    void followOverridden();
 
     /** @brief Vector tracking which records have been modified. */
     QVector<bool> dirty_records;

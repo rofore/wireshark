@@ -46,14 +46,13 @@
 #include <wsutil/privileges.h>
 #include <wsutil/report_message.h>
 #include <wsutil/utf8_entities.h>
+#include <ws_exit_codes.h>
 
 #include "path_config.h"
 
 #define PROFILES_DIR    "profiles"
 #define PLUGINS_DIR_NAME    "plugins"
 #define EXTCAP_DIR_NAME     "extcap"
-
-#define _S G_DIR_SEPARATOR_S
 
 static char *persconffile_dir;
 static char *datafile_dir;
@@ -337,7 +336,7 @@ static bool running_in_posix_directory_flag;
  * use realpath() if they want the real thing, but that's also true of
  * something obtained by looking at argv[0].
  */
-#define xx_free free  /* hack so checkAPIs doesn't complain */
+#define xx_free free  /* hack so check_apis.py doesn't complain */
 static const char *
 get_current_executable_path(void)
 {
@@ -585,16 +584,20 @@ configuration_init_w32(const char* app_flavor, const char* arg0 _U_)
         if (progfile_dir != NULL) {
             /* We succeeded. */
             trim_progfile_dir(app_flavor);
-            /* Now try to figure out if we're running in a build directory. */
+            /*
+             * Now try to figure out if we're running in a build directory.
+             * Look for the static ui library, which is built next to the
+             * executables but never installed.
+             */
 #ifdef HAVE_MSYSTEM
-            char *wsutil_lib = g_build_filename(progfile_dir, "libwsutil.dll.a", (char *)NULL);
+            char *ui_lib = g_build_filename(progfile_dir, "libui.a", (char *)NULL);
 #else
-            char *wsutil_lib = g_build_filename(progfile_dir, "wsutil.lib", (char *)NULL);
+            char *ui_lib = g_build_filename(progfile_dir, "ui.lib", (char *)NULL);
 #endif /* HAVE_MSYSTEM */
-            if (file_exists(wsutil_lib)) {
+            if (file_exists(ui_lib)) {
                 running_in_build_directory_flag = true;
             }
-            g_free(wsutil_lib);
+            g_free(ui_lib);
         } else {
             /*
              * OK, no. What do we do now?
@@ -639,7 +642,7 @@ configuration_init_w32(const char* app_flavor, const char* arg0 _U_)
      * If the program_dir ends with "bin" then assume we are running with a
      * UN*X-like directory layout, and vice versa.
      */
-    if (g_str_has_suffix(progfile_dir, _S"bin")) {
+    if (strcmp(get_basename(progfile_dir), "bin") == 0) {
         running_in_posix_directory_flag = true;
         install_prefix = trim_last_dir_from_path(progfile_dir);
     }
@@ -909,7 +912,7 @@ configuration_init_posix(const char* app_flavor, const char* arg0)
      * the program_dir.
      */
     g_free(install_prefix);
-    if (g_str_has_suffix(progfile_dir, _S"bin")) {
+    if (strcmp(get_basename(progfile_dir), "bin") == 0) {
         install_prefix = trim_last_dir_from_path(progfile_dir);
     }
     else {
@@ -1052,7 +1055,14 @@ get_datafile_dir(const char* app_env_var_prefix)
          * If so, perhaps we should read that from the registry,
          * instead.
          */
-        if (progfile_dir != NULL) {
+        if (progfile_dir != NULL && running_in_build_directory_flag) {
+            /*
+             * We're running from the build directory, where
+             * each application has its own share/<app> data
+             * subdirectory.
+             */
+            datafile_dir = g_build_filename(progfile_dir, "share", app_lower, (char *)NULL);
+        } else if (progfile_dir != NULL) {
             /*
              * Yes, we do; use that.
              */
@@ -1076,11 +1086,13 @@ get_datafile_dir(const char* app_env_var_prefix)
          * if we're started with special privileges, so we need
          * only check it; we don't need to call started_with_special_privs().)
          *
-         * Data files (dtds/, radius/, etc.) are copied to the build
-         * directory during the build which also contains executables. A special
-         * exception is macOS (when built with an app bundle).
+         * Data files (dtds/, radius/, etc.) are copied to the share/<app>
+         * subdirectory of the build directory during the build. The
+         * build directory also contains executables, and is shared by
+         * all applications. A special exception is macOS (when built with
+         * an app bundle).
          */
-        datafile_dir = g_strdup(progfile_dir);
+        datafile_dir = g_build_filename(progfile_dir, "share", app_lower, (char *)NULL);
     } else {
         if (g_path_is_absolute(DATA_DIR)) {
             datafile_dir = g_build_filename(DATA_DIR, app_lower, (char *)NULL);
@@ -1535,6 +1547,39 @@ profile_register_persconffile(const char *filename)
  * XXX - what about stuff that shouldn't be shared between machines,
  * such as plugins in the form of shared loadable images?
  */
+#ifdef _WIN32
+/*
+ * If the program is in a PortableApps.com package, return the package's
+ * Data directory, which is where the PortableApps.com Launcher points
+ * WIRESHARK_APPDATA; otherwise return NULL. The programs are in
+ * App\<name>, next to App\AppInfo\appinfo.ini, which the PortableApps.com
+ * Format requires. The Data directory might not exist yet, if the launcher
+ * hasn't been run; it's created when something is saved there, like any
+ * other personal configuration directory.
+ */
+static char *
+get_portableapps_data_dir(void)
+{
+    const char *progfile = get_progfile_dir();
+    char *app_dir, *appinfo, *package_dir;
+    char *data_dir = NULL;
+
+    if (progfile == NULL)
+        return NULL;
+
+    app_dir = g_path_get_dirname(progfile);
+    appinfo = g_build_filename(app_dir, "AppInfo", "appinfo.ini", (char *)NULL);
+    if (g_ascii_strcasecmp(get_basename(app_dir), "App") == 0 && file_exists(appinfo)) {
+        package_dir = g_path_get_dirname(app_dir);
+        data_dir = g_build_filename(package_dir, "Data", (char *)NULL);
+        g_free(package_dir);
+    }
+    g_free(appinfo);
+    g_free(app_dir);
+    return data_dir;
+}
+#endif
+
 static const char *
 get_persconffile_dir_no_profile(const char* app_env_var_prefix)
 {
@@ -1557,11 +1602,8 @@ get_persconffile_dir_no_profile(const char* app_env_var_prefix)
 #ifdef _WIN32
     if (env == NULL) {
         /*
-         * The PortableApps launcher sets this environment variable.
-         * XXX - That's only for the GUI. We don't have launchers/batch
-         * scripts for the command line tools, and just package the same
-         * binaries as built for NSIS and WiX, so if the user is running
-         * tshark from the PortableApps directory, how do we tell? (#20095)
+         * The PortableApps.com Launcher sets this environment variable
+         * when it starts Wireshark.
          */
         env = g_getenv("WIRESHARK_APPDATA");
     }
@@ -1572,6 +1614,16 @@ get_persconffile_dir_no_profile(const char* app_env_var_prefix)
     }
 
 #if defined(_WIN32)
+    /*
+     * The launcher only starts Wireshark, but the command line tools
+     * in the package, such as TShark, should use the same directory
+     * when they're run directly. (#20095)
+     */
+    persconffile_dir = get_portableapps_data_dir();
+    if (persconffile_dir != NULL) {
+        goto return_dir;
+    }
+
     /*
      * Use %APPDATA% or %USERPROFILE%, so that configuration
      * files are stored in the user profile, rather than in
@@ -1685,6 +1737,32 @@ get_profiles_dir(const char* app_env_var_prefix)
                     G_DIR_SEPARATOR_S, PROFILES_DIR);
 }
 
+static char *
+get_profiles_dir_with_trailing_sep(const char* app_env_var_prefix, bool is_global)
+{
+    /* We use this for prefix comparison so we always want the canonical
+     * directory separator (G_DIR_SEPARATOR_S). The second parameter in
+     * g_canonicalize_filename has to be an absolute path, or NULL (for
+     * current directory), though it's not used if the first parameter is
+     * an absolute path.
+     *
+     * We don't currently guarantee that get_datafile_dir and
+     * get_persconffile_dir_no_profile return canonicalized paths with the
+     * platform default directory separator or even absolute paths, but
+     * we might want to do so. Since they're not, we can't necessarily use
+     * them as the second parameter here with PROFILES_DIR as the first
+     * parameter, so we do this. Note that g_canonicalize_filename never
+     * returns a string with a trailing dir sep, so we have to add it
+     * separately anyway. */
+    char *canonical_conf_dir = g_canonicalize_filename(is_global ? get_datafile_dir(app_env_var_prefix) :
+                                        get_persconffile_dir_no_profile(app_env_var_prefix), NULL);
+
+    char *dir_with_sep = g_build_filename(canonical_conf_dir, PROFILES_DIR,
+                                        G_DIR_SEPARATOR_S, NULL);
+    g_free(canonical_conf_dir);
+    return dir_with_sep;
+}
+
 int
 create_profiles_dir(const char* app_env_var_prefix, char **pf_dir_path_return)
 {
@@ -1732,47 +1810,52 @@ get_global_profiles_dir(const char* app_env_var_prefix)
 }
 
 static char *
-get_persconffile_dir(const char* app_env_var_prefix, const char *profilename)
+get_profile_dir_internal(const char* app_env_var_prefix, const char *profilename, bool is_global, bool *ok)
 {
-    char *persconffile_profile_dir = NULL, *profile_dir;
+    char *profile_dir = NULL, *profiles_dir;
 
+    if (ok) {
+        *ok = true;
+    }
     if (profilename && strlen(profilename) > 0 &&
         strcmp(profilename, DEFAULT_PROFILE) != 0) {
-      profile_dir = get_profiles_dir(app_env_var_prefix);
-      persconffile_profile_dir = ws_strdup_printf ("%s%s%s", profile_dir,
-                              G_DIR_SEPARATOR_S, profilename);
-      g_free(profile_dir);
-    } else {
-      persconffile_profile_dir = g_strdup (get_persconffile_dir_no_profile(app_env_var_prefix));
+        /* Test to make sure we haven't left the profiles directory sandbox.
+         * g_canonicalize_filename never returns a string with a trailing
+         * directory separator, so checking to see if it has as prefix the
+         * profiles directory _with_ the separator prevents, e.g., "." resolving
+         * to the profiles directory itself. */
+        profiles_dir = get_profiles_dir_with_trailing_sep(app_env_var_prefix, is_global);
+        profile_dir = g_canonicalize_filename(profilename, profiles_dir);
+        if (!g_str_has_prefix(profile_dir, profiles_dir)) {
+            /* Report this as invalid and provide the default directory as a
+             * fallback for callers that expect some result. */
+            if (ok) {
+                *ok = false;
+            }
+            g_free(profile_dir);
+            profile_dir = NULL;
+        }
+        g_free(profiles_dir);
     }
 
-    return persconffile_profile_dir;
+    if (profile_dir == NULL) {
+        profile_dir = g_strdup(is_global ? get_datafile_dir(app_env_var_prefix) :
+                               get_persconffile_dir_no_profile(app_env_var_prefix));
+    }
+
+    return profile_dir;
+}
+
+static char *
+get_persconffile_dir(const char* app_env_var_prefix, const char *profilename, bool *ok)
+{
+    return get_profile_dir_internal(app_env_var_prefix, profilename, false, ok);
 }
 
 char *
 get_profile_dir(const char* app_env_var_prefix, const char *profilename, bool is_global)
 {
-    char *profile_dir;
-
-    if (is_global) {
-        if (profilename && strlen(profilename) > 0 &&
-            strcmp(profilename, DEFAULT_PROFILE) != 0)
-        {
-            char *global_path = get_global_profiles_dir(app_env_var_prefix);
-            profile_dir = g_build_filename(global_path, profilename, NULL);
-            g_free(global_path);
-        } else {
-            profile_dir = g_strdup(get_datafile_dir(app_env_var_prefix));
-        }
-    } else {
-        /*
-         * If we didn't supply a profile name, i.e. if profilename is
-         * null, get_persconffile_dir() returns the default profile.
-         */
-        profile_dir = get_persconffile_dir(app_env_var_prefix, profilename);
-    }
-
-    return profile_dir;
+    return get_profile_dir_internal(app_env_var_prefix, profilename, is_global, NULL);
 }
 
 bool
@@ -1788,14 +1871,110 @@ profile_exists(const char* app_env_var_prefix, const char *profilename, bool glo
     if (global && !profilename)
         return false;
 
-    path = get_profile_dir(app_env_var_prefix, profilename, global);
-    exists = (test_for_directory(path) == EISDIR) ? true : false;
+    path = get_profile_dir_internal(app_env_var_prefix, profilename, global, &exists);
+    if (exists) {
+        exists = (test_for_directory(path) == EISDIR) ? true : false;
+    }
+    /* XXX - else a separate error message for "that's not a valid name?" */
 
     g_free(path);
     return exists;
 }
 
+char *
+profile_canonical_name(const char *profilename)
+{
+    if (!profilename)
+        return NULL;
+
+    /* Drop empty parts, e.g. from a trailing separator added by tab completion */
+    char **parts = g_strsplit_set(profilename, "/" G_DIR_SEPARATOR_S, -1);
+    GString *name = g_string_new(NULL);
+    bool valid = true;
+    for (char **part = parts; *part; part++) {
+        if (**part == '\0')
+            continue;
+        if (strcmp(*part, ".") == 0 || strcmp(*part, "..") == 0)
+            valid = false;
+        if (name->len > 0)
+            g_string_append_c(name, '/');
+        g_string_append(name, *part);
+    }
+    g_strfreev(parts);
+
+    if (!valid || name->len == 0) {
+        g_string_free(name, TRUE);
+        return NULL;
+    }
+    return g_string_free(name, FALSE);
+}
+
+bool
+copy_global_profile(const char* app_env_var_prefix, const char *profilename, char **err_info)
+{
+    char **parts = g_strsplit(profilename, "/", -1);
+    GString *name = g_string_new(NULL);
+    bool ok = true;
+
+    /* Copy the global parents without a personal profile as well, as their
+     * directories are created, and would hide the global parents */
+    for (char **part = parts; ok && *part; part++) {
+        if (name->len > 0)
+            g_string_append_c(name, '/');
+        g_string_append(name, *part);
+
+        if (profile_exists(app_env_var_prefix, name->str, false) ||
+            !profile_exists(app_env_var_prefix, name->str, true))
+            continue;
+
+        char *pf_dir_path, *pf_dir_path2, *pf_filename;
+        if (create_persconffile_profile(app_env_var_prefix, name->str, &pf_dir_path) == -1) {
+            *err_info = ws_strdup_printf("Can't create directory\n\"%s\":\n%s.",
+                    pf_dir_path, g_strerror(errno));
+            g_free(pf_dir_path);
+            ok = false;
+        } else if (copy_persconffile_profile(app_env_var_prefix, name->str, name->str, true,
+                    &pf_filename, &pf_dir_path, &pf_dir_path2) == -1) {
+            *err_info = ws_strdup_printf("Can't copy file \"%s\" in directory\n\"%s\" to\n\"%s\":\n%s.",
+                    pf_filename, pf_dir_path2, pf_dir_path, g_strerror(errno));
+            g_free(pf_filename);
+            g_free(pf_dir_path);
+            g_free(pf_dir_path2);
+            ok = false;
+        }
+    }
+
+    g_strfreev(parts);
+    g_string_free(name, TRUE);
+    return ok;
+}
+
+int
+set_profile_from_option(const char* app_env_var_prefix, const char *profilename, char **err_info)
+{
+    char *name = profile_canonical_name(profilename);
+    int exit_status = EXIT_SUCCESS;
+
+    if (name && profile_exists(app_env_var_prefix, name, false)) {
+        set_profile_name(name);
+    } else if (name && profile_exists(app_env_var_prefix, name, true)) {
+        if (copy_global_profile(app_env_var_prefix, name, err_info))
+            set_profile_name(name);
+        else
+            exit_status = WS_EXIT_INVALID_FILE;
+    } else {
+        *err_info = ws_strdup_printf("Configuration Profile \"%s\" does not exist", profilename);
+        exit_status = WS_EXIT_INVALID_OPTION;
+    }
+
+    g_free(name);
+    return exit_status;
+}
+
+/* Delete a profile directory, including sub-profiles. Symbolic links are
+ * removed, not followed. */
 static int
+// NOLINTNEXTLINE(misc-no-recursion)
 delete_directory (const char *directory, char **pf_dir_path_return)
 {
     WS_DIR *dir;
@@ -1807,16 +1986,21 @@ delete_directory (const char *directory, char **pf_dir_path_return)
         while ((file = ws_dir_read_name(dir)) != NULL) {
             filename = ws_strdup_printf ("%s%s%s", directory, G_DIR_SEPARATOR_S,
                             ws_dir_get_name(file));
-            if (test_for_directory(filename) != EISDIR) {
+            if (g_file_test(filename, G_FILE_TEST_IS_SYMLINK) || test_for_directory(filename) != EISDIR) {
                 ret = ws_remove(filename);
-#if 0
             } else {
-                /* The user has manually created a directory in the profile directory */
-                /* I do not want to delete the directory recursively yet */
                 ret = delete_directory (filename, pf_dir_path_return);
-#endif
+                if (ret != 0) {
+                    /* The error path has already been returned */
+                    g_free (filename);
+                    break;
+                }
             }
             if (ret != 0) {
+                /* XXX - Should we always return the directory name? The message
+                 * boxes that the callers spawn expect the directory name, not
+                 * the filename that couldn't be removed.
+                 * reset_default_profile() always returns the directory name. */
                 *pf_dir_path_return = filename;
                 break;
             }
@@ -1860,6 +2044,10 @@ copy_directory(const char *from_dir, const char *to_dir, char **pf_filename_retu
             } else {
                 /* The user has manually created a directory in the profile
                  * directory. Do not copy the directory recursively (yet?)
+                 *
+                 * Note that not copying directories prevents some unexpected
+                 * behavior if the from or to directory is the default path
+                 * (the personal configuration directory.)
                  */
 #endif
             }
@@ -1874,7 +2062,7 @@ copy_directory(const char *from_dir, const char *to_dir, char **pf_filename_retu
 static int
 reset_default_profile(const char* app_env_var_prefix, char **pf_dir_path_return)
 {
-    char *profile_dir = get_persconffile_dir(app_env_var_prefix, NULL);
+    const char *profile_dir = get_persconffile_dir_no_profile(app_env_var_prefix);
     char *filename, *del_file;
     GList *files, *file;
     int ret = 0;
@@ -1888,7 +2076,7 @@ reset_default_profile(const char* app_env_var_prefix, char **pf_dir_path_return)
         if (file_exists(del_file)) {
             ret = ws_remove(del_file);
             if (ret != 0) {
-                *pf_dir_path_return = profile_dir;
+                *pf_dir_path_return = g_strdup(profile_dir);
                 g_free(del_file);
                 break;
             }
@@ -1899,21 +2087,33 @@ reset_default_profile(const char* app_env_var_prefix, char **pf_dir_path_return)
     }
     g_list_free(files);
 
-    g_free(profile_dir);
     return ret;
 }
 
 int
 delete_persconffile_profile(const char* app_env_var_prefix, const char *profilename, char **pf_dir_path_return)
 {
-    if (strcmp(profilename, DEFAULT_PROFILE) == 0) {
+    bool ok;
+    if (!profilename || strcmp(profilename, DEFAULT_PROFILE) == 0) {
         return reset_default_profile(app_env_var_prefix, pf_dir_path_return);
     }
 
-    char *profile_dir = get_persconffile_dir(app_env_var_prefix, profilename);
+    char *profile_dir = get_persconffile_dir(app_env_var_prefix, profilename, &ok);
+    if (!ok) {
+        *pf_dir_path_return = profile_dir;
+        errno = EINVAL;
+        return -1;
+    }
     int ret = 0;
 
-    if (test_for_directory (profile_dir) == EISDIR) {
+    if (g_file_test(profile_dir, G_FILE_TEST_IS_SYMLINK)) {
+        /* Remove only the link, not the folder it points to */
+        ret = ws_remove(profile_dir);
+        if (ret != 0) {
+            *pf_dir_path_return = profile_dir;
+            return ret;
+        }
+    } else if (test_for_directory (profile_dir) == EISDIR) {
         ret = delete_directory (profile_dir, pf_dir_path_return);
     }
 
@@ -1925,9 +2125,25 @@ int
 rename_persconffile_profile(const char* app_env_var_prefix, const char *fromname, const char *toname,
                 char **pf_from_dir_path_return, char **pf_to_dir_path_return)
 {
-    char *from_dir = get_persconffile_dir(app_env_var_prefix, fromname);
-    char *to_dir = get_persconffile_dir(app_env_var_prefix, toname);
+    /* We don't need to check if these fail; if either from_dir or to_dir is
+     * the default profile directory (the personal configuration directory),
+     * then one of the following conditions must hold:
+     * 1. to_dir and from_dir are the same (both are persconffile_dir)
+     * 2. to_dir has from_dir as a path prefix (from is persconffile_dir)
+     * 3. to_dir exists and is not empty (to is persconffile_dir, from exists)
+     * 4. from_dir does not exist (to is persconffile_dir and from DNE.)
+     * ws_rename will definitely fail in conditions 2-4; condition 1 may,
+     * depending on the OS, either silently succeed as a a no-op or fail,
+     * but either way it's not a problem. (We could have some extra logging.)
+     */
+    char *from_dir = get_persconffile_dir(app_env_var_prefix, fromname, NULL);
+    char *to_dir = get_persconffile_dir(app_env_var_prefix, toname, NULL);
     int ret = 0;
+
+    /* Create the parent directory when moving a profile into a new parent */
+    char *to_parent = g_path_get_dirname(to_dir);
+    g_mkdir_with_parents(to_parent, 0755);
+    g_free(to_parent);
 
     ret = ws_rename (from_dir, to_dir);
     if (ret != 0) {
@@ -1960,6 +2176,7 @@ create_persconffile_profile(const char* app_env_var_prefix, const char *profilen
 #endif
     ws_statb64 s_buf;
     int ret;
+    bool ok;
 
     if (profilename) {
         /*
@@ -1970,7 +2187,13 @@ create_persconffile_profile(const char* app_env_var_prefix, const char *profilen
         }
     }
 
-    pf_dir_path = get_persconffile_dir(app_env_var_prefix, profilename);
+    pf_dir_path = get_persconffile_dir(app_env_var_prefix, profilename, &ok);
+    if (!ok) {
+        g_free(pf_dir_path);
+        *pf_dir_path_return = ws_strdup_printf("%s (invalid profile name)", profilename);
+        errno = EINVAL;
+        return -1;
+    }
     if (ws_stat64(pf_dir_path, &s_buf) != 0) {
         if (errno != ENOENT) {
             /* Some other problem; give up now. */
@@ -2019,7 +2242,7 @@ create_persconffile_profile(const char* app_env_var_prefix, const char *profilen
             }
         }
         g_free(pf_dir_path_copy);
-        ret = ws_mkdir(pf_dir_path, 0755);
+        ret = g_mkdir_with_parents(pf_dir_path, 0755);
 #else
         ret = g_mkdir_with_parents(pf_dir_path, 0755);
 #endif
@@ -2057,16 +2280,30 @@ copy_persconffile_profile(const char* app_env_var_prefix, const char *toname, co
               char **pf_filename_return, char **pf_to_dir_path_return, char **pf_from_dir_path_return)
 {
     int ret = 0;
+    bool from_ok, to_ok;
     char *from_dir;
-    char *to_dir = get_persconffile_dir(app_env_var_prefix, toname);
+    char *to_dir;
     char *from_file, *to_file;
     const char *filename;
     GHashTableIter files;
     void * file;
 
-    from_dir = get_profile_dir(app_env_var_prefix, fromname, from_global);
-
-    if (!profile_files || do_store_persconffiles) {
+    from_dir = get_profile_dir_internal(app_env_var_prefix, fromname, from_global, &from_ok);
+    to_dir = get_persconffile_dir(app_env_var_prefix, toname, &to_ok);
+    if (!from_ok) {
+        /* This shouldn't happen, because all the callers call
+         * profile_exists first or otherwise ensure that the
+         * first profile exists. */
+        *pf_filename_return = ws_strdup_printf("<invalid old profile name %s>", fromname);
+        ret = -1;
+        errno = EINVAL;
+    } else if (!to_ok) {
+        /* This shouldn't happen, because all the callers call
+         * create_persconffile_profile first. */
+        *pf_filename_return = ws_strdup_printf("<invalid new profile name %s>", toname);
+        ret = -1;
+        errno = EINVAL;
+    } else if (!profile_files || do_store_persconffiles) {
         /* Either the profile_files hashtable does not exist yet
          * (this is very early in startup) or we are still adding
          * files to it. Just copy all the non-directories.
@@ -2183,10 +2420,10 @@ get_persconffile_path(const char *filename, bool from_profile, const char* app_e
     if (from_profile) {
         /* Store filenames so we know which filenames belongs to a configuration profile */
         profile_register_persconffile(filename);
-
-        dir = get_persconffile_dir(app_env_var_prefix, persconfprofile);
+        /* If this fails, just use the default directory. */
+        dir = get_persconffile_dir(app_env_var_prefix, persconfprofile, NULL);
     } else {
-        dir = get_persconffile_dir(app_env_var_prefix, NULL);
+        dir = g_strdup(get_persconffile_dir_no_profile(app_env_var_prefix));
     }
     path = g_build_filename(dir, filename, NULL);
 
@@ -2246,7 +2483,7 @@ const char *
 file_open_error_message(int err, bool for_writing)
 {
     const char *errmsg;
-    static char errmsg_errno[1024+1];
+    static WS_THREAD_LOCAL char errmsg_errno[1024+1];
 
     switch (err) {
 
@@ -2351,7 +2588,7 @@ const char *
 file_write_error_message(int err)
 {
     const char *errmsg;
-    static char errmsg_errno[1024+1];
+    static WS_THREAD_LOCAL char errmsg_errno[1024+1];
 
     switch (err) {
 
@@ -2390,6 +2627,15 @@ file_exists(const char *fname)
     } else {
         return true;
     }
+}
+
+char *
+filename_sanitize(const char *name, char replacement)
+{
+    if (!name) {
+        return NULL;
+    }
+    return g_strdelimit(g_strdup(name), WS_FILENAME_RESERVED_CHARS, replacement);
 }
 
 bool config_file_exists_with_entries(const char *fname, char comment_char)
@@ -2443,6 +2689,12 @@ typedef struct {
 static bool
 files_identical_key(const void* fname, file_hash_key *key)
 {
+    /*
+     * The key is hashed and compared as bytes, so zero the padding, such
+     * as between a 32-bit dev_t and a 64-bit ino_t on macOS.
+     */
+    memset(key, 0, sizeof(*key));
+
     /* Two different implementations, because st_ino isn't filled in with
      * a meaningful value on Windows. Use the Windows API and FILE_ID_INFO
      * instead.
@@ -2655,6 +2907,11 @@ copy_file_binary_mode(const char *from_filename, const char *to_filename)
         goto done;
     }
 
+    /* Avoid truncating the file if they are the same. */
+    if (files_identical(from_filename, to_filename)) {
+        report_open_failure(to_filename, EINVAL, true);
+    }
+
     /* Use open() instead of creat() so that we can pass the O_BINARY
        flag, which is relevant on Win32; it appears that "creat()"
        may open the file in text mode, not binary mode, but we want
@@ -2667,6 +2924,8 @@ copy_file_binary_mode(const char *from_filename, const char *to_filename)
         goto done;
     }
 
+    /* TODO - Use copy_file_range on Linux and FreeBSD, [f]copyfile on macOS,
+     * and CopyFileEx on Windows to perform in-kernel copies, */
 #define FS_READ_SIZE 65536
     pd = (uint8_t *)g_malloc(FS_READ_SIZE);
     while ((nread = ws_read(from_fd, pd, FS_READ_SIZE)) > 0) {

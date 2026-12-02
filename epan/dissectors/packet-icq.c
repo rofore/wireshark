@@ -15,11 +15,22 @@
  * appropriate place with the code itself.
  */
 
+/* AI generated comment
+ * The ICQ protocol was a proprietary instant messaging protocol developed by Mirabilis,
+ * which was later owned by AOL and then VK (formerly Mail.Ru Group). It primarily used
+ * a combination of UDP and TCP, with UDP for server connection and status, and TCP for
+ * direct conversations and file transfers.
+ * Later versions of the ICQ client began using a modified version of the OSCAR protocol,
+ * which is now the recommended way to connect to the network.
+ *
+ * Shutdown: The ICQ service was shut down on June 26, 2024, and the protocol is no longer in use for its intended service.
+ */
 #include "config.h"
 
 #include <epan/packet.h>
 #include <epan/to_str.h>
 #include <epan/expert.h>
+#include <epan/prefs.h>
 #include <epan/tfs.h>
 #include <wsutil/array.h>
 
@@ -115,6 +126,8 @@ static int ett_icq_body_parts;
 
 static expert_field ei_icq_unknown_meta_subcmd;
 static expert_field ei_icq_unknown_command;
+static expert_field ei_icq_too_deep;
+static expert_field ei_icq_bad_length;
 
 /* This is not IANA registered */
 #define UDP_PORT_ICQ    4000
@@ -476,6 +489,20 @@ decrypt_v5(unsigned char *bfr, uint32_t size,uint32_t key)
     }
 }
 
+/*
+ * Size of a 0xFE-separated field starting at offset, including the
+ * separator; the rest of the data if there is no separator.
+ */
+static unsigned
+icq_sep_field_size(tvbuff_t *tvb, unsigned offset, unsigned left)
+{
+    unsigned sep_offset;
+
+    if (left != 0 && tvb_find_uint8_length(tvb, offset, left, 0xfe, &sep_offset))
+        return sep_offset - offset + 1;
+    return left;
+}
+
 static void
 icqv5_decode_msgType(proto_tree *tree, tvbuff_t *tvb, unsigned offset, unsigned size, packet_info *pinfo)
 {
@@ -518,6 +545,10 @@ icqv5_decode_msgType(proto_tree *tree, tvbuff_t *tvb, unsigned offset, unsigned 
     };
 #define N_USER_ADDED_FIELDS array_length(user_added_field_descr)
 
+    if (size < 2) {
+        proto_tree_add_expert(tree, pinfo, &ei_icq_bad_length, tvb, offset, 0);
+        return;
+    }
     msgType = tvb_get_letohs(tvb, offset);
     subtree = proto_tree_add_subtree_format(tree, tvb, offset, size, ett_icq_body_parts, NULL,
                  "%s Message", val_to_str_const(msgType, msgTypeCode, "Unknown"));
@@ -530,6 +561,10 @@ icqv5_decode_msgType(proto_tree *tree, tvbuff_t *tvb, unsigned offset, unsigned 
          * XXX - does a MSG_AUTH message really have 3 bytes of information
          * rather than a length field?
          */
+        if (left < 2) {
+            proto_tree_add_expert(subtree, pinfo, &ei_icq_bad_length, tvb, offset, 0);
+            return;
+        }
         proto_tree_add_item(subtree, hf_icq_msg_length, tvb, offset, 2, ENC_LITTLE_ENDIAN);
         offset += 2;
         left -= 2;
@@ -548,8 +583,7 @@ icqv5_decode_msgType(proto_tree *tree, tvbuff_t *tvb, unsigned offset, unsigned 
     case MSG_URL:
         for (n = 0; n < N_URL_FIELDS; n++) {
             if (n != N_URL_FIELDS - 1) {
-                tvb_find_uint8_length(tvb, offset, left, 0xfe, &sep_offset);
-                sz = sep_offset - offset + 1;
+                sz = icq_sep_field_size(tvb, offset, left);
             } else {
                 sz = left;
             }
@@ -566,8 +600,7 @@ icqv5_decode_msgType(proto_tree *tree, tvbuff_t *tvb, unsigned offset, unsigned 
     case MSG_EMAIL:
     for (n = 0; n < N_EMAIL_FIELDS; n++) {
         if (n != N_EMAIL_FIELDS - 1) {
-            tvb_find_uint8_length(tvb, offset, left, 0xfe, &sep_offset);
-            sz = sep_offset - offset + 1;
+            sz = icq_sep_field_size(tvb, offset, left);
         } else {
             sz = left;
         }
@@ -598,8 +631,7 @@ icqv5_decode_msgType(proto_tree *tree, tvbuff_t *tvb, unsigned offset, unsigned 
     case MSG_AUTH_REQ:
         for (n = 0; n < N_AUTH_REQ_FIELDS; n++) {
             if (n != N_AUTH_REQ_FIELDS - 1) {
-                tvb_find_uint8_length(tvb, offset, left, 0xfe, &sep_offset);
-                sz = sep_offset - offset + 1;
+                sz = icq_sep_field_size(tvb, offset, left);
             } else {
                 sz = left;
             }
@@ -616,8 +648,7 @@ icqv5_decode_msgType(proto_tree *tree, tvbuff_t *tvb, unsigned offset, unsigned 
     case MSG_USER_ADDED:
     for (n = 0; n < N_USER_ADDED_FIELDS; n++) {
         if (n != N_USER_ADDED_FIELDS - 1) {
-            tvb_find_uint8_length(tvb, offset, left, 0xfe, &sep_offset);
-            sz = sep_offset - offset + 1;
+            sz = icq_sep_field_size(tvb, offset, left);
         } else {
             sz = left;
         }
@@ -639,7 +670,7 @@ icqv5_decode_msgType(proto_tree *tree, tvbuff_t *tvb, unsigned offset, unsigned 
         bool last = false;
 
         while (!last) {
-            if (!tvb_find_uint8_length(tvb, offset, left, 0xfe, &sep_offset)) {
+            if (tvb_find_uint8_length(tvb, offset, left, 0xfe, &sep_offset)) {
                 sz_local = sep_offset - offset + 1;
             }
             else {
@@ -657,8 +688,8 @@ icqv5_decode_msgType(proto_tree *tree, tvbuff_t *tvb, unsigned offset, unsigned 
 
                 left -= sz_local;
                 sep_offset_prev = sep_offset;
-                found = tvb_find_uint8_length(tvb, offset, left, 0xfe, &sep_offset);
-                if (found == false)
+                found = tvb_find_uint8_length(tvb, sep_offset_prev, left, 0xfe, &sep_offset);
+                if (found)
                     sz_local = sep_offset - offset + 1;
                 else {
                     sz_local = left;
@@ -693,8 +724,7 @@ icqv5_cmd_send_text_code(proto_tree *tree, /* Tree to put the data in */
     proto_tree *subtree = tree;
     uint16_t len;
 
-    len = tvb_get_letohs(tvb, offset+CMD_SEND_TEXT_CODE_LEN);
-    proto_tree_add_item(subtree, hf_icq_text_code_length, tvb, offset + CMD_SEND_TEXT_CODE_LEN, 2, ENC_LITTLE_ENDIAN);
+    proto_tree_add_item_ret_uint16(subtree, hf_icq_text_code_length, tvb, offset + CMD_SEND_TEXT_CODE_LEN, 2, ENC_LITTLE_ENDIAN, &len);
 
     if (len>0) {
         proto_tree_add_item(subtree, hf_icq_text_code, tvb, offset + CMD_SEND_TEXT_CODE_TEXT, len, ENC_ASCII);
@@ -743,8 +773,7 @@ icqv5_cmd_contact_list(proto_tree *tree, tvbuff_t *tvb, unsigned offset)
     uint32_t uin;
 
     if (tree) {
-        num = tvb_get_uint8(tvb, offset + CMD_CONTACT_LIST_NUM);
-        proto_tree_add_item(tree, hf_icq_number_of_uins, tvb, offset + CMD_CONTACT_LIST, 1, ENC_NA);
+        proto_tree_add_item_ret_uint8(tree, hf_icq_number_of_uins, tvb, offset + CMD_CONTACT_LIST, 1, ENC_NA, &num);
         /*
          * A sequence of num times UIN follows
          */
@@ -797,8 +826,7 @@ icqv5_srv_multi(proto_tree *tree, /* Tree to put the data in */
     uint16_t pktSz;
     int i;
 
-    num = tvb_get_uint8(tvb, offset + SRV_MULTI_NUM);
-    proto_tree_add_item(tree, hf_icq_multi_num_packets, tvb, offset + SRV_MULTI_NUM, 1, ENC_NA);
+    proto_tree_add_item_ret_uint8(tree, hf_icq_multi_num_packets, tvb, offset + SRV_MULTI_NUM, 1, ENC_NA, &num);
     /*
      * A sequence of num times ( pktsize, packetData) follows
      */
@@ -806,8 +834,19 @@ icqv5_srv_multi(proto_tree *tree, /* Tree to put the data in */
     for (i = 0; i < num; i++) {
         pktSz = tvb_get_letohs(tvb, offset);
         offset += 2;
-        // We recurse here, but we'll run out of packet before we run out of stack.
-        dissect_icqv5Server(tvb, offset, pinfo, tree, pktSz);
+        if (pktSz < ICQ5_SRV_HDRSIZE || !tvb_bytes_exist(tvb, offset, pktSz)) {
+            /* The entry must fit in the data that is left; this also
+               stops entries from overlapping. */
+            proto_tree_add_expert(tree, pinfo, &ei_icq_bad_length, tvb, offset - 2, 2);
+            return;
+        }
+        if (pinfo->dissection_depth + 16 >= prefs.gui_max_tree_depth) {
+            proto_tree_add_expert(tree, pinfo, &ei_icq_too_deep, tvb, offset, 0);
+            return;
+        }
+        increment_dissection_depth(pinfo);
+        dissect_icqv5Server(tvb_new_subset_length(tvb, offset, pktSz), 0, pinfo, tree, pktSz);
+        decrement_dissection_depth(pinfo);
         offset += pktSz;
     }
 }
@@ -828,7 +867,7 @@ icqv5_srv_meta_user(proto_tree *tree, /* Tree to put the data in */
     sstree = proto_item_add_subtree(ti, ett_icq_body_parts);
     result = tvb_get_uint8(tvb, offset + SRV_META_USER_RESULT);
     proto_tree_add_uint_format_value(sstree, hf_icq_meta_user_result, tvb, offset + SRV_META_USER_RESULT,
-                result, 1, "%s", (result==0x0a)?"Success":"Failure");
+                1, result, "%s", (result==0x0a)?"Success":"Failure");
 
     /* Skip the META_USER header */
     offset += 3;
@@ -853,7 +892,7 @@ icqv5_srv_meta_user(proto_tree *tree, /* Tree to put the data in */
          *
          * They are used to "implement" a poorman's exception handling
          */
-        int len = 0;
+        unsigned len = 0;
         unsigned char auth;
         /*
          * Read UIN
@@ -891,7 +930,7 @@ icqv5_srv_meta_user(proto_tree *tree, /* Tree to put the data in */
     }
     case META_USER_INFO:
     {
-        int len = 0;
+        unsigned len = 0;
 #if 0
         /* Get the uin */
         proto_tree_add_item(sstree, hf_icq_uin, tvb, offset, 4, ENC_LITTLE_ENDIAN);
@@ -1153,7 +1192,7 @@ dissect_icqv5Server(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
     proto_tree_add_item(icq_header_tree, hf_icq_uin, tvb, offset + ICQ5_SRV_UIN, 4, ENC_LITTLE_ENDIAN);
     proto_tree_add_item(icq_header_tree, hf_icq_checkcode, tvb, offset + ICQ5_SRV_CHECKCODE, 4, ENC_LITTLE_ENDIAN);
 
-    icq_body_tree = proto_tree_add_subtree(tree, tvb, ICQ5_CL_HDRSIZE, pktsize - ICQ5_SRV_HDRSIZE, ett_icq_body, NULL, "Body");
+    icq_body_tree = proto_tree_add_subtree(tree, tvb, offset + ICQ5_SRV_HDRSIZE, pktsize - ICQ5_SRV_HDRSIZE, ett_icq_body, NULL, "Body");
 
     switch (cmd) {
     case SRV_RAND_USER:
@@ -1348,6 +1387,8 @@ proto_register_icq(void)
     static ei_register_info ei[] = {
         { &ei_icq_unknown_meta_subcmd, { "icq.unknown_meta_subcmd", PI_UNDECODED, PI_WARN, "Unknown meta subcmd", EXPFILL }},
         { &ei_icq_unknown_command, { "icq.unknown_command", PI_UNDECODED, PI_WARN, "Unknown command", EXPFILL }},
+        { &ei_icq_too_deep, { "icq.too_deep", PI_PROTOCOL, PI_WARN, "Multi packet nesting too deep", EXPFILL }},
+        { &ei_icq_bad_length, { "icq.bad_length", PI_MALFORMED, PI_ERROR, "Invalid length", EXPFILL }},
     };
 
     expert_module_t *expert_icq;

@@ -44,6 +44,7 @@ extern "C" {
  * @brief Stores the display width and alignment for a single column.
  */
 typedef struct _col_width_data {
+    int  fmt;     /**< Column format, used for consistency check. */
     int  width;   /**< Column width in characters. */
     char xalign;  /**< Horizontal alignment specifier (e.g., 'l' = left, 'r' = right, 'c' = center). */
 } col_width_data;
@@ -71,7 +72,8 @@ typedef enum {
 typedef enum {
     BYTES_ENC_FROM_PACKET, /**< Use the encoding recorded in the frame's ::frame_data packet_char_enc field */
     BYTES_ENC_ASCII,       /**< Always render characters using ASCII */
-    BYTES_ENC_EBCDIC       /**< Always render characters using EBCDIC */
+    BYTES_ENC_EBCDIC,      /**< Always render characters using EBCDIC */
+    BYTES_ENC_UTF8         /**< Always render characters using UTF-8 */
 } bytes_encoding_type;
 
 
@@ -121,7 +123,8 @@ typedef enum {
     SHOW_RAW,           /**< Render payload as raw bytes with no interpretation */
     SHOW_RUSTARRAY,     /**< Render payload as a Rust-style byte array literal */
     SHOW_CODEC,         /**< Render payload decoded with a text codec; maps to UTF-8 in the combo box (other codecs generated at runtime) */
-    SHOW_YAML           /**< Render payload as YAML */
+    SHOW_YAML,          /**< Render payload as YAML */
+    SHOW_UTF8_UNESCAPED /**< Render payload as UTF-8 with C-style escapes decoded; assumes original payload is ASCII or UTF-8 */
 } bytes_show_type;
 
 
@@ -147,6 +150,16 @@ typedef enum {
     DecodeAsQuotedPrintable,  /**< Decode Quoted-Printable encoded data */
     DecodeAsROT13             /**< Apply ROT13 substitution cipher to the bytes */
 } bytes_decode_type;
+
+
+/**
+ * @brief Contrast level the user selected for the Qt theme.
+ */
+typedef enum {
+    GUI_CONTRAST_SYSTEM,   /**< Follow the operating system contrast setting */
+    GUI_CONTRAST_STANDARD, /**< Standard contrast */
+    GUI_CONTRAST_HIGH      /**< High contrast */
+} gui_contrast_e;
 
 
 /**
@@ -237,6 +250,7 @@ typedef struct recent_settings_tag {
     double gui_tsgd_ma_window_size;    /**< Moving average window size used in the TCP Stream Graph dialog */
 
     /* --- Welcome page sidebar / banner slides --- */
+    bool     gui_welcome_page_side_by_side;                /**< True if the welcome page prefers Open and Capture side-by-side (falls back to stacked when narrow) */
     bool     gui_welcome_page_sidebar_learn_visible;       /**< True if the Learn sidebar panel is expanded on the welcome page */
     bool     gui_welcome_page_sidebar_tips_visible;        /**< True if the Tips/News sidebar panel is expanded on the welcome page */
     bool     gui_welcome_page_sidebar_tips_events;         /**< True if event slides are shown in the banner */
@@ -255,13 +269,29 @@ typedef struct recent_settings_tag {
     char       *gui_theme_name;
 
     /**
+     * Object name of the Theme Designer preview tab shown last.  NULL or
+     * unknown selects the first tab.  Lives in recent_common next to
+     * gui_theme_name.
+     */
+    char       *gui_theme_designer_preview;
+
+    /**
      * Active appearance mode (COLOR_SCHEME_DEFAULT / _LIGHT / _DARK).
      * Lives in recent_common so the choice is global and persists across
      * profile switches, mirroring gui_theme_name.  Was formerly the
      * per-profile preference gui.color_scheme.
      */
     int      gui_color_scheme;
+
+    /**
+     * Selected contrast level (GUI_CONTRAST_SYSTEM / _STANDARD / _HIGH).
+     * Lives in recent_common so the choice is global and persists across
+     * profile switches, mirroring gui_color_scheme.  A theme that declares
+     * high contrast is shown in high contrast regardless of this value.
+     */
+    int      gui_contrast;
     bool     gui_welcome_page_sidebar_tips_slides_test;    /**< True if test/debug slides are included in the banner rotation */
+    bool     gui_welcome_page_shark_hidden;                /**< True if the shark row is not shown on the welcome page on shark day */
 
 } recent_settings_t;
 
@@ -358,6 +388,14 @@ extern void recent_insert_column(int col);
 extern void recent_remove_column(int col);
 
 /**
+ * @brief Set the column width for the given column
+ *
+ * @param col column number
+ * @param format column format
+ */
+extern void recent_set_column_format(int col, int format);
+
+/**
  * @brief Get the column width for the given column
  *
  * @param col column number
@@ -392,6 +430,9 @@ extern void recent_set_column_xalign(int col, char xalign);
  *
  * @param name The name of the window.
  * @param geom Pointer to the window_geometry_t structure containing the geometry data.
+ *
+ * @note This deep copies the window_geometry_t struct (including the qt_geom
+ * member) and does NOT take ownership of the original.
  */
 extern void window_geom_save(const char *name, window_geometry_t *geom);
 

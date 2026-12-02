@@ -68,6 +68,7 @@
 #include <epan/tfs.h>
 #include <epan/asn1.h>
 #include <epan/dissectors/packet-ber.h>
+#include <epan/dissectors/packet-x509af.h>
 #include <epan/exceptions.h>
 
 #include <wsutil/array.h>
@@ -120,6 +121,8 @@ void proto_reg_handoff_pn_io(void);
 #endif
 
 static dissector_handle_t eap_handle;
+static dissector_handle_t pkcs10_handle;
+static dissector_handle_t pkcs10_cri_handle;
 
 static int proto_pn_io;
 static int proto_pn_io_device;
@@ -129,6 +132,7 @@ static int proto_pn_io_parameterserver;
 static int proto_pn_io_implicitar;
 int proto_pn_io_apdu_status;
 int proto_pn_io_time_aware_status;
+int proto_pn_io_station_info;
 
 static int hf_pn_io_opnum;
 static int hf_pn_io_reserved16;
@@ -208,12 +212,8 @@ static int hf_pn_io_lt;
 static int hf_pn_io_iocr_properties;
 static int hf_pn_io_iocr_properties_rtclass;
 static int hf_pn_io_iocr_properties_reserved_1;
-static int hf_pn_io_iocr_properties_media_redundancy;
 static int hf_pn_io_iocr_properties_reserved_2;
 static int hf_pn_io_iocr_properties_reserved_3;
-static int hf_pn_io_iocr_properties_fast_forwarding_mac_adr;
-static int hf_pn_io_iocr_properties_distributed_subframe_watchdog;
-static int hf_pn_io_iocr_properties_full_subframe_structure;
 
 
 static int hf_pn_io_data_length;
@@ -400,6 +400,14 @@ static int hf_pn_io_channel_properties;
 static int hf_pn_io_channel_properties_type;
 static int hf_pn_io_channel_properties_accumulative;
 static int hf_pn_io_channel_properties_maintenance;
+static int hf_pn_io_pral_channel_properties;
+static int hf_pn_io_pral_channel_properties_reserved_1;
+static int hf_pn_io_pral_channel_properties_accumulative;
+static int hf_pn_io_pral_channel_properties_reserved_2;
+static int hf_pn_io_pral_channel_properties_direction;
+static int hf_pn_io_pral_reason;
+static int hf_pn_io_pral_ext_reason;
+static int hf_pn_io_pral_reason_add_value;
 
 
 static int hf_pn_io_NumberOfSubframeBlocks;
@@ -596,20 +604,67 @@ static int hf_pn_io_cim_station_expected_neighbor_block_number_of_entries;
 static int hf_pn_io_cim_station_port_capabilities_block_number_of_entries;
 static int hf_pn_io_cim_expected_network_attributes_uuid;
 
+/* CIMCapabilities block fields */
+static int hf_pn_io_cim_capabilities_number_of_entries;
+static int hf_pn_io_cim_cap_entry_length;
+static int hf_pn_io_cim_cap_namespace_format;
+static int hf_pn_io_cim_cap_namespace_id;
+static int hf_pn_io_cim_capability_id;
+
+/* group 0 */
+static int hf_pn_io_cim_capability_id_capability;
+static int hf_pn_io_cim_capability_id_group0_reserved1;
+static int hf_pn_io_cim_capability_id_endpoint_list;
+static int hf_pn_io_cim_capability_id_group0_reserved2;
+static int hf_pn_io_cim_capability_id_auditable_events;
+static int hf_pn_io_cim_capability_id_group0_reserved3;
+static int hf_pn_io_cim_capability_id_rdcp;
+static int hf_pn_io_cim_capability_id_lldp_info;
+static int hf_pn_io_cim_capability_id_group0_reserved4;
+
+/* group 1 */
+static int hf_pn_io_cim_capability_id_snmp_policy;
+static int hf_pn_io_cim_capability_id_clrpc_policy;
+static int hf_pn_io_cim_capability_id_dcp_policy;
+static int hf_pn_io_cim_capability_id_port_sap_policy;
+static int hf_pn_io_cim_capability_id_lockdown_policy;
+static int hf_pn_io_cim_capability_id_group1_reserved;
+
+/* group 2 */
+static int hf_pn_io_cim_capability_id_calling_home;
+static int hf_pn_io_cim_capability_id_firmware_update;
+static int hf_pn_io_cim_capability_id_group2_reserved;
+
+/* CIMControlBlockReq/Rsp fields */
+
+/* ControlCommandCIM */
+static int hf_pn_io_cim_control_command;
+static int hf_pn_io_cim_control_command_done;
+static int hf_pn_io_cim_control_command_command;
+static int hf_pn_io_cim_control_command_reserved;
+/* ControlCommandStatus */
+static int hf_pn_io_cim_control_command_status;
+
 static int hf_pn_io_security;
 static int hf_pn_io_security_information;
 static int hf_pn_io_security_information_protection_mode;
 static int hf_pn_io_security_information_reserved;
 static int hf_pn_io_security_operation;
+static int hf_pn_io_sam_operation;
+static int hf_pn_io_scm_operation;
+static int hf_pn_io_devid_domain;
 static int hf_pn_io_security_features;
 static int hf_pn_io_security_features_key_pair_generation;
 static int hf_pn_io_security_features_reserved;
+static int hf_pn_io_scm_security_features_validity_period_checking;
+static int hf_pn_io_scm_security_features_reserved;
 static int hf_pn_io_rtc_algorithm;
 static int hf_pn_io_rta_algorithm;
 static int hf_pn_io_rpc_algorithm;
 static int hf_pn_io_derivation_algorithm;
 static int hf_pn_io_agreement_algorithm;
 static int hf_pn_io_signature_algorithm;
+static int hf_pn_io_ar_algorithm_info_reserved;
 static int hf_pn_io_security_capability;
 static int hf_pn_io_security_capability_usage;
 static int hf_pn_io_security_capability_algorithm_symmetric_ao;
@@ -623,19 +678,40 @@ static int hf_pn_io_security_mode;
 static int hf_pn_io_certificate_validity_period_check;
 static int hf_pn_io_security_configuration_parameters_reserved1;
 static int hf_pn_io_security_configuration_parameters_reserved2;
+static int hf_pn_io_scm_security_configuration_parameters_reserved;
+static int hf_pn_io_scm_credential_validity_period_check;
+static int hf_pn_io_scm_security_configuration_parameters_reserved1;
+static int hf_pn_io_scm_sack_degradation_threshold_factor;
+static int hf_pn_io_scm_security_configuration_parameters_reserved2;
 static int hf_pn_io_security_data;
 static int hf_pn_io_sack_degradation_threshold;
 static int hf_pn_io_credential_id;
 static int hf_pn_io_credential_id_credential_type;
 static int hf_pn_io_credential_id_reserved;
 static int hf_pn_io_expected_credential_type;
+static int hf_pn_io_expected_credential_type_reserved;
 static int hf_pn_io_number_of_entries;
-static int hf_pn_io_private_key;
-static int hf_pn_io_private_key_length;
+static int hf_pn_io_record_policy_set_data;
+static int hf_pn_io_ra_condition;
+static int hf_pn_io_ra_condition_ar_type;
+static int hf_pn_io_ra_condition_reserved;
+static int hf_pn_io_ra_access;
+static int hf_pn_io_ra_access_type;
+static int hf_pn_io_ra_access_reserved;
+static int hf_pn_io_ra_resource_slot;
+static int hf_pn_io_ra_resource_slot_start;
+static int hf_pn_io_ra_resource_slot_end;
+static int hf_pn_io_ra_resource_subslot;
+static int hf_pn_io_ra_resource_subslot_start;
+static int hf_pn_io_ra_resource_subslot_end;
+static int hf_pn_io_ra_resource_index;
+static int hf_pn_io_ra_resource_index_start;
+static int hf_pn_io_ra_resource_index_end;
 static int hf_pn_io_certificate_length;
 static int hf_pn_io_certificate;
 static int hf_pn_io_certification_request_length;
 static int hf_pn_io_certification_request;
+static int hf_pn_io_certification_request_information;
 
 static int hf_pn_io_nme_parameter_uuid;
 static int hf_pn_io_nme_domain_vid_config;
@@ -1015,8 +1091,37 @@ static int hf_pn_io_snmp_read_community_name;
 static int hf_pn_io_snmp_write_community_name;
 
 static int hf_pn_io_snmp_control;
+static int hf_pn_io_clrpc_control;
+static int hf_pn_io_clrpc_control_clrpc_control;
+static int hf_pn_io_clrpc_control_iod_interface;
+static int hf_pn_io_clrpc_control_ioc_interface;
+static int hf_pn_io_clrpc_control_reserved;
+static int hf_pn_io_dcp_set_control;
+static int hf_pn_io_dcp_set_control_dcp_set_control;
+static int hf_pn_io_dcp_set_control_reserved_1;
+static int hf_pn_io_dcp_set_control_set_name_of_station;
+static int hf_pn_io_dcp_set_control_reserved_2;
+static int hf_pn_io_dcp_get_control;
+static int hf_pn_io_dcp_get_control_dcp_get_control;
+static int hf_pn_io_dcp_get_control_reserved_1;
+static int hf_pn_io_dcp_multicast_control;
+static int hf_pn_io_dcp_multicast_control_dcp_identify_control;
+static int hf_pn_io_dcp_multicast_control_reserved_1;
+static int hf_pn_io_dcp_multicast_control_dcp_hello_control;
+static int hf_pn_io_dcp_multicast_control_reserved_2;
+static int hf_pn_io_lockdown_control;
+static int hf_pn_io_lockdown_control_protectable_protocols;
+static int hf_pn_io_lockdown_control_non_protectable_protocols;
+static int hf_pn_io_lockdown_control_reserved;
+static int hf_pn_io_port_control;
+static int hf_pn_io_port_control_plain_tcp_server_port;
+static int hf_pn_io_port_control_plain_tcp_calling_home_port;
+static int hf_pn_io_port_control_reserved_1;
+static int hf_pn_io_port_control_plain_rtav3_server_sap;
+static int hf_pn_io_port_control_plain_rtav3_calling_home_sap;
+static int hf_pn_io_port_control_reserved_2;
 static int hf_pn_io_eap_data;
-static int hf_pn_io_security_pdu;
+static int hf_pn_io_actual_credential_type;
 static int hf_pn_io_managing_roles_pdu;
 static int hf_pn_io_usage_roles_pdu;
 static int hf_pn_io_uniform_component_identifier_pdu;
@@ -1025,7 +1130,7 @@ static int hf_pn_io_managing_role;
 static int hf_pn_io_usage_role;
 
 /* SXP block fields */
-static int hf_pn_io_sxp_destination_endpoint;
+static int hf_pn_io_sxp_endpoint;
 static int hf_pn_io_sxp_endpoint_id;
 static int hf_pn_io_sxp_endpoint_reserved;
 static int hf_pn_io_sxp_vendor_id;
@@ -1133,6 +1238,8 @@ static int ett_pn_io_counter_status;
 static int ett_pn_io_neighbor;
 static int ett_pn_io_credential_id;
 static int ett_pn_io_security;
+static int ett_pn_io_certification_request;
+static int ett_pn_io_certification_request_information;
 static int ett_pn_io_security_configuration_parameters;
 static int ett_pn_io_security_features;
 static int ett_pn_io_security_capability;
@@ -1174,6 +1281,10 @@ static int ett_pn_io_traffic_class_translate_entry;
 static int ett_pn_io_nme_domain_queue_config;
 static int ett_pn_io_time_sync_properties;
 static int ett_pn_io_cim_station_element_id;
+static int ett_pn_io_cim_capability_entry;
+static int ett_pn_io_cim_capability_id;
+static int ett_pn_io_cim_control_command;
+static int ett_pn_io_record_policy_set_data;
 
 static int ett_pn_io_snmp_command_name;
 static int ett_pn_io_managing_roles;
@@ -1394,8 +1505,20 @@ static const value_string pn_io_block_type[] = {
     { 0x027F, "NMEDomainConfigRealBlock" },
     { 0x0300, "CIMSNMPAdjust"},
     { 0x0302, "CIMSNMPReal"},
+    { 0x0303, "CIMCLRPCAdjust" },
+    { 0x0304, "CIMCLRPCReal" },
+    { 0x0305, "CIMDCPAdjust" },
+    { 0x0306, "CIMDCPReal" },
+    { 0x0307, "CIMLockdownAdjust" },
+    { 0x0308, "CIMLockdownReal" },
+    { 0x0309, "CIMPortSAPAdjust" },
+    { 0x030A, "CIMPortSAPReal" },
     { 0x0310, "CIMCallingHomeAdjust"},
     { 0x0311, "CIMCallingHomeReal"},
+    { 0x0312, "CIM_Capabilities" },
+    { 0x0313, "ARRecordAccessPolicyAdjust" },
+    { 0x0314, "ARRecordAccessPolicyReal" },
+    { 0x03FF, "CIMControlBlockReq" },
     { 0x0400, "MultipleBlockHeader"},
     { 0x0401, "COContainerContent"},
     { 0x0500, "RecordDataReadQuery"},
@@ -1411,6 +1534,7 @@ static const value_string pn_io_block_type[] = {
     { 0x0608, "PDInterfaceFSUDataAdjust"},
     { 0x0609, "ARFSUDataAdjust"},
     { 0x06E0, "SAMRequestBlock"},
+    { 0x06E1, "ARUUIDBlock"},
     { 0x06E2, "ARAlgorithmInfoBlock"},
     { 0x06E3, "ExpectedCredentialTypeBlock"},
     { 0x06E4, "ARMetadataBlock"},
@@ -1459,6 +1583,7 @@ static const value_string pn_io_block_type[] = {
     { 0x8118, "PrmBeginRes"},
     { 0x811A, "SecurityResponse" },
     { 0x811C, "ReadAuditableEventsRsp" },
+    { 0x83FF, "CIMControlBlockRsp" },
     { 0x86E0, "SAMResponseBlock"},
     { 0x86F0, "SCMResponseBlock"},
     { 0xB050, "Ext-PLL Control / RTC+RTA SyncID 0 (EDD)" },
@@ -1514,6 +1639,22 @@ static const value_string pn_io_sxp_ch_flags_use_layer2_vals[] = {
     { 0, NULL }
 };
 
+static const value_string pn_io_lockdown_control_access_vals[] = {
+    { 0x00, "Access disabled" },
+    { 0x01, "Read only access" },
+    { 0x02, "Access enabled" },
+    { 0x03, "Reserved" },
+    { 0, NULL }
+};
+
+static const value_string pn_io_port_control_enable_vals[] = {
+    { 0x00, "Disabled" },
+    { 0x01, "Enabled" },
+    { 0x02, "Reserved" },
+    { 0x03, "Reserved" },
+    { 0, NULL }
+};
+
 /* SXP block bitmask arrays */
 static int * const pn_io_sxp_capability_fields[] = {
     &hf_pn_io_sxp_capability_reserved0,
@@ -1527,6 +1668,90 @@ static int * const pn_io_sxp_capability_fields[] = {
     &hf_pn_io_sxp_capability_priority8,
     &hf_pn_io_sxp_capability_priority9,
     &hf_pn_io_sxp_capability_reserved,
+    NULL
+};
+
+static int * const pn_io_cim_capability_id_group0_fields[] = {
+    &hf_pn_io_cim_capability_id_capability,
+    &hf_pn_io_cim_capability_id_group0_reserved1,
+    &hf_pn_io_cim_capability_id_endpoint_list,
+    &hf_pn_io_cim_capability_id_group0_reserved2,
+    &hf_pn_io_cim_capability_id_auditable_events,
+    &hf_pn_io_cim_capability_id_group0_reserved3,
+    &hf_pn_io_cim_capability_id_rdcp,
+    &hf_pn_io_cim_capability_id_lldp_info,
+    &hf_pn_io_cim_capability_id_group0_reserved4,
+    NULL
+};
+
+static int * const pn_io_cim_capability_id_group1_fields[] = {
+    &hf_pn_io_cim_capability_id_snmp_policy,
+    &hf_pn_io_cim_capability_id_clrpc_policy,
+    &hf_pn_io_cim_capability_id_dcp_policy,
+    &hf_pn_io_cim_capability_id_port_sap_policy,
+    &hf_pn_io_cim_capability_id_lockdown_policy,
+    &hf_pn_io_cim_capability_id_group1_reserved,
+    NULL
+};
+
+static int * const pn_io_cim_capability_id_group2_fields[] = {
+    &hf_pn_io_cim_capability_id_calling_home,
+    &hf_pn_io_cim_capability_id_firmware_update,
+    &hf_pn_io_cim_capability_id_group2_reserved,
+    NULL
+};
+
+static int * const pn_io_cim_control_command_fields[] = {
+    &hf_pn_io_cim_control_command_done,
+    &hf_pn_io_cim_control_command_command,
+    &hf_pn_io_cim_control_command_reserved,
+    NULL
+};
+
+static int * const pn_io_clrpc_control_fields[] = {
+    &hf_pn_io_clrpc_control_clrpc_control,
+    &hf_pn_io_clrpc_control_iod_interface,
+    &hf_pn_io_clrpc_control_ioc_interface,
+    &hf_pn_io_clrpc_control_reserved,
+    NULL
+};
+
+static int * const pn_io_dcp_set_control_fields[] = {
+    &hf_pn_io_dcp_set_control_dcp_set_control,
+    &hf_pn_io_dcp_set_control_reserved_1,
+    &hf_pn_io_dcp_set_control_set_name_of_station,
+    &hf_pn_io_dcp_set_control_reserved_2,
+    NULL
+};
+
+static int * const pn_io_dcp_get_control_fields[] = {
+    &hf_pn_io_dcp_get_control_dcp_get_control,
+    &hf_pn_io_dcp_get_control_reserved_1,
+    NULL
+};
+
+static int * const pn_io_dcp_multicast_control_fields[] = {
+    &hf_pn_io_dcp_multicast_control_dcp_identify_control,
+    &hf_pn_io_dcp_multicast_control_reserved_1,
+    &hf_pn_io_dcp_multicast_control_dcp_hello_control,
+    &hf_pn_io_dcp_multicast_control_reserved_2,
+    NULL
+};
+
+static int * const pn_io_lockdown_control_fields[] = {
+    &hf_pn_io_lockdown_control_protectable_protocols,
+    &hf_pn_io_lockdown_control_non_protectable_protocols,
+    &hf_pn_io_lockdown_control_reserved,
+    NULL
+};
+
+static int * const pn_io_port_control_fields[] = {
+    &hf_pn_io_port_control_plain_tcp_server_port,
+    &hf_pn_io_port_control_plain_tcp_calling_home_port,
+    &hf_pn_io_port_control_reserved_1,
+    &hf_pn_io_port_control_plain_rtav3_server_sap,
+    &hf_pn_io_port_control_plain_rtav3_calling_home_sap,
+    &hf_pn_io_port_control_reserved_2,
     NULL
 };
 
@@ -1780,14 +2005,30 @@ static const value_string pn_io_RedundancyInfo[] = {
 };
 
 static const value_string pn_io_iocr_properties_rtclass[] = {
-    { 0x00000000, "reserved" },
-    { 0x00000001, "RT_CLASS_1" },
-    { 0x00000002, "RT_CLASS_2" },
+    { 0x00000000, "Reserved" },
+    { 0x00000001, "Reserved (legacy)" },
+    { 0x00000002, "RT_CLASS_1 / RT_CLASS_STREAM with Stream, class RT" },
     { 0x00000003, "RT_CLASS_3" },
     { 0x00000004, "RT_CLASS_UDP" },
-    { 0x00000005, "RT_CLASS_STREAM with 'Time-Aware stream'"},
-    { 0x00000006, "reserved" },
-    { 0x00000007, "reserved" },
+    { 0x00000005, "RT_CLASS_STREAM with Time-aware stream, class HIGH or LOW" },
+    { 0x00000006, "RT_CLASS_SXP" },
+    { 0x00000007, "Reserved" },
+    { 0, NULL }
+};
+
+static const value_string pn_io_ra_condition_ar_type[] = {
+    { 0x00, "All ARs" },
+    { 0x01, "IO xAR" },
+    { 0x02, "IOSAR with device access" },
+    { 0x03, "Reserved" },
+    { 0, NULL }
+};
+
+static const value_string pn_io_ra_access_type[] = {
+    { 0x00, "Read/write permitted" },
+    { 0x01, "Read permitted" },
+    { 0x02, "No access" },
+    { 0x03, "Reserved" },
     { 0, NULL }
 };
 
@@ -1810,12 +2051,61 @@ static const true_false_string tfs_pn_io_sr_properties_Mode =
 static const true_false_string tfs_pn_io_sr_properties_Reserved1 =
     { "Legacy mode", "Shall be set to zero for this standard." };
 
-static const value_string pn_io_iocr_properties_media_redundancy[] = {
-    { 0x00000000, "No media redundant frame transfer" },
-    { 0x00000001, "Media redundant frame transfer" },
+static const true_false_string tfs_pn_io_cim_capability_supported =
+    { "Supported", "Not supported" };
+
+static const value_string pn_io_cim_control_command_done_vals[] = {
+    { 0x00, "No Done" },
+    { 0x01, "Done" },
+    { 0x02, "Done with ControlCommandStatus" },
+    { 0x03, "Failed with ControlCommandStatus" },
     { 0, NULL }
 };
 
+static const value_string pn_io_cim_control_command_command_vals[] = {
+    { 0x00, "Reserved" },
+    { 0x01, "PrmRelease" },
+    { 0x02, "PrmBegin" },
+    { 0x03, "PrmEnd" },
+    { 0, NULL }
+};
+
+static const range_string pn_io_cim_control_command_status_vals[] = {
+    { 0x00, 0x0F, "Reserved" },
+    { 0x10, 0x10, "OK" },
+    { 0x11, 0x2F, "Reserved for OK" },
+    { 0x30, 0x30, "PrmBegin/PrmBeginClean/CapLock not realizable" },
+    { 0x31, 0x31, "PrmEnd validation failed" },
+    { 0x32, 0x32, "Command not supported by capability" },
+    { 0x33, 0x33, "Command supported; command sequence error (end without begin)" },
+    { 0x34, 0x4F, "Reserved for Fail" },
+    { 0x50, 0xFF, "Reserved" },
+    { 0, 0, NULL }
+};
+
+static const true_false_string tfs_pn_io_clrpc_control =
+    { "Enable CLRPC", "Disable CLRPC" };
+
+static const true_false_string tfs_pn_io_clrpc_iod_interface =
+    { "Enable IOD interface for CLRPC", "Disable IOD interface for CLRPC" };
+
+static const true_false_string tfs_pn_io_clrpc_ioc_interface =
+    { "Enable IOC interface for CLRPC", "Disable IOC interface for CLRPC" };
+
+static const true_false_string tfs_pn_io_dcp_set_control =
+    { "Enable DCPset access", "Disable DCPset access" };
+
+static const true_false_string tfs_pn_io_dcp_set_name_of_station =
+    { "Enable NameOfStation setting while an AR is active", "Disable NameOfStation setting while an AR is active" };
+
+static const true_false_string tfs_pn_io_dcp_get_control =
+    { "Enable DCPget access", "Disable DCPget access" };
+
+static const true_false_string tfs_pn_io_dcp_identify_control =
+    { "Enable DCPidentify access", "Disable DCPidentify access" };
+
+static const true_false_string tfs_pn_io_dcp_hello_control =
+    { "Enable DCPhello indication", "Disable DCPhello indication" };
 
 static const value_string pn_io_submodule_properties_type[] = {
     { 0x0000, "no input and no output data" },
@@ -1831,13 +2121,7 @@ static const value_string pn_io_submodule_properties_shared_input[] = {
     { 0, NULL }
 };
 
-static const value_string pn_io_submodule_properties_reduce_input_submodule_data_length[] = {
-    { 0x0000, "Expected" },
-    { 0x0001, "Zero" },
-    { 0, NULL }
-};
-
-static const value_string pn_io_submodule_properties_reduce_output_submodule_data_length[] = {
+static const value_string pn_io_submodule_properties_reduce_submodule_data_length[] = {
     { 0x0000, "Expected" },
     { 0x0001, "Zero" },
     { 0, NULL }
@@ -2033,6 +2317,7 @@ static const value_string pn_io_index[] = {
     { 0x80CF, "RS_AdjustObserver" },
     { 0x80D0, "Profiles covering condition monitoring - Record_0" },
     /*0x80D1 - 0x80DF reserved */
+    { 0x80E0, "Functional safety - Record BaseID" },
     { 0x80F0, "CIMNetConfDataReal" },
     { 0x80F1, "CIMNetConfStreamPathData" },
     { 0x80F2, "CIMNetConfSyncTreeData" },
@@ -2047,7 +2332,17 @@ static const value_string pn_io_index[] = {
     /*0x8100 - 0x81FF reserved */
     { 0x8200, "CIMSNMPAdjust" },
     { 0x8201, "CIMSNMPReal" },
-    /*0x8202 - 0xAFEF reserved */
+    { 0x8202, "CIMCLRPCAdjust" },
+    { 0x8203, "CIMCLRPCReal" },
+    { 0x8204, "CIMDCPAdjust" },
+    { 0x8205, "CIMDCPReal" },
+    { 0x8206, "CIMLockdownAdjust" },
+    { 0x8207, "CIMLockdownReal" },
+    { 0x8208, "CIMPortSAPAdjust" },
+    { 0x8209, "CIMPortSAPReal" },
+    { 0x8210, "CIMCallingHomeAdjust" },
+    { 0x8211, "CIMCallingHomeReal" },
+    /*0x8212 - 0xAFEF reserved */
     { 0xAFF0, "I&M0" },
     { 0xAFF1, "I&M1" },
     { 0xAFF2, "I&M2" },
@@ -2164,6 +2459,8 @@ static const value_string pn_io_index[] = {
     /*0xE051 - 0xE05F reserved */
     { 0xE060, "RS_GetEvent (using RecordDataRead service)" },
     { 0xE061, "RS_AckEvent (using RecordDataWrite service)" },
+    { 0xE070, "ARRecordAccessPolicyAdjust" },
+    { 0xE071, "ARRecordAccessPolicyReal" },
     /*0xEC00 - 0xEFFF reserved */
 
     /* API specific */
@@ -2217,6 +2514,8 @@ static const value_string pn_io_index[] = {
     { 0xF900, "Security request using CIMSecurityServiceReq and CIMSecurityServiceRsp" },
     { 0xF901, "CIMDCPService" },
     { 0xF902, "Read Auditable Event using CIMAuditableEventServiceReq and CIMAuditableEventServiceRsp" },
+    { 0xF903, "SXP_EndpointInformation" },
+    { 0xF904, "CIM_Capabilities" },
     { 0xF920, "CIMElectricPowerReal" },
     { 0xFBFF, "Trigger index for RPC connection monitoring" },
     /*0xFC00 - 0xFFFF reserved for profiles */
@@ -2984,6 +3283,52 @@ static const value_string pn_io_channel_properties_direction[] = {
     { 0x0003, "Input/Output" },
     /*0x0004 - 0x0007 reserved */
     { 0, NULL }
+};
+
+static const value_string pn_io_pral_channel_properties_accumulative[] = {
+    { 0x0000, "Single" },
+    { 0x0001, "Accumulative" },
+    { 0, NULL }
+};
+
+static const range_string pn_io_pral_reason[] = {
+    { 0x0000, 0x0000, "Unknown reason" },
+    { 0x0001, 0x0001, "Internal gate opening (Gate start)" },
+    { 0x0002, 0x0002, "Internal gate closing (Gate stop)" },
+    { 0x0003, 0x0003, "Overflow (High counting limit violated)" },
+    { 0x0004, 0x0004, "Underflow (Low counting limit violated)" },
+    { 0x0005, 0x0005, "Compare event for DQ0 has occurred" },
+    { 0x0006, 0x0006, "Compare event for DQ1 has occurred" },
+    { 0x0007, 0x0007, "Zero pass" },
+    { 0x0008, 0x0008, "New capture value available" },
+    { 0x0009, 0x0009, "Synchronization of the counter by an external signal" },
+    { 0x000A, 0x000A, "Direction reversal" },
+    { 0x000B, 0x000F, "Unknown reason" },
+    { 0x0010, 0x0010, "Rising edge" },
+    { 0x0012, 0x0012, "Falling edge" },
+    { 0x0013, 0x0013, "Upper user limit 1 exceeded" },
+    { 0x0014, 0x0014, "Lower user limit 1 undershot" },
+    { 0x0015, 0x0015, "Upper user limit 2 exceeded" },
+    { 0x0016, 0x0016, "Lower user limit 2 undershot" },
+    { 0x0017, 0x0017, "Upper user limit 3 exceeded" },
+    { 0x0018, 0x0018, "Lower user limit 3 undershot" },
+    { 0x0019, 0x0019, "Upper user limit 4 exceeded" },
+    { 0x001A, 0x001A, "Lower user limit 4 undershot" },
+    { 0x001B, 0x00FF, "Unknown reason" },
+    { 0x0100, 0x7FFF, "Manufacturer specific reason" },
+    { 0x8000, 0x8FFF, "Reserved" },
+    { 0x9000, 0x9FFF, "Profile specific reason" },
+    { 0xA000, 0xFFFF, "Reserved" },
+    { 0, 0, NULL }
+};
+
+static const range_string pn_io_pral_ext_reason[] = {
+    { 0x0000, 0x0000, "Unspecified" },
+    { 0x0001, 0x7FFF, "Manufacturer specific reason detail" },
+    { 0x8000, 0x8FFF, "Reserved" },
+    { 0x9000, 0x9FFF, "Profile specific reason detail" },
+    { 0xA000, 0xFFFF, "Reserved" },
+    { 0, 0, NULL }
 };
 
 static const value_string pn_io_alarmcr_type[] = {
@@ -3786,6 +4131,29 @@ static const value_string pn_io_security_features_key_pair_generation[] = {
     { 0, NULL }
 };
 
+static const value_string pn_io_scm_validity_period_checking[] = {
+    { 0x0, "Not supported" },
+    { 0x1, "Supported" },
+    { 0, NULL }
+};
+
+static const val64_string pn_io_scm_credential_validity_period_check[] = {
+    { 0x00, "Preserve stored value" },
+    { 0x01, "DISABLE" },
+    { 0x02, "ENABLE" },
+    { 0x03, "Reserved" },
+    { 0, NULL }
+};
+
+static const range_string pn_io_devid_domain[] = {
+    { 0x00000000, 0x00000000, "Reserved" },
+    { 0x00000001, 0x00000001, "IDevID" },
+    { 0x00000002, 0x00000002, "LDevID-Generic" },
+    { 0x00000003, 0x00000003, "LDevID-PN" },
+    { 0x00000004, 0xFFFFFFFF, "Reserved" },
+    { 0, 0, NULL }
+};
+
 static const range_string pn_io_security_capability_usage[] = {
     { 0x00, 0x00, "Not applicable for the desired communication protocol" },
     { 0x01, 0x01, "Symmetric, authentication only" },
@@ -3843,7 +4211,7 @@ static const range_string pn_io_security_operation[] = {
     { 0x0004, 0x0004, "Get EE Certification Path" },
     { 0x0005, 0x0005, "Get Trusted CA Certificate" },
     { 0x0006, 0x0006, "Generate Key Pair And CSR" },
-    { 0x0007, 0x0007, "Imprint Private Key" },
+    { 0x0007, 0x0007, "Reserved" },
     { 0x0008, 0x0008, "Imprint EE Certification Path" },
     { 0x0009, 0x0009, "Remove EE Certification Path and Private Key" },
     { 0x000A, 0x000A, "Imprint Trusted CA Certificate" },
@@ -3852,6 +4220,32 @@ static const range_string pn_io_security_operation[] = {
     { 0x000D, 0x00FF, "Reserved" },
     { 0x0100, 0x0100, "Process EAP Message" },
     { 0x0100, 0xFFFF, "Reserved" },
+    { 0, 0, NULL }
+};
+
+static const range_string pn_io_sam_operation[] = {
+    { 0x0000, 0x00FF, "Reserved" },
+    { 0x0100, 0x0100, "Process EAP Message" },
+    { 0x0101, 0xFFFF, "Reserved" },
+    { 0, 0, NULL }
+};
+
+static const range_string pn_io_scm_operation[] = {
+    { 0x0000, 0x0000, "Reserved" },
+    { 0x0001, 0x0001, "Get Security Capabilities" },
+    { 0x0002, 0x0002, "Reserved" },
+    { 0x0003, 0x0003, "Get Security Configuration Parameters" },
+    { 0x0004, 0x0004, "Get EE Certification Path" },
+    { 0x0005, 0x0005, "Get Trusted CA Certificate" },
+    { 0x0006, 0x0006, "Generate Key Pair And CSR" },
+    { 0x0007, 0x0007, "Reserved" },
+    { 0x0008, 0x0008, "Imprint EE Certification Path" },
+    { 0x0009, 0x0009, "Remove EE Certification Path and Private Key" },
+    { 0x000A, 0x000A, "Imprint Trusted CA Certificate" },
+    { 0x000B, 0x000B, "Remove Trusted CA Certificate" },
+    { 0x000C, 0x000C, "Set Security Configuration Parameters" },
+    { 0x000D, 0x000D, "Reset Security Data" },
+    { 0x000E, 0xFFFF, "Reserved" },
     { 0, 0, NULL }
 };
 
@@ -3924,6 +4318,14 @@ static const value_string pn_io_cim_station_port_status_boundary_port_status_val
     { 0x00, "No boundary port" },
     { 0x01, "Boundary port with Remapping1" },
     { 0x02, "Boundary port with Remapping2" },
+    { 0, NULL }
+};
+
+static const value_string pn_io_cim_cap_namespace_format_vals[] = {
+    { 0x00, "CoreCapability" },
+    { 0x01, "ProfileCapability" },
+    { 0x02, "VendorCapability" },
+    { 0x03, "SecurityCapability" },
     { 0, NULL }
 };
 
@@ -4782,9 +5184,8 @@ pnio_load_gsd_files(void)
                 xmlFreeDoc(doc);
                 wmem_free(NULL, diropen);
             }
+            g_dir_close(dir);
         }
-
-        g_dir_close(dir);
     }
 }
 typedef struct {
@@ -5469,7 +5870,7 @@ static bool gen_conversations(packet_info *pinfo, uint32_t current_fake_aruuid) 
                         stationInfo* station_info = wmem_new0(wmem_file_scope(), stationInfo);
                         init_pnio_rtc1_station(station_info);
                         station_info->filled_with_objects = false;
-                        conversation_add_proto_data(conversation, current_fake_aruuid, station_info);
+                        pn_add_station_info(conversation, current_fake_aruuid, station_info);
                     }
                 }
             }
@@ -5478,6 +5879,13 @@ static bool gen_conversations(packet_info *pinfo, uint32_t current_fake_aruuid) 
         }
     }
     return false;
+}
+
+/* The stored device/controller addresses are only meaningful for Ethernet */
+static bool
+pn_dl_is_ether(packet_info *pinfo)
+{
+    return pinfo->dl_src.type == AT_ETHER && pinfo->dl_dst.type == AT_ETHER;
 }
 
 /* Creates necessary objects for displaying PNIO data without AR information */
@@ -5534,9 +5942,9 @@ static void extract_pnio_objects_withoutAR(packet_info* pinfo)
            Write/read request frames create a conversation_t, but response frames don't */
         conversation = find_conversation(pinfo->num, &pinfo->dl_src, &pinfo->dl_dst, CONVERSATION_NONE, 0, 0, 0);
         if (conversation != NULL) {
-            station_info = (stationInfo*)conversation_get_proto_data(conversation, current_fake_aruuid);
+            station_info = pn_find_station_info(conversation, current_fake_aruuid);
         }
-        if (conversation == NULL || station_info == NULL) {
+        if ((conversation == NULL || station_info == NULL) && pn_dl_is_ether(pinfo)) {
             for (wmem_list_frame_t* frame = wmem_list_head(conversation_address_list);
                 frame != NULL;
                 frame = wmem_list_frame_next(frame))
@@ -5544,21 +5952,21 @@ static void extract_pnio_objects_withoutAR(packet_info* pinfo)
                 /* Verify packet as input or output */
                 stored_conversation = (ConversationAddress*)wmem_list_frame_data(frame);
                 if (stored_conversation != NULL) {
-                    if (memcmp(stored_conversation->device->data, pinfo->dl_src.data, 6) == 0 &&
-                        memcmp(stored_conversation->controller->data, pinfo->dl_dst.data, 6) == 0) {
+                    if (addresses_equal(stored_conversation->device, &pinfo->dl_src) &&
+                        addresses_equal(stored_conversation->controller, &pinfo->dl_dst)) {
                         conversation = conversation_new(pinfo->num, &pinfo->dl_src, &pinfo->dl_dst, CONVERSATION_NONE, 0, 0, 0);
                         station_info = wmem_new0(wmem_file_scope(), stationInfo);
                         init_pnio_rtc1_station(station_info);
                         station_info->filled_with_objects = false;
-                        conversation_add_proto_data(conversation, current_fake_aruuid, station_info);
+                        pn_add_station_info(conversation, current_fake_aruuid, station_info);
                     }
-                    else if (memcmp(stored_conversation->device->data, pinfo->dl_dst.data, 6) == 0 &&
-                        memcmp(stored_conversation->controller->data, pinfo->dl_src.data, 6) == 0) {
+                    else if (addresses_equal(stored_conversation->device, &pinfo->dl_dst) &&
+                        addresses_equal(stored_conversation->controller, &pinfo->dl_src)) {
                         conversation = conversation_new(pinfo->num, &pinfo->dl_dst, &pinfo->dl_src, CONVERSATION_NONE, 0, 0, 0);
                         station_info = wmem_new0(wmem_file_scope(), stationInfo);
                         init_pnio_rtc1_station(station_info);
                         station_info->filled_with_objects = false;
-                        conversation_add_proto_data(conversation, current_fake_aruuid, station_info);
+                        pn_add_station_info(conversation, current_fake_aruuid, station_info);
                     }
                 }
             }
@@ -5566,7 +5974,7 @@ static void extract_pnio_objects_withoutAR(packet_info* pinfo)
     }
     conversation = find_conversation(pinfo->num, &pinfo->dl_src, &pinfo->dl_dst, CONVERSATION_NONE, 0, 0, 0);
     if (conversation != NULL) {
-        station_info = (stationInfo*)conversation_get_proto_data(conversation, current_fake_aruuid);
+        station_info = pn_find_station_info(conversation, current_fake_aruuid);
         if (station_info != NULL) {
             if (!station_info->filled_with_objects) {
                 /* XXX - Opening a file and parsing it can be slow. We should
@@ -6112,7 +6520,7 @@ adjust_profidrive_padding(tvbuff_t *tvb, int offset, packet_info *pinfo,
     return(offset);
 }
 
-static GList *pnio_ars;
+static wmem_map_t *pnio_ars;
 
 typedef struct pnio_ar_s {
     /* generic */
@@ -6129,14 +6537,102 @@ typedef struct pnio_ar_s {
     uint8_t      devicemac[6];
     uint16_t     devicealarmref;
     uint16_t     arType;
+
+    /* frame in which the AR was first seen */
+    uint32_t     first_frame;
 } pnio_ar_t;
 
 
 
+/* Keys for the per-frame protocol data of the AR bookkeeping */
+#define PN_AR_KEY_SNAPSHOTS  21  /* file scope: list of pnio_ar_t copies */
+#define PN_AR_KEY_CURSOR     22  /* pinfo pool: next snapshot to use */
+#define PN_AR_KEY_NOTES      23  /* file scope: list of pn_ar_note_t */
+
+typedef struct {
+    unsigned  site;
+    char     *msg;
+} pn_ar_note_t;
+
+enum {
+    PN_AR_SITE_REQ_INFRAME,
+    PN_AR_SITE_RES_INFRAME,
+    PN_AR_SITE_RES_OUTFRAME,
+    PN_AR_SITE_REQ_ALARMREF,
+    PN_AR_SITE_RES_ALARMREF
+};
+
+/* Update a field of the AR and warn when it changes. The AR is shared by all
+ * frames, so it is only modified on the first pass; the warning is remembered
+ * per frame and shown again on later passes. */
+static void
+pn_io_ar_update(packet_info *pinfo, proto_item *item, expert_field *ei,
+    unsigned site, const char *what, uint16_t *field, uint16_t unset, uint16_t newval)
+{
+    wmem_list_t *notes = (wmem_list_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_pn_io, PN_AR_KEY_NOTES);
+
+    if (!PINFO_FD_VISITED(pinfo)) {
+        if (*field != unset && *field != newval) {
+            pn_ar_note_t *note = wmem_new(wmem_file_scope(), pn_ar_note_t);
+            note->site = site;
+            note->msg = wmem_strdup_printf(wmem_file_scope(), "%s changed from %u to %u!", what, *field, newval);
+            if (notes == NULL) {
+                notes = wmem_list_new(wmem_file_scope());
+                p_add_proto_data(wmem_file_scope(), pinfo, proto_pn_io, PN_AR_KEY_NOTES, notes);
+            }
+            wmem_list_append(notes, note);
+            expert_add_info_format(pinfo, item, ei, "%s", note->msg);
+        }
+        *field = newval;
+    } else if (notes != NULL) {
+        for (wmem_list_frame_t *f = wmem_list_head(notes); f != NULL; f = wmem_list_frame_next(f)) {
+            pn_ar_note_t *note = (pn_ar_note_t *)wmem_list_frame_data(f);
+            if (note->site == site) {
+                expert_add_info_format(pinfo, item, ei, "%s", note->msg);
+                break;
+            }
+        }
+    }
+}
+
+/* The AR changes while the capture is read, so keep a copy of its state for
+ * each use in this frame on the first pass and give the same copies back on
+ * later passes. */
+static pnio_ar_t *
+pnio_ar_snapshot(packet_info *pinfo, pnio_ar_t *ar)
+{
+    wmem_list_t *snaps = (wmem_list_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_pn_io, PN_AR_KEY_SNAPSHOTS);
+
+    if (!PINFO_FD_VISITED(pinfo)) {
+        pnio_ar_t *copy = (pnio_ar_t *)wmem_memdup(wmem_file_scope(), ar, sizeof(pnio_ar_t));
+        if (snaps == NULL) {
+            snaps = wmem_list_new(wmem_file_scope());
+            p_add_proto_data(wmem_file_scope(), pinfo, proto_pn_io, PN_AR_KEY_SNAPSHOTS, snaps);
+        }
+        wmem_list_append(snaps, copy);
+        return copy;
+    }
+    if (snaps != NULL) {
+        wmem_list_frame_t **cursor = (wmem_list_frame_t **)p_get_proto_data(pinfo->pool, pinfo, proto_pn_io, PN_AR_KEY_CURSOR);
+        if (cursor == NULL) {
+            cursor = wmem_new(pinfo->pool, wmem_list_frame_t *);
+            *cursor = wmem_list_head(snaps);
+            p_add_proto_data(pinfo->pool, pinfo, proto_pn_io, PN_AR_KEY_CURSOR, cursor);
+        }
+        if (*cursor != NULL) {
+            pnio_ar_t *copy = (pnio_ar_t *)wmem_list_frame_data(*cursor);
+            *cursor = wmem_list_frame_next(*cursor);
+            return copy;
+        }
+    }
+    return ar;
+}
+
 static void
 pnio_ar_info(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, pnio_ar_t *ar)
 {
-    p_add_proto_data(wmem_file_scope(), pinfo, proto_pn_io, 0, ar );
+    ar = pnio_ar_snapshot(pinfo, ar);
+    p_set_proto_data(wmem_file_scope(), pinfo, proto_pn_io, 0, ar);
     p_add_proto_data(pinfo->pool, pinfo, proto_pn_io, 0, GUINT_TO_POINTER(10));
 
     if (tree) {
@@ -6192,31 +6688,39 @@ static unsigned dissect_PNIO_IOxS(tvbuff_t *tvb, unsigned offset,
 
 
 
-static pnio_ar_t *
-pnio_ar_find_by_aruuid(packet_info *pinfo _U_, e_guid_t *aruuid)
+static unsigned
+pnio_ar_guid_hash(const void *key)
 {
-    GList     *ars;
+    return guid_hash((const e_guid_t *)key);
+}
+
+static gboolean
+pnio_ar_guid_equal(const void *a, const void *b)
+{
+    return memcmp(a, b, sizeof(e_guid_t)) == 0;
+}
+
+static pnio_ar_t *
+pnio_ar_find_by_aruuid(packet_info *pinfo, e_guid_t *aruuid)
+{
     pnio_ar_t *ar;
 
-
-    /* find pdev */
-    for(ars = pnio_ars; ars != NULL; ars = g_list_next(ars)) {
-        ar = (pnio_ar_t *)ars->data;
-
-        if (memcmp(&ar->aruuid, aruuid, sizeof(e_guid_t)) == 0) {
-            return ar;
-        }
+    if (pnio_ars == NULL) {
+        return NULL;
     }
-
-    return NULL;
+    ar = (pnio_ar_t *)wmem_map_lookup(pnio_ars, aruuid);
+    /* An AR does not exist before the frame that created it, on any pass */
+    if (ar != NULL && ar->first_frame > pinfo->num) {
+        return NULL;
+    }
+    return ar;
 }
 
 
 static pnio_ar_t *
-pnio_ar_new(e_guid_t *aruuid)
+pnio_ar_new(packet_info *pinfo, e_guid_t *aruuid)
 {
     pnio_ar_t *ar;
-
 
     ar = wmem_new0(wmem_file_scope(), pnio_ar_t);
 
@@ -6224,8 +6728,12 @@ pnio_ar_new(e_guid_t *aruuid)
 
     ar->controlleralarmref  = 0xffff;
     ar->devicealarmref      = 0xffff;
+    ar->first_frame         = pinfo->num;
 
-    pnio_ars = g_list_append(pnio_ars, ar);
+    if (pnio_ars == NULL) {
+        pnio_ars = wmem_map_new(wmem_file_scope(), pnio_ar_guid_hash, pnio_ar_guid_equal);
+    }
+    wmem_map_insert(pnio_ars, &ar->aruuid, ar);
 
     return ar;
 }
@@ -6590,6 +7098,7 @@ dissect_RS_EventDataExtension_Data(tvbuff_t *tvb, int offset,
             // Start after from 2 bytes Status and get all 10 bytes
             proto_tree_add_time(sub_tree_time_stamp, hf_pn_io_rs_time_stamp_value, tvb, offset + 2, 10, &timestamp);
             offset += 12;
+            *u8RSExtensionBlockLength = (*u8RSExtensionBlockLength >= 12) ? (uint8_t)(*u8RSExtensionBlockLength - 12) : 0;
         }
         break;
     case(0x4003): /* RS_SRLObserver */
@@ -6847,6 +7356,51 @@ dissect_Diagnosis(tvbuff_t *tvb, int offset, packet_info *pinfo _U_,
 }
 
 static int
+dissect_PRAL_AlarmItem(tvbuff_t *tvb, int offset,
+    packet_info *pinfo, proto_tree *tree, uint8_t *drep, uint16_t *body_length)
+{
+    proto_item *properties_item;
+    proto_tree *properties_tree;
+    uint16_t value;
+    unsigned reason_add_length;
+
+    /* The item has four fixed uint16 fields and at least four additional octets. */
+    if (*body_length < 12) {
+        offset = dissect_pn_undecoded(tvb, offset, pinfo, tree, *body_length);
+        *body_length = 0;
+        return offset;
+    }
+
+    offset = dissect_dcerpc_uint16(tvb, offset, pinfo, tree, drep,
+        hf_pn_io_channel_number, &value);
+
+    properties_item = proto_tree_add_item(tree, hf_pn_io_pral_channel_properties,
+        tvb, offset, 2, DREP_ENC_INTEGER(drep));
+    properties_tree = proto_item_add_subtree(properties_item, ett_pn_io_channel_properties);
+    dissect_dcerpc_uint16(tvb, offset, pinfo, properties_tree, drep,
+        hf_pn_io_pral_channel_properties_reserved_1, &value);
+    dissect_dcerpc_uint16(tvb, offset, pinfo, properties_tree, drep,
+        hf_pn_io_pral_channel_properties_accumulative, &value);
+    dissect_dcerpc_uint16(tvb, offset, pinfo, properties_tree, drep,
+        hf_pn_io_pral_channel_properties_reserved_2, &value);
+    offset = dissect_dcerpc_uint16(tvb, offset, pinfo, properties_tree, drep,
+        hf_pn_io_pral_channel_properties_direction, &value);
+
+    offset = dissect_dcerpc_uint16(tvb, offset, pinfo, tree, drep,
+        hf_pn_io_pral_reason, &value);
+    offset = dissect_dcerpc_uint16(tvb, offset, pinfo, tree, drep,
+        hf_pn_io_pral_ext_reason, &value);
+
+    reason_add_length = *body_length - 8;
+    proto_tree_add_item(tree, hf_pn_io_pral_reason_add_value, tvb, offset,
+        reason_add_length, ENC_NA);
+    offset += reason_add_length;
+    *body_length = 0;
+
+    return offset;
+}
+
+static int
 // NOLINTNEXTLINE(misc-no-recursion)
 dissect_AlarmUserStructure(tvbuff_t *tvb, int offset,
     packet_info *pinfo, proto_tree *tree, proto_item *item, uint8_t *drep,
@@ -6889,6 +7443,9 @@ dissect_AlarmUserStructure(tvbuff_t *tvb, int offset,
     case(0x8310): /* PE_EnergySavingStatus */
         offset = dissect_block(tvb, offset, pinfo, tree, drep, &u16Index, &u32RecDataLen, &ar);
         *body_length = 0;
+        break;
+    case(0x8320): /* PRAL_AlarmItem */
+        offset = dissect_PRAL_AlarmItem(tvb, offset, pinfo, tree, drep, body_length);
         break;
     /* XXX - dissect remaining user structures of [AlarmItem] */
     case(0x8001):   /* DiagnosisData */
@@ -7136,7 +7693,7 @@ dissect_IandM5_block(tvbuff_t *tvb, int offset,
 
     offset = dissect_dcerpc_uint16(tvb, offset, pinfo, tree, drep, hf_pn_io_im_numberofentries, &u16NumberofEntries);
 
-    while(u16NumberofEntries > 0) {
+    while (u16NumberofEntries > 0 && tvb_reported_length_remaining(tvb, offset) > 0) {
         offset = dissect_a_block(tvb, offset, pinfo, tree, drep);
         u16NumberofEntries--;
     }
@@ -7648,7 +8205,7 @@ packet_info *pinfo _U_, proto_tree *tree, uint8_t *drep)
     offset = dissect_dcerpc_uint16(tvb, offset, pinfo, sub_tree, drep,
         hf_pn_io_number_of_asset_management_info, &u16NumberofEntries);
 
-    while (u16NumberofEntries > 0) {
+    while (u16NumberofEntries > 0 && tvb_reported_length_remaining(tvb, offset) > 0) {
         u16NumberofEntries--;
         offset = dissect_a_block(tvb, offset, pinfo, sub_tree, drep);
     }
@@ -8017,14 +8574,14 @@ dissect_IODWriteReqHeader_block(tvbuff_t *tvb, int offset,
         return offset;
     }
     /* Stores mac addresses */
-    if (extract_method == HEURISTIC_EXTRACTION) {
+    if (extract_method == HEURISTIC_EXTRACTION && pn_dl_is_ether(pinfo)) {
         for (wmem_list_frame_t* frame = wmem_list_head(conversation_address_list);
             frame != NULL;
             frame = wmem_list_frame_next(frame))
         {
             stored_conversation = (ConversationAddress*)wmem_list_frame_data(frame);
-            if (memcmp(stored_conversation->device->data, pinfo->dl_dst.data, 6) == 0 &&
-                memcmp(stored_conversation->controller->data, pinfo->dl_src.data, 6) == 0) {
+            if (addresses_equal(stored_conversation->device, &pinfo->dl_dst) &&
+                addresses_equal(stored_conversation->controller, &pinfo->dl_src)) {
                 flag = true;
                 break;
             }
@@ -8078,14 +8635,14 @@ dissect_IODReadReqHeader_block(tvbuff_t *tvb, int offset,
         return offset;
     }
     /* Stores mac addresses */
-    if (extract_method == HEURISTIC_EXTRACTION) {
+    if (extract_method == HEURISTIC_EXTRACTION && pn_dl_is_ether(pinfo)) {
         for (wmem_list_frame_t* frame = wmem_list_head(conversation_address_list);
             frame != NULL;
             frame = wmem_list_frame_next(frame))
         {
             stored_conversation = (ConversationAddress*)wmem_list_frame_data(frame);
-            if (memcmp(stored_conversation->device->data, pinfo->dl_dst.data, 6) == 0 &&
-                memcmp(stored_conversation->controller->data, pinfo->dl_src.data, 6) == 0) {
+            if (addresses_equal(stored_conversation->device, &pinfo->dl_dst) &&
+                addresses_equal(stored_conversation->controller, &pinfo->dl_src)) {
                 flag = true;
                 break;
             }
@@ -8169,14 +8726,14 @@ dissect_IODWriteResHeader_block(tvbuff_t *tvb, int offset,
         return offset;
     }
     /* Stores mac addresses */
-    if (extract_method == HEURISTIC_EXTRACTION) {
+    if (extract_method == HEURISTIC_EXTRACTION && pn_dl_is_ether(pinfo)) {
         for (wmem_list_frame_t* frame = wmem_list_head(conversation_address_list);
             frame != NULL;
             frame = wmem_list_frame_next(frame))
         {
             stored_conversation = (ConversationAddress*)wmem_list_frame_data(frame);
-            if (memcmp(stored_conversation->device->data, pinfo->dl_src.data, 6) == 0 &&
-                memcmp(stored_conversation->controller->data, pinfo->dl_dst.data, 6) == 0) {
+            if (addresses_equal(stored_conversation->device, &pinfo->dl_src) &&
+                addresses_equal(stored_conversation->controller, &pinfo->dl_dst)) {
                 flag = true;
                 break;
 
@@ -8246,14 +8803,14 @@ dissect_IODReadResHeader_block(tvbuff_t *tvb, int offset,
         return offset;
     }
     /* Stores mac addresses */
-    if (extract_method == HEURISTIC_EXTRACTION) {
+    if (extract_method == HEURISTIC_EXTRACTION && pn_dl_is_ether(pinfo)) {
         for (wmem_list_frame_t* frame = wmem_list_head(conversation_address_list);
             frame != NULL;
             frame = wmem_list_frame_next(frame))
         {
             stored_conversation = (ConversationAddress*)wmem_list_frame_data(frame);
-            if (memcmp(stored_conversation->device->data, pinfo->dl_src.data, 6) == 0 &&
-                memcmp(stored_conversation->controller->data, pinfo->dl_dst.data, 6) == 0) {
+            if (addresses_equal(stored_conversation->device, &pinfo->dl_src) &&
+                addresses_equal(stored_conversation->controller, &pinfo->dl_dst)) {
                 flag = true;
                 break;
             }
@@ -8516,10 +9073,9 @@ static int
 dissect_SecurityRequest_block(tvbuff_t* tvb, int offset,
     packet_info* pinfo, proto_tree* tree, proto_item* item _U_, uint8_t* drep, uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow, uint16_t u16BodyLength)
 {
+    const int    body_end = offset + u16BodyLength;
     uint16_t     u16SecurityOperation;
-    uint16_t     u16CertificateRequestLength;
     uint16_t     u16NumberOfEntries;
-    uint16_t     u16PrivateKeyLength;
     uint16_t     u16CertificateLength;
     uint32_t     u32CredentialIDCredentialType;
     uint32_t     u32CredentialIDReserved;
@@ -8533,6 +9089,7 @@ dissect_SecurityRequest_block(tvbuff_t* tvb, int offset,
     dcerpc_call_value dcv; /* fake dcerpc_call_value struct */
     di.call_data = &dcv;
 
+    asn1_ctx_t asn1_ctx;
 
     proto_item* configuration_item;
     proto_tree* configuration_tree;
@@ -8569,25 +9126,25 @@ dissect_SecurityRequest_block(tvbuff_t* tvb, int offset,
             }
             if (u16SecurityOperation == 0x0006) // GenerateKeyPairandCSRReq
             {
-                /* CertificationRequestLength */
-                proto_tree_add_item_ret_uint16(tree, hf_pn_io_certification_request_length, tvb, offset, 2,
-                    ENC_BIG_ENDIAN, &u16CertificateRequestLength);
-                offset += 2;
-                /* CertificationRequestInfo */
-                proto_tree_add_item(tree, hf_pn_io_certification_request, tvb, offset, u16CertificateRequestLength, ENC_ASCII);
-                offset += u16CertificateRequestLength;
-            }
-            if (u16SecurityOperation == 0x0007) /* ImprintPrivateKeyReq */
-            {
-                /* PrivateKeyLength */
-                proto_tree_add_item_ret_uint16(tree, hf_pn_io_private_key_length, tvb, offset, 2,
-                    ENC_BIG_ENDIAN, &u16PrivateKeyLength);
-                offset += 2;
-                //offset = dissect_dcerpc_uint16(tvb, offset, pinfo, tree, drep, hf_pn_io_private_key_length, &u16PrivateKeyLength);
-
-                /* PrivateKey */
-                proto_tree_add_item(tree, hf_pn_io_private_key, tvb, offset, u16PrivateKeyLength, ENC_NA);
-                offset += u16PrivateKeyLength;
+                /* CertificationRequestInformation (CertificationRequestInfo,
+                 * PKCS#10 DER TBS structure without the outer signature) fills
+                 * the remainder of the block body; there is no separate length
+                 * field here. */
+                int cri_len = body_end - offset;
+                if (cri_len < 0) {
+                    cri_len = 0;
+                }
+                proto_item *cri_item = proto_tree_add_item(tree,
+                    hf_pn_io_certification_request_information, tvb, offset,
+                    cri_len, ENC_NA);
+                if (cri_len > 0 && pkcs10_cri_handle != NULL) {
+                    proto_tree *cri_tree = proto_item_add_subtree(cri_item,
+                        ett_pn_io_certification_request_information);
+                    tvbuff_t *cri_tvb = tvb_new_subset_length(tvb, offset,
+                        cri_len);
+                    call_dissector(pkcs10_cri_handle, cri_tvb, pinfo, cri_tree);
+                }
+                offset += cri_len;
             }
 
             if (u16SecurityOperation == 0x0008) /* ImprintEECertificationPathReq */
@@ -8609,10 +9166,12 @@ dissect_SecurityRequest_block(tvbuff_t* tvb, int offset,
                     proto_tree_add_item_ret_uint16(tree, hf_pn_io_certificate_length, tvb, offset, 2,
                         ENC_BIG_ENDIAN, &u16CertificateLength);
                     offset += 2;
-               //     offset = dissect_dcerpc_uint16(tvb, offset, pinfo, tree, drep, hf_pn_io_certificate_length, &u16CertificateLength);
 
-                    /* Certificate */
-                    proto_tree_add_item(tree, hf_pn_io_certificate, tvb, offset, u16CertificateLength, ENC_NA);
+                    /* Certificate (DER-encoded X.509 certificate) */
+                    if (u16CertificateLength > 0) {
+                        asn1_ctx_init(&asn1_ctx, ASN1_ENC_BER, true, pinfo);
+                        dissect_x509af_Certificate(false, tvb, offset, &asn1_ctx, tree, hf_pn_io_certificate);
+                    }
                     offset += u16CertificateLength;
 
                     /* Padding */
@@ -8627,10 +9186,12 @@ dissect_SecurityRequest_block(tvbuff_t* tvb, int offset,
                 proto_tree_add_item_ret_uint16(tree, hf_pn_io_certificate_length, tvb, offset, 2,
                     ENC_BIG_ENDIAN, &u16CertificateLength);
                 offset += 2;
-            //    offset = dissect_dcerpc_uint16(tvb, offset, pinfo, tree, drep, hf_pn_io_certificate_length, &u16CertificateLength);
 
-                /* Certificate */
-                proto_tree_add_item(tree, hf_pn_io_certificate, tvb, offset, u16CertificateLength, ENC_NA);
+                /* Certificate (DER-encoded X.509 certificate) */
+                if (u16CertificateLength > 0) {
+                    asn1_ctx_init(&asn1_ctx, ASN1_ENC_BER, true, pinfo);
+                    dissect_x509af_Certificate(false, tvb, offset, &asn1_ctx, tree, hf_pn_io_certificate);
+                }
                 offset += u16CertificateLength;
             }
 
@@ -8712,6 +9273,8 @@ dissect_SecurityResponse_block(tvbuff_t* tvb, int offset,
     dcerpc_info di; /* fake dcerpc_info struct */
     dcerpc_call_value dcv; /* fake dcerpc_call_value struct */
     di.call_data = &dcv;
+
+    asn1_ctx_t asn1_ctx;
 
     proto_item* features_item;
     proto_tree* features_tree;
@@ -8858,8 +9421,11 @@ dissect_SecurityResponse_block(tvbuff_t* tvb, int offset,
                         ENC_BIG_ENDIAN, &u16CertificateLength);
                     offset += 2;
 
-                    /* Certificate */
-                    proto_tree_add_item(tree, hf_pn_io_certificate, tvb, offset, u16CertificateLength, ENC_NA);
+                    /* Certificate (DER-encoded X.509 certificate) */
+                    if (u16CertificateLength > 0) {
+                        asn1_ctx_init(&asn1_ctx, ASN1_ENC_BER, true, pinfo);
+                        dissect_x509af_Certificate(false, tvb, offset, &asn1_ctx, tree, hf_pn_io_certificate);
+                    }
                     offset += u16CertificateLength;
 
                     /* Padding */
@@ -8873,8 +9439,11 @@ dissect_SecurityResponse_block(tvbuff_t* tvb, int offset,
                     ENC_BIG_ENDIAN, &u16CertificateLength);
                 offset += 2;
 
-                /* Certificate */
-                proto_tree_add_item(tree, hf_pn_io_certificate, tvb, offset, u16CertificateLength, ENC_NA);
+                /* Certificate (DER-encoded X.509 certificate) */
+                if (u16CertificateLength > 0) {
+                    asn1_ctx_init(&asn1_ctx, ASN1_ENC_BER, true, pinfo);
+                    dissect_x509af_Certificate(false, tvb, offset, &asn1_ctx, tree, hf_pn_io_certificate);
+                }
                 offset += u16CertificateLength;
                 break;
             case(0x0006): // GenerateKeyPairAndCSRRsp
@@ -8883,12 +9452,23 @@ dissect_SecurityResponse_block(tvbuff_t* tvb, int offset,
                 proto_tree_add_item_ret_uint16(tree, hf_pn_io_certification_request_length, tvb, offset, 2,
                     ENC_BIG_ENDIAN, &u16CertificateRequestLength);
                 offset += 2;
-                /* CertificationRequest */
-                proto_tree_add_item(tree, hf_pn_io_certification_request, tvb, offset, u16CertificateRequestLength, ENC_ASCII);
+                /* CertificationRequest (PKCS#10 DER: CertificationRequestInfo +
+                 * signatureAlgorithm + signature) */
+                {
+                    proto_item *csr_item = proto_tree_add_item(tree,
+                        hf_pn_io_certification_request, tvb, offset,
+                        u16CertificateRequestLength, ENC_NA);
+                    if (u16CertificateRequestLength > 0 && pkcs10_handle != NULL) {
+                        proto_tree *csr_tree = proto_item_add_subtree(csr_item,
+                            ett_pn_io_certification_request);
+                        tvbuff_t *csr_tvb = tvb_new_subset_length(tvb, offset,
+                            u16CertificateRequestLength);
+                        call_dissector(pkcs10_handle, csr_tvb, pinfo, csr_tree);
+                    }
+                }
                 offset += u16CertificateRequestLength;
 
                 break;
-            case(0x0007): /* ImprintPrivateKeyRsp */
             case(0x0008): /* ImprintEECertificationPathRsp */
             case(0x0009): /* ImprintEECertificationPathAndPrivateKeyRsp */
             case(0x000A): /* ImprintTrustedCACertificateRsp */
@@ -8927,12 +9507,518 @@ dissect_SecurityResponse_block(tvbuff_t* tvb, int offset,
     return offset;
 }
 
+static int dissect_SCMRequest_block(tvbuff_t* tvb, int offset,
+    packet_info* pinfo, proto_tree* tree, proto_item* item, uint8_t* drep,
+    uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow,
+    uint16_t u16BodyLength);
+static int dissect_SCMResponse_block(tvbuff_t* tvb, int offset,
+    packet_info* pinfo, proto_tree* tree, proto_item* item, uint8_t* drep,
+    uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow,
+    uint16_t u16BodyLength);
+
+static bool
+is_scm_operation(uint16_t operation)
+{
+    return operation == 0x0001 ||
+        (operation >= 0x0003 && operation <= 0x0006) ||
+        (operation >= 0x0008 && operation <= 0x000D);
+}
+
+static int
+dissect_SAM_block(tvbuff_t* tvb, int offset, packet_info* pinfo,
+    proto_tree* tree, proto_item* item, uint8_t* drep,
+    uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow,
+    uint16_t u16BodyLength, bool is_response)
+{
+    int body_end = offset + u16BodyLength;
+    int remaining;
+    uint16_t u16SecurityOperation;
+    uint16_t eap_length;
+
+    if ((u8BlockVersionHigh != 1 && u8BlockVersionHigh != 2) || u8BlockVersionLow != 0) {
+        expert_add_info_format(pinfo, item, &ei_pn_io_block_version,
+            "Block version %u.%u not implemented yet!", u8BlockVersionHigh, u8BlockVersionLow);
+        return offset;
+    }
+
+    /* Some transitional encodings used SAM BlockTypes for SCM operations. */
+    if (u16BodyLength >= 2 && is_scm_operation(
+        tvb_get_uint16(tvb, offset, DREP_ENC_INTEGER(drep)))) {
+        if (is_response) {
+            return dissect_SCMResponse_block(tvb, offset, pinfo, tree, item,
+                drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        }
+        return dissect_SCMRequest_block(tvb, offset, pinfo, tree, item, drep,
+            u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+    }
+
+    offset = dissect_dcerpc_uint16(tvb, offset, pinfo, tree, drep,
+        hf_pn_io_sam_operation, &u16SecurityOperation);
+    remaining = body_end - offset;
+    if (u16SecurityOperation != 0x0100) {
+        if (remaining > 0) {
+            dissect_pn_undecoded(tvb, offset, pinfo, tree, remaining);
+        }
+        return body_end;
+    }
+    if (is_response && remaining == 0) {
+        return body_end;
+    }
+    if (remaining < 4) {
+        expert_add_info_format(pinfo, item, &ei_pn_io_block_length,
+            "SAM EAP data is shorter than the EAP header");
+        if (remaining > 0) {
+            dissect_pn_undecoded(tvb, offset, pinfo, tree, remaining);
+        }
+        return body_end;
+    }
+
+    eap_length = tvb_get_ntohs(tvb, offset + 2);
+    if (eap_length < 4 || eap_length > remaining) {
+        expert_add_info_format(pinfo, item, &ei_pn_io_block_length,
+            "SAM EAP length %u exceeds the available block data (%u)",
+            eap_length, remaining);
+        dissect_pn_undecoded(tvb, offset, pinfo, tree, remaining);
+        return body_end;
+    }
+
+    {
+        tvbuff_t *eap_tvb = tvb_new_subset_length(tvb, offset, eap_length);
+
+        if (eap_handle != NULL) {
+            const char *parent_info = wmem_strdup(pinfo->pool,
+                col_get_text(pinfo->cinfo, COL_INFO));
+            const char *parent_protocol = wmem_strdup(pinfo->pool,
+                col_get_text(pinfo->cinfo, COL_PROTOCOL));
+
+            call_dissector(eap_handle, eap_tvb, pinfo, tree);
+            col_set_str(pinfo->cinfo, COL_PROTOCOL, parent_protocol);
+
+            {
+                const char *eap_info = wmem_strdup(pinfo->pool,
+                    col_get_text(pinfo->cinfo, COL_INFO));
+
+                if (parent_info[0] != '\0' && eap_info[0] != '\0' &&
+                    strcmp(parent_info, eap_info) != 0 &&
+                    strncmp(eap_info, parent_info, strlen(parent_info)) != 0) {
+                    col_clear_fence(pinfo->cinfo, COL_INFO);
+                    col_add_fstr(pinfo->cinfo, COL_INFO, "%s, %s",
+                        parent_info, eap_info);
+                }
+            }
+        } else {
+            proto_tree_add_item(tree, hf_pn_io_eap_data, tvb, offset,
+                eap_length, ENC_NA);
+        }
+    }
+    offset += eap_length;
+
+    remaining = body_end - offset;
+    if (remaining > 0 && remaining <= 3) {
+        return dissect_pn_padding(tvb, offset, pinfo, tree, remaining);
+    }
+    if (remaining > 0) {
+        dissect_pn_undecoded(tvb, offset, pinfo, tree, remaining);
+    }
+
+    return body_end;
+}
+
+static int
+dissect_SAMRequest_block(tvbuff_t* tvb, int offset, packet_info* pinfo,
+    proto_tree* tree, proto_item* item, uint8_t* drep,
+    uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow, uint16_t u16BodyLength)
+{
+    return dissect_SAM_block(tvb, offset, pinfo, tree, item, drep,
+        u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength, false);
+}
+
+static int
+dissect_SAMResponse_block(tvbuff_t* tvb, int offset, packet_info* pinfo,
+    proto_tree* tree, proto_item* item, uint8_t* drep,
+    uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow, uint16_t u16BodyLength)
+{
+    return dissect_SAM_block(tvb, offset, pinfo, tree, item, drep,
+        u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength, true);
+}
+
+static int
+dissect_SCM_undecoded(tvbuff_t* tvb, int offset, int body_end,
+    packet_info* pinfo, proto_tree* tree)
+{
+    if (offset < body_end) {
+        dissect_pn_undecoded(tvb, offset, pinfo, tree, body_end - offset);
+    }
+    return body_end;
+}
+
+static int
+dissect_SCM_padding(tvbuff_t* tvb, int offset, int body_end,
+    packet_info* pinfo, proto_tree* tree)
+{
+    int padding_length = body_end - offset;
+
+    if (padding_length > 0 && padding_length <= 3) {
+        return dissect_pn_padding(tvb, offset, pinfo, tree, padding_length);
+    }
+    return dissect_SCM_undecoded(tvb, offset, body_end, pinfo, tree);
+}
+
+static int
+dissect_SCM_devid_domain(tvbuff_t* tvb, int offset, int body_end,
+    packet_info* pinfo, proto_tree* tree, uint8_t* drep)
+{
+    if (body_end - offset < 4) {
+        return dissect_SCM_undecoded(tvb, offset, body_end, pinfo, tree);
+    }
+    return dissect_dcerpc_uint32(tvb, offset, pinfo, tree, drep,
+        hf_pn_io_devid_domain, NULL);
+}
+
+static int
+dissect_SCM_certificate(tvbuff_t* tvb, int offset, int body_end,
+    packet_info* pinfo, proto_tree* tree)
+{
+    uint16_t certificate_length;
+
+    if (body_end - offset < 2) {
+        return dissect_SCM_undecoded(tvb, offset, body_end, pinfo, tree);
+    }
+
+    proto_tree_add_item_ret_uint16(tree, hf_pn_io_certificate_length, tvb,
+        offset, 2, ENC_BIG_ENDIAN, &certificate_length);
+    offset += 2;
+    if (certificate_length > body_end - offset) {
+        return dissect_SCM_undecoded(tvb, offset, body_end, pinfo, tree);
+    }
+
+    if (certificate_length > 0) {
+        asn1_ctx_t asn1_ctx;
+        tvbuff_t* certificate_tvb = tvb_new_subset_length(tvb, offset,
+            certificate_length);
+
+        asn1_ctx_init(&asn1_ctx, ASN1_ENC_BER, true, pinfo);
+        dissect_x509af_Certificate(false, certificate_tvb, 0, &asn1_ctx,
+            tree, hf_pn_io_certificate);
+    }
+    return offset + certificate_length;
+}
+
+static int
+dissect_SCM_ee_certification_path(tvbuff_t* tvb, int offset, int body_end,
+    packet_info* pinfo, proto_tree* tree, uint8_t* drep)
+{
+    uint16_t number_of_entries;
+
+    if (body_end - offset < 4) {
+        return dissect_SCM_undecoded(tvb, offset, body_end, pinfo, tree);
+    }
+    offset = dissect_pn_padding(tvb, offset, pinfo, tree, 2);
+    offset = dissect_dcerpc_uint16(tvb, offset, pinfo, tree, drep,
+        hf_pn_io_number_of_entries, &number_of_entries);
+
+    while (number_of_entries > 0) {
+        int next_offset;
+        int aligned_offset;
+
+        if (body_end - offset < 2) {
+            return dissect_SCM_undecoded(tvb, offset, body_end, pinfo, tree);
+        }
+        next_offset = dissect_SCM_certificate(tvb, offset, body_end, pinfo,
+            tree);
+        if (next_offset <= offset || next_offset == body_end) {
+            return next_offset;
+        }
+        number_of_entries--;
+        offset = next_offset;
+        aligned_offset = (offset + 3) & ~3;
+        if (aligned_offset > body_end) {
+            return dissect_SCM_undecoded(tvb, offset, body_end, pinfo, tree);
+        }
+        if (aligned_offset > offset) {
+            offset = dissect_pn_padding(tvb, offset, pinfo, tree,
+                aligned_offset - offset);
+        }
+    }
+    return offset;
+}
+
+static int
+dissect_SCM_security_configuration_parameters(tvbuff_t* tvb, int offset,
+    int body_end, packet_info* pinfo, proto_tree* tree)
+{
+    proto_item* configuration_item;
+    proto_tree* configuration_tree;
+
+    if (body_end - offset < 8) {
+        return dissect_SCM_undecoded(tvb, offset, body_end, pinfo, tree);
+    }
+
+    configuration_item = proto_tree_add_item(tree,
+        hf_pn_io_security_configuration_parameters, tvb, offset, 8,
+        ENC_BIG_ENDIAN);
+    configuration_tree = proto_item_add_subtree(configuration_item,
+        ett_pn_io_security_configuration_parameters);
+    proto_tree_add_item(configuration_tree,
+        hf_pn_io_scm_security_configuration_parameters_reserved, tvb,
+        offset, 8, ENC_BIG_ENDIAN);
+    proto_tree_add_item(configuration_tree,
+        hf_pn_io_scm_credential_validity_period_check, tvb, offset, 8,
+        ENC_BIG_ENDIAN);
+    proto_tree_add_item(configuration_tree,
+        hf_pn_io_scm_security_configuration_parameters_reserved1, tvb,
+        offset, 8, ENC_BIG_ENDIAN);
+    proto_tree_add_item(configuration_tree,
+        hf_pn_io_scm_sack_degradation_threshold_factor, tvb, offset, 8,
+        ENC_BIG_ENDIAN);
+    proto_tree_add_item(configuration_tree,
+        hf_pn_io_scm_security_configuration_parameters_reserved2, tvb,
+        offset, 8, ENC_BIG_ENDIAN);
+    return offset + 8;
+}
+
+static int
+dissect_SCM_security_capabilities(tvbuff_t* tvb, int offset, int body_end,
+    packet_info* pinfo, proto_tree* tree, uint8_t* drep)
+{
+    proto_item* features_item;
+    proto_tree* features_tree;
+    uint16_t number_of_entries;
+
+    if (body_end - offset < 4) {
+        return dissect_SCM_undecoded(tvb, offset, body_end, pinfo, tree);
+    }
+
+    features_item = proto_tree_add_item(tree, hf_pn_io_security_features,
+        tvb, offset, 2, ENC_BIG_ENDIAN);
+    features_tree = proto_item_add_subtree(features_item,
+        ett_pn_io_security_features);
+    proto_tree_add_item(features_tree,
+        hf_pn_io_scm_security_features_validity_period_checking, tvb,
+        offset, 2, ENC_BIG_ENDIAN);
+    proto_tree_add_item(features_tree, hf_pn_io_scm_security_features_reserved,
+        tvb, offset, 2, ENC_BIG_ENDIAN);
+    offset += 2;
+    offset = dissect_dcerpc_uint16(tvb, offset, pinfo, tree, drep,
+        hf_pn_io_number_of_entries, &number_of_entries);
+
+    while (number_of_entries > 0) {
+        proto_item* capability_item;
+        proto_tree* capability_tree;
+        uint16_t usage;
+        int algorithm_hf;
+
+        if (body_end - offset < 2) {
+            return dissect_SCM_undecoded(tvb, offset, body_end, pinfo, tree);
+        }
+        usage = tvb_get_ntohs(tvb, offset) & 0x00FF;
+        capability_item = proto_tree_add_item(tree, hf_pn_io_security_capability,
+            tvb, offset, 2, ENC_BIG_ENDIAN);
+        capability_tree = proto_item_add_subtree(capability_item,
+            ett_pn_io_security_capability);
+        proto_tree_add_item(capability_tree, hf_pn_io_security_capability_usage,
+            tvb, offset, 2, ENC_BIG_ENDIAN);
+        switch (usage) {
+        case 0x01:
+            algorithm_hf = hf_pn_io_security_capability_algorithm_symmetric_ao;
+            break;
+        case 0x02:
+            algorithm_hf = hf_pn_io_security_capability_algorithm_symmetric_ae;
+            break;
+        case 0x03:
+            algorithm_hf = hf_pn_io_security_capability_algorithm_key_derivation_function;
+            break;
+        case 0x04:
+            algorithm_hf = hf_pn_io_security_capability_algorithm_key_agreement_function;
+            break;
+        case 0x05:
+            algorithm_hf = hf_pn_io_security_capability_algorithm_digital_signature_function;
+            break;
+        default:
+            algorithm_hf = hf_pn_io_security_capability_algorithm_reserved;
+            break;
+        }
+        proto_tree_add_item(capability_tree, algorithm_hf, tvb, offset, 2,
+            ENC_BIG_ENDIAN);
+        offset += 2;
+        number_of_entries--;
+    }
+    return offset;
+}
+
+static int
+dissect_SCM_certification_request(tvbuff_t* tvb, int offset, int body_end,
+    packet_info* pinfo, proto_tree* tree)
+{
+    uint16_t request_length;
+
+    if (body_end - offset < 2) {
+        return dissect_SCM_undecoded(tvb, offset, body_end, pinfo, tree);
+    }
+    proto_tree_add_item_ret_uint16(tree, hf_pn_io_certification_request_length,
+        tvb, offset, 2, ENC_BIG_ENDIAN, &request_length);
+    offset += 2;
+    if (request_length > body_end - offset) {
+        return dissect_SCM_undecoded(tvb, offset, body_end, pinfo, tree);
+    }
+
+    {
+        proto_item* request_item = proto_tree_add_item(tree,
+            hf_pn_io_certification_request, tvb, offset, request_length,
+            ENC_NA);
+        if (request_length > 0 && pkcs10_handle != NULL) {
+            proto_tree* request_tree = proto_item_add_subtree(request_item,
+                ett_pn_io_certification_request);
+            tvbuff_t* request_tvb = tvb_new_subset_length(tvb, offset,
+                request_length);
+
+            call_dissector(pkcs10_handle, request_tvb, pinfo, request_tree);
+        }
+    }
+    return offset + request_length;
+}
+
+static int
+dissect_SCMRequest_block(tvbuff_t* tvb, int offset, packet_info* pinfo,
+    proto_tree* tree, proto_item* item, uint8_t* drep,
+    uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow, uint16_t u16BodyLength)
+{
+    int body_end = offset + u16BodyLength;
+    uint16_t operation;
+
+    if (u8BlockVersionHigh != 1 || u8BlockVersionLow != 0) {
+        expert_add_info_format(pinfo, item, &ei_pn_io_block_version,
+            "Block version %u.%u not implemented yet!", u8BlockVersionHigh,
+            u8BlockVersionLow);
+        return offset;
+    }
+    if (body_end - offset < 2) {
+        return dissect_SCM_undecoded(tvb, offset, body_end, pinfo, tree);
+    }
+
+    offset = dissect_dcerpc_uint16(tvb, offset, pinfo, tree, drep,
+        hf_pn_io_scm_operation, &operation);
+    switch (operation) {
+    case 0x0001:
+    case 0x0003:
+    case 0x000D:
+        break;
+    case 0x0004:
+    case 0x0005:
+    case 0x0009:
+    case 0x000B:
+        offset = dissect_SCM_devid_domain(tvb, offset, body_end, pinfo, tree,
+            drep);
+        break;
+    case 0x0006:
+        offset = dissect_SCM_devid_domain(tvb, offset, body_end, pinfo, tree,
+            drep);
+        if (offset < body_end) {
+            int request_info_length = body_end - offset;
+            proto_item* request_info_item = proto_tree_add_item(tree,
+                hf_pn_io_certification_request_information, tvb, offset,
+                request_info_length, ENC_NA);
+
+            if (pkcs10_cri_handle != NULL) {
+                proto_tree* request_info_tree = proto_item_add_subtree(
+                    request_info_item, ett_pn_io_certification_request_information);
+                tvbuff_t* request_info_tvb = tvb_new_subset_length(tvb, offset,
+                    request_info_length);
+
+                call_dissector(pkcs10_cri_handle, request_info_tvb, pinfo,
+                    request_info_tree);
+            }
+            offset = body_end;
+        }
+        break;
+    case 0x0008:
+        offset = dissect_SCM_devid_domain(tvb, offset, body_end, pinfo, tree,
+            drep);
+        if (offset < body_end) {
+            offset = dissect_SCM_ee_certification_path(tvb, offset, body_end,
+                pinfo, tree, drep);
+        }
+        break;
+    case 0x000A:
+        offset = dissect_SCM_devid_domain(tvb, offset, body_end, pinfo, tree,
+            drep);
+        if (offset < body_end) {
+            offset = dissect_SCM_certificate(tvb, offset, body_end, pinfo,
+                tree);
+        }
+        break;
+    case 0x000C:
+        offset = dissect_SCM_security_configuration_parameters(tvb, offset,
+            body_end, pinfo, tree);
+        break;
+    default:
+        return dissect_SCM_undecoded(tvb, offset, body_end, pinfo, tree);
+    }
+    return dissect_SCM_padding(tvb, offset, body_end, pinfo, tree);
+}
+
+static int
+dissect_SCMResponse_block(tvbuff_t* tvb, int offset, packet_info* pinfo,
+    proto_tree* tree, proto_item* item, uint8_t* drep,
+    uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow, uint16_t u16BodyLength)
+{
+    int body_end = offset + u16BodyLength;
+    uint16_t operation;
+
+    if (u8BlockVersionHigh != 1 || u8BlockVersionLow != 0) {
+        expert_add_info_format(pinfo, item, &ei_pn_io_block_version,
+            "Block version %u.%u not implemented yet!", u8BlockVersionHigh,
+            u8BlockVersionLow);
+        return offset;
+    }
+    if (body_end - offset < 2) {
+        return dissect_SCM_undecoded(tvb, offset, body_end, pinfo, tree);
+    }
+
+    offset = dissect_dcerpc_uint16(tvb, offset, pinfo, tree, drep,
+        hf_pn_io_scm_operation, &operation);
+    switch (operation) {
+    case 0x0001:
+        offset = dissect_SCM_security_capabilities(tvb, offset, body_end,
+            pinfo, tree, drep);
+        break;
+    case 0x0003:
+        offset = dissect_SCM_security_configuration_parameters(tvb, offset,
+            body_end, pinfo, tree);
+        break;
+    case 0x0004:
+        offset = dissect_SCM_ee_certification_path(tvb, offset, body_end,
+            pinfo, tree, drep);
+        break;
+    case 0x0005:
+        offset = dissect_SCM_certificate(tvb, offset, body_end, pinfo, tree);
+        break;
+    case 0x0006:
+        offset = dissect_SCM_certification_request(tvb, offset, body_end,
+            pinfo, tree);
+        break;
+    case 0x0008:
+    case 0x0009:
+    case 0x000A:
+    case 0x000B:
+    case 0x000C:
+    case 0x000D:
+        break;
+    default:
+        return dissect_SCM_undecoded(tvb, offset, body_end, pinfo, tree);
+    }
+    return dissect_SCM_padding(tvb, offset, body_end, pinfo, tree);
+}
+
 /* dissect the ReadAuditableEventsRsp block */
 static int
 dissect_ReadAuditableEventsRsp_block(tvbuff_t* tvb, int offset,
-    packet_info* pinfo, proto_tree* tree, proto_item* item _U_, uint8_t* drep, uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow)
+    packet_info* pinfo, proto_tree* tree, proto_item* item _U_, uint8_t* drep _U_, uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow)
 {
     uint16_t u16NumberOfEntries;
+
+    proto_item* sub_item;
+    proto_tree* sub_tree;
 
     if (u8BlockVersionHigh != 1 || u8BlockVersionLow != 0) {
         expert_add_info_format(pinfo, item, &ei_pn_io_block_version,
@@ -8941,12 +10027,33 @@ dissect_ReadAuditableEventsRsp_block(tvbuff_t* tvb, int offset,
     }
 
     /* NumberOfEntries */
-    offset = dissect_dcerpc_uint16(tvb, offset, pinfo, tree, drep, hf_pn_io_number_of_entries, &u16NumberOfEntries);
+    u16NumberOfEntries = tvb_get_uint16(tvb, offset, ENC_BIG_ENDIAN);
+    sub_item = proto_tree_add_item(tree, hf_pn_io_number_of_entries, tvb, offset, 2, ENC_BIG_ENDIAN);
+    offset += 2;
 
-    /* Syslog entries - dissect as undecoded for now */
-    while (u16NumberOfEntries-- && tvb_captured_length_remaining(tvb, offset) > 0) {
-        offset = dissect_pn_undecoded(tvb, offset, pinfo, tree, tvb_captured_length_remaining(tvb, offset));
+    col_set_fence(pinfo->cinfo, COL_INFO);
+
+    if (u16NumberOfEntries != 0)
+    {
+        sub_tree = proto_item_add_subtree(sub_item, ett_pn_io_api);
+
+        while (u16NumberOfEntries--)
+        {
+            // Get syslog Data length
+            uint16_t syslog_data_length = tvb_get_uint16(tvb, offset, ENC_BIG_ENDIAN);
+
+            offset += 2; // move to the start of the syslog message
+            tvbuff_t* syslog_tvb = tvb_new_subset_length(tvb, offset, syslog_data_length);
+
+            /* Syslog */
+            call_dissector(find_dissector("syslog"), syslog_tvb, pinfo, sub_tree);
+            offset += syslog_data_length;
+            /* Padding */
+            offset = dissect_pn_align4(tvb, offset, pinfo, sub_tree);
+        };
     }
+
+    col_clear_fence(pinfo->cinfo, COL_INFO);
 
     return offset;
 }
@@ -10161,7 +11268,9 @@ dissect_FiberOpticManufacturerSpecific_block(tvbuff_t *tvb, int offset,
     offset = dissect_dcerpc_uint16(tvb, offset, pinfo, tree, drep,
                     hf_pn_io_vendor_block_type, &u16VendorBlockType);
     /* Data */
-    offset = dissect_pn_user_data(tvb, offset, pinfo, tree, u16BodyLength-4, "Data");
+    if (u16BodyLength >= 4) {
+        offset = dissect_pn_user_data(tvb, offset, pinfo, tree, u16BodyLength-4, "Data");
+    }
 
     return offset;
 }
@@ -12028,7 +13137,7 @@ dissect_PDIRFrameData_block(tvbuff_t *tvb, int offset,
     uint8_t     u8NumberOfTxPortGroups;
     uint8_t     u8TxPortGroupArray;
     uint16_t    u16TxPortGroupArraySize;
-    uint16_t    u16EndOffset;
+    int         u16EndOffset;
     uint16_t    n = 0;
     proto_item *sub_item;
     proto_tree *sub_tree;
@@ -12112,7 +13221,7 @@ dissect_PDIRFrameData_block(tvbuff_t *tvb, int offset,
         }
 
         /* TxPortArray */
-        u16TxPortGroupArraySize =  (u8NumberOfTxPortGroups + 7 / 8);
+        u16TxPortGroupArraySize =  ((u8NumberOfTxPortGroups + 7) / 8);
         sub_item = proto_tree_add_item(ir_frame_data_tree, hf_pn_io_TxPortGroupProperties,
                              tvb, offset, u16TxPortGroupArraySize, ENC_BIG_ENDIAN);
         sub_tree = proto_item_add_subtree(sub_item, ett_pn_io_GroupProperties);
@@ -12459,21 +13568,13 @@ dissect_IOCRProperties(tvbuff_t *tvb, int offset,
     sub_item = proto_tree_add_item(tree, hf_pn_io_iocr_properties, tvb, offset, 4, ENC_BIG_ENDIAN);
     sub_tree = proto_item_add_subtree(sub_item, ett_pn_io_iocr_properties);
     dissect_dcerpc_uint32(tvb, offset, pinfo, sub_tree, drep,
-                    hf_pn_io_iocr_properties_full_subframe_structure, &u32IOCRProperties);
+        hf_pn_io_iocr_properties_reserved_3, &u32IOCRProperties);
     dissect_dcerpc_uint32(tvb, offset, pinfo, sub_tree, drep,
-                    hf_pn_io_iocr_properties_distributed_subframe_watchdog, &u32IOCRProperties);
+        hf_pn_io_iocr_properties_reserved_2, &u32IOCRProperties);
     dissect_dcerpc_uint32(tvb, offset, pinfo, sub_tree, drep,
-                    hf_pn_io_iocr_properties_fast_forwarding_mac_adr, &u32IOCRProperties);
-    dissect_dcerpc_uint32(tvb, offset, pinfo, sub_tree, drep,
-                    hf_pn_io_iocr_properties_reserved_3, &u32IOCRProperties);
-    dissect_dcerpc_uint32(tvb, offset, pinfo, sub_tree, drep,
-                    hf_pn_io_iocr_properties_reserved_2, &u32IOCRProperties);
-    dissect_dcerpc_uint32(tvb, offset, pinfo, sub_tree, drep,
-                    hf_pn_io_iocr_properties_media_redundancy, &u32IOCRProperties);
-    dissect_dcerpc_uint32(tvb, offset, pinfo, sub_tree, drep,
-                    hf_pn_io_iocr_properties_reserved_1, &u32IOCRProperties);
+        hf_pn_io_iocr_properties_reserved_1, &u32IOCRProperties);
     offset = dissect_dcerpc_uint32(tvb, offset, pinfo, sub_tree, drep,
-                    hf_pn_io_iocr_properties_rtclass, &u32IOCRProperties);
+        hf_pn_io_iocr_properties_rtclass, &u32IOCRProperties);
 
     return offset;
 }
@@ -13049,7 +14150,6 @@ dissect_PE_ServiceRequest_block(tvbuff_t* tvb, int offset,
         uint16_t u16MeasurementID;
         uint16_t u16ObjectNumber;
         uint32_t value32;
-        uint64_t value64;
 
         pedata_item = proto_tree_add_item(tree, hf_pn_io_pe_service_datarequest, tvb, offset, u16BodyLength, ENC_NA);
         pedata_tree = proto_item_add_subtree(pedata_item, ett_pn_io_pe_service_datarequest);
@@ -13117,11 +14217,8 @@ dissect_PE_ServiceRequest_block(tvbuff_t* tvb, int offset,
                 offset = dissect_dcerpc_uint16(tvb, offset, pinfo, measurement_tree, drep,
                     hf_pn_io_pe_measurement_id, &u16MeasurementID);
                 if (byte_length == 8) {
-                    dcerpc_info di; /* fake dcerpc_info struct */
-                    dcerpc_call_value dcv; /* fake dcerpc_call_value struct */
-                    di.call_data = &dcv;
-                    offset = dissect_dcerpc_uint64(tvb, offset, pinfo, measurement_tree, &di, drep,
-                        hf_pn_io_pe_measurement_value_float64, &value64);
+                    proto_tree_add_item(measurement_tree, hf_pn_io_pe_measurement_value_float64, tvb, offset, 8, DREP_ENC_INTEGER(drep));
+                    offset += 8;
                 } else if ((u16MeasurementID >= 220) && (u16MeasurementID <= 229)) {
                     offset = dissect_dcerpc_uint32(tvb, offset, pinfo, measurement_tree, drep,
                         hf_pn_io_pe_measurement_value_uint32, &value32);
@@ -13256,7 +14353,6 @@ dissect_PE_ServiceResponse_block(tvbuff_t* tvb, int offset,
         uint8_t value8;
         uint16_t value16;
         uint32_t value32;
-        uint64_t value64;
 
         pedata_item = proto_tree_add_item(tree, hf_pn_io_pe_service_dataresponse, tvb, offset, u16BodyLength, ENC_NA);
         pedata_tree = proto_item_add_subtree(pedata_item, ett_pn_io_pe_service_dataresponse);
@@ -13478,11 +14574,8 @@ dissect_PE_ServiceResponse_block(tvbuff_t* tvb, int offset,
                     }
 
                     if ((u16MeasurementID >= 210) && (u16MeasurementID <= 219)) {
-                        dcerpc_info di; /* fake dcerpc_info struct */
-                        dcerpc_call_value dcv; /* fake dcerpc_call_value struct */
-                        di.call_data = &dcv;
-                        offset = dissect_dcerpc_uint64(tvb, offset, pinfo, measurement_tree, &di, drep,
-                            hf_pn_io_pe_measurement_value_float64, &value64);
+                        proto_tree_add_item(measurement_tree, hf_pn_io_pe_measurement_value_float64, tvb, offset, 8, DREP_ENC_INTEGER(drep));
+                        offset += 8;
                         u16StructureLength -= 8;
                     } else if ((u16MeasurementID >= 220) && (u16MeasurementID <= 229)) {
                         offset = dissect_dcerpc_uint32(tvb, offset, pinfo, measurement_tree, drep,
@@ -13925,7 +15018,7 @@ dissect_ARBlockReq_block(tvbuff_t *tvb, int offset,
     if (have_aruuid) {
         par = pnio_ar_find_by_aruuid(pinfo, &aruuid);
         if (par == NULL) {
-            par = pnio_ar_new(&aruuid);
+            par = pnio_ar_new(pinfo, &aruuid);
             memcpy( (void *) (&par->controllermac), mac, sizeof(par->controllermac));
             par->arType = u16ARType; /* store AR-type for filter generation */
             /*strncpy( (char *) (&par->controllername), pStationName, sizeof(par->controllername));*/
@@ -13985,7 +15078,7 @@ dissect_ARBlockRes_block(tvbuff_t *tvb, int offset,
 
     /* The value NIL indicates the usage of the implicit AR*/
     par = pnio_ar_find_by_aruuid(pinfo, &uuid);
-    if (par != NULL) {
+    if (par != NULL && !PINFO_FD_VISITED(pinfo)) {
         memcpy( (void *) (&par->devicemac), mac, sizeof(par->controllermac));
     }
     *ar = par;
@@ -14036,9 +15129,7 @@ dissect_IOCRBlockReq_block(tvbuff_t *tvb, int offset,
     conversation_t    *conversation_time_aware;
     stationInfo       *station_info = NULL;
     iocsObject        *iocs_object;
-    iocsObject        *cmp_iocs_object;
     ioDataObject      *io_data_object;
-    ioDataObject      *cmp_io_data_object;
     wmem_list_frame_t *frame;
     wmem_list_t       *iocs_list;
 
@@ -14143,11 +15234,11 @@ dissect_IOCRBlockReq_block(tvbuff_t *tvb, int offset,
                 }
             }
 
-            station_info = (stationInfo*)conversation_get_proto_data(conversation, current_aruuid);
+            station_info = pn_find_station_info(conversation, current_aruuid);
             if (station_info == NULL) {
                 station_info = wmem_new0(wmem_file_scope(), stationInfo);
                 init_pnio_rtc1_station(station_info);
-                conversation_add_proto_data(conversation, current_aruuid, station_info);
+                pn_add_station_info(conversation, current_aruuid, station_info);
             }
             u16NumberOfIODataObjectsInCR += u16NumberOfIODataObjectsInAPI;
 
@@ -14176,37 +15267,32 @@ dissect_IOCRBlockReq_block(tvbuff_t *tvb, int offset,
             proto_item_set_len(sub_item, offset - u32SubStart);
 
             if (!PINFO_FD_VISITED(pinfo) && station_info != NULL) {
-                io_data_object = wmem_new0(wmem_file_scope(), ioDataObject);
-                io_data_object->slotNr = u16SlotNr;
-                io_data_object->subSlotNr = u16SubslotNr;
-                io_data_object->frameOffset = u16IODataObjectFrameOffset;
-                /* initial - Will be added later with Write Request */
-                io_data_object->f_dest_adr = 0;
-                io_data_object->f_par_crc1 = 0;
-                io_data_object->f_src_adr = 0;
-                io_data_object->f_crc_seed = false;
-                io_data_object->f_crc_len = 0;
-                /* Reset as a PNIO Connect Request of a known module appears */
-                io_data_object->last_sb_cb = 0;
-                io_data_object->lastToggleBit = 0;
-
                 if (u16IOCRType == PN_INPUT_CR) {
                     iocs_list = station_info->ioobject_data_in;
+                    frame = pn_obj_index_find(&station_info->slot_io_in, iocs_list, false, true,
+                        ((uint32_t)u16SlotNr << 16) | u16SubslotNr);
                 }
                 else {
                     iocs_list = station_info->ioobject_data_out;
-                }
-
-                for (frame = wmem_list_head(iocs_list); frame != NULL; frame = wmem_list_frame_next(frame)) {
-                    cmp_io_data_object = (ioDataObject*)wmem_list_frame_data(frame);
-                    if (cmp_io_data_object->slotNr == u16SlotNr && cmp_io_data_object->subSlotNr == u16SubslotNr) {
-                        /* Found identical existing object */
-                        break;
-                    }
+                    frame = pn_obj_index_find(&station_info->slot_io_out, iocs_list, false, true,
+                        ((uint32_t)u16SlotNr << 16) | u16SubslotNr);
                 }
 
                 if (frame == NULL) {
                     /* new io_object data incoming */
+                    io_data_object = wmem_new0(wmem_file_scope(), ioDataObject);
+                    io_data_object->slotNr = u16SlotNr;
+                    io_data_object->subSlotNr = u16SubslotNr;
+                    io_data_object->frameOffset = u16IODataObjectFrameOffset;
+                    /* initial - Will be added later with Write Request */
+                    io_data_object->f_dest_adr = 0;
+                    io_data_object->f_par_crc1 = 0;
+                    io_data_object->f_src_adr = 0;
+                    io_data_object->f_crc_seed = false;
+                    io_data_object->f_crc_len = 0;
+                    /* Reset as a PNIO Connect Request of a known module appears */
+                    io_data_object->last_sb_cb = 0;
+                    io_data_object->lastToggleBit = 0;
                     wmem_list_append(iocs_list, io_data_object);
                 }
             }
@@ -14246,17 +15332,13 @@ dissect_IOCRBlockReq_block(tvbuff_t *tvb, int offset,
                 if (station_info != NULL) {
                     if (u16IOCRType == PN_INPUT_CR) {
                         iocs_list = station_info->iocs_data_in;
+                        frame = pn_obj_index_find(&station_info->slot_iocs_in, iocs_list, true, true,
+                            ((uint32_t)u16SlotNr << 16) | u16SubslotNr);
                     }
                     else {
                         iocs_list = station_info->iocs_data_out;
-                    }
-
-                    for (frame = wmem_list_head(iocs_list); frame != NULL; frame = wmem_list_frame_next(frame)) {
-                        cmp_iocs_object = (iocsObject*)wmem_list_frame_data(frame);
-                        if (cmp_iocs_object->slotNr == u16SlotNr && cmp_iocs_object->subSlotNr == u16SubslotNr) {
-                            /* Found identical existing object */
-                            break;
-                        }
+                        frame = pn_obj_index_find(&station_info->slot_iocs_out, iocs_list, true, true,
+                            ((uint32_t)u16SlotNr << 16) | u16SubslotNr);
                     }
 
                     if (frame == NULL) {
@@ -14293,10 +15375,8 @@ dissect_IOCRBlockReq_block(tvbuff_t *tvb, int offset,
     if (ar != NULL) {
         switch (u16IOCRType) {
         case(1): /* Input CR */
-            if (ar->inputframeid != 0 && ar->inputframeid != u16FrameID) {
-                expert_add_info_format(pinfo, item, &ei_pn_io_frame_id, "IOCRBlockReq: input frameID changed from %u to %u!", ar->inputframeid, u16FrameID);
-            }
-            ar->inputframeid = u16FrameID;
+            pn_io_ar_update(pinfo, item, &ei_pn_io_frame_id, PN_AR_SITE_REQ_INFRAME,
+                "IOCRBlockReq: input frameID", &ar->inputframeid, 0, u16FrameID);
             break;
         case(2): /* Output CR */
 #if 0
@@ -14376,10 +15456,8 @@ dissect_AlarmCRBlockReq_block(tvbuff_t *tvb, int offset,
         u16AlarmCRTagHeaderHigh, u16AlarmCRTagHeaderLow);
 
     if (ar != NULL) {
-        if (ar->controlleralarmref != 0xffff && ar->controlleralarmref != u16LocalAlarmReference) {
-            expert_add_info_format(pinfo, item, &ei_pn_io_localalarmref, "AlarmCRBlockReq: local alarm ref changed from %u to %u!", ar->controlleralarmref, u16LocalAlarmReference);
-        }
-        ar->controlleralarmref = u16LocalAlarmReference;
+        pn_io_ar_update(pinfo, item, &ei_pn_io_localalarmref, PN_AR_SITE_REQ_ALARMREF,
+            "AlarmCRBlockReq: local alarm ref", &ar->controlleralarmref, 0xffff, u16LocalAlarmReference);
     } else {
         expert_add_info_format(pinfo, item, &ei_pn_io_ar_info_not_found, "AlarmCRBlockReq: no corresponding AR found!");
     }
@@ -14417,10 +15495,8 @@ dissect_AlarmCRBlockRes_block(tvbuff_t *tvb, int offset,
         u16LocalAlarmReference, u16MaxAlarmDataLength);
 
     if (ar != NULL) {
-        if (ar->devicealarmref != 0xffff && ar->devicealarmref != u16LocalAlarmReference) {
-            expert_add_info_format(pinfo, item, &ei_pn_io_localalarmref, "AlarmCRBlockRes: local alarm ref changed from %u to %u!", ar->devicealarmref, u16LocalAlarmReference);
-        }
-        ar->devicealarmref = u16LocalAlarmReference;
+        pn_io_ar_update(pinfo, item, &ei_pn_io_localalarmref, PN_AR_SITE_RES_ALARMREF,
+            "AlarmCRBlockRes: local alarm ref", &ar->devicealarmref, 0xffff, u16LocalAlarmReference);
     } else {
         expert_add_info_format(pinfo, item, &ei_pn_io_ar_info_not_found, "AlarmCRBlockRes: no corresponding AR found!");
     }
@@ -14487,16 +15563,12 @@ dissect_IOCRBlockRes_block(tvbuff_t *tvb, int offset,
     if (ar != NULL) {
         switch (u16IOCRType) {
         case(1): /* Input CR */
-            if (ar->inputframeid != 0 && ar->inputframeid != u16FrameID) {
-                expert_add_info_format(pinfo, item, &ei_pn_io_frame_id, "IOCRBlockRes: input frameID changed from %u to %u!", ar->inputframeid, u16FrameID);
-            }
-            ar->inputframeid = u16FrameID;
+            pn_io_ar_update(pinfo, item, &ei_pn_io_frame_id, PN_AR_SITE_RES_INFRAME,
+                "IOCRBlockRes: input frameID", &ar->inputframeid, 0, u16FrameID);
             break;
         case(2): /* Output CR */
-            if (ar->outputframeid != 0 && ar->outputframeid != u16FrameID) {
-                expert_add_info_format(pinfo, item, &ei_pn_io_frame_id, "IOCRBlockRes: output frameID changed from %u to %u!", ar->outputframeid, u16FrameID);
-            }
-            ar->outputframeid = u16FrameID;
+            pn_io_ar_update(pinfo, item, &ei_pn_io_frame_id, PN_AR_SITE_RES_OUTFRAME,
+                "IOCRBlockRes: output frameID", &ar->outputframeid, 0, u16FrameID);
             break;
         default:
             expert_add_info_format(pinfo, item, &ei_pn_io_iocr_type, "IOCRBlockRes: IOCRType %u undecoded!", u16IOCRType);
@@ -14809,14 +15881,15 @@ dissect_RSInfoBlock_block(tvbuff_t *tvb, int offset,
     return offset;
 }
 
-/* dissect ARAlgorithmInfoBlock */
 static int
 dissect_ARAlgorithmInfoBlock_block(tvbuff_t* tvb, int offset,
     packet_info* pinfo, proto_tree* tree, proto_item* item, uint8_t* drep,
-    uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow, uint16_t u16BodyLength _U_)
+    uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow, uint16_t u16BodyLength)
 {
+    int          body_end = offset + u16BodyLength;
     uint16_t     u16SecurityCapabilityUsage;
     uint16_t     u16SecurityCapabilityAlgorithm;
+    int          algorithm_hf;
 
     proto_item*     rtc_item;
     proto_tree*     rtc_tree;
@@ -14833,116 +15906,117 @@ dissect_ARAlgorithmInfoBlock_block(tvbuff_t* tvb, int offset,
     proto_item*     agreement_item;
     proto_tree*     agreement_tree;
 
-    proto_item*     signature_item;
-    proto_tree*     signature_tree;
-
     if (u8BlockVersionHigh != 1 || u8BlockVersionLow != 0) {
         expert_add_info_format(pinfo, item, &ei_pn_io_block_version,
             "Block version %u.%u not implemented yet!", u8BlockVersionHigh, u8BlockVersionLow);
         return offset;
     }
+    if (u16BodyLength < 14) {
+        expert_add_info_format(pinfo, item, &ei_pn_io_block_length,
+            "ARAlgorithmInfoBlock body length %u is shorter than 14",
+            u16BodyLength);
+        return dissect_SCM_undecoded(tvb, offset, body_end, pinfo, tree);
+    }
 
-    /* Padding */
-    offset = dissect_pn_padding(tvb, offset, pinfo, tree, 1);
-
-    /* Padding */
-    offset = dissect_pn_padding(tvb, offset, pinfo, tree, 1);
+    proto_tree_add_item(tree, hf_pn_io_ar_algorithm_info_reserved, tvb,
+        offset, 2, ENC_NA);
+    offset += 2;
 
     /* RTCAlgorithm */
     rtc_item = proto_tree_add_item(tree, hf_pn_io_rtc_algorithm, tvb, offset, 2, ENC_BIG_ENDIAN);
     rtc_tree = proto_item_add_subtree(rtc_item, ett_pn_io_rtc_algorithm);
 
     dissect_dcerpc_uint16(tvb, offset, pinfo, rtc_tree, drep, hf_pn_io_security_capability_usage, &u16SecurityCapabilityUsage);
-    u16SecurityCapabilityUsage &= 0xF;
+    u16SecurityCapabilityUsage &= 0xFF;
+    algorithm_hf = u16SecurityCapabilityUsage == 0x01
+        ? hf_pn_io_security_capability_algorithm_symmetric_ao
+        : u16SecurityCapabilityUsage == 0x02
+            ? hf_pn_io_security_capability_algorithm_symmetric_ae
+            : hf_pn_io_security_capability_algorithm_reserved;
 
-    offset = dissect_dcerpc_uint16(tvb, offset, pinfo, rtc_tree, drep, hf_pn_io_security_capability_algorithm_symmetric_ao, &u16SecurityCapabilityAlgorithm);
-    u16SecurityCapabilityAlgorithm >>= 8;
+    offset = dissect_dcerpc_uint16(tvb, offset, pinfo, rtc_tree, drep, algorithm_hf, &u16SecurityCapabilityAlgorithm);
 
     /* RTAAlgorithm */
     rta_item = proto_tree_add_item(tree, hf_pn_io_rta_algorithm, tvb, offset, 2, ENC_BIG_ENDIAN);
     rta_tree = proto_item_add_subtree(rta_item, ett_pn_io_rta_algorithm);
 
     dissect_dcerpc_uint16(tvb, offset, pinfo, rta_tree, drep, hf_pn_io_security_capability_usage, &u16SecurityCapabilityUsage);
-    u16SecurityCapabilityUsage &= 0xF;
+    u16SecurityCapabilityUsage &= 0xFF;
+    algorithm_hf = u16SecurityCapabilityUsage == 0x01
+        ? hf_pn_io_security_capability_algorithm_symmetric_ao
+        : u16SecurityCapabilityUsage == 0x02
+            ? hf_pn_io_security_capability_algorithm_symmetric_ae
+            : hf_pn_io_security_capability_algorithm_reserved;
 
-    offset = dissect_dcerpc_uint16(tvb, offset, pinfo, rta_tree, drep, hf_pn_io_security_capability_algorithm_symmetric_ao, &u16SecurityCapabilityAlgorithm);
-    u16SecurityCapabilityAlgorithm >>= 8;
+    offset = dissect_dcerpc_uint16(tvb, offset, pinfo, rta_tree, drep, algorithm_hf, &u16SecurityCapabilityAlgorithm);
 
     /* RPCAlgorithm */
     rpc_item = proto_tree_add_item(tree, hf_pn_io_rpc_algorithm, tvb, offset, 2, ENC_BIG_ENDIAN);
     rpc_tree = proto_item_add_subtree(rpc_item, ett_pn_io_rpc_algorithm);
 
     dissect_dcerpc_uint16(tvb, offset, pinfo, rpc_tree, drep, hf_pn_io_security_capability_usage, &u16SecurityCapabilityUsage);
-    u16SecurityCapabilityUsage &= 0xF;
+    u16SecurityCapabilityUsage &= 0xFF;
+    algorithm_hf = u16SecurityCapabilityUsage == 0x01
+        ? hf_pn_io_security_capability_algorithm_symmetric_ao
+        : u16SecurityCapabilityUsage == 0x02
+            ? hf_pn_io_security_capability_algorithm_symmetric_ae
+            : hf_pn_io_security_capability_algorithm_reserved;
 
-    offset = dissect_dcerpc_uint16(tvb, offset, pinfo, rpc_tree, drep, hf_pn_io_security_capability_algorithm_symmetric_ao, &u16SecurityCapabilityAlgorithm);
-    u16SecurityCapabilityAlgorithm >>= 8;
+    offset = dissect_dcerpc_uint16(tvb, offset, pinfo, rpc_tree, drep, algorithm_hf, &u16SecurityCapabilityAlgorithm);
 
     /* DerivationAlgorithm */
     derivation_item = proto_tree_add_item(tree, hf_pn_io_derivation_algorithm, tvb, offset, 2, ENC_BIG_ENDIAN);
     derivation_tree = proto_item_add_subtree(derivation_item, ett_pn_io_derivation_algorithm);
 
     dissect_dcerpc_uint16(tvb, offset, pinfo, derivation_tree, drep, hf_pn_io_security_capability_usage, &u16SecurityCapabilityUsage);
-    u16SecurityCapabilityUsage &= 0xF;
 
     offset = dissect_dcerpc_uint16(tvb, offset, pinfo, derivation_tree, drep, hf_pn_io_security_capability_algorithm_key_derivation_function, &u16SecurityCapabilityAlgorithm);
-    u16SecurityCapabilityAlgorithm >>= 8;
 
     /* AgreementAlgorithm */
     agreement_item = proto_tree_add_item(tree, hf_pn_io_agreement_algorithm, tvb, offset, 2, ENC_BIG_ENDIAN);
     agreement_tree = proto_item_add_subtree(agreement_item, ett_pn_io_agreement_algorithm);
 
     dissect_dcerpc_uint16(tvb, offset, pinfo, agreement_tree, drep, hf_pn_io_security_capability_usage, &u16SecurityCapabilityUsage);
-    u16SecurityCapabilityUsage &= 0xF;
 
     offset = dissect_dcerpc_uint16(tvb, offset, pinfo, agreement_tree, drep, hf_pn_io_security_capability_algorithm_key_agreement_function, &u16SecurityCapabilityAlgorithm);
-    u16SecurityCapabilityAlgorithm >>= 8;
 
-    /* SignatureAlgorithm */
-    signature_item = proto_tree_add_item(tree, hf_pn_io_signature_algorithm, tvb, offset, 2, ENC_BIG_ENDIAN);
-    signature_tree = proto_item_add_subtree(signature_item, ett_pn_io_signature_algorithm);
+    proto_tree_add_item(tree, hf_pn_io_ar_algorithm_info_reserved, tvb,
+        offset, 2, ENC_NA);
+    offset += 2;
 
-    dissect_dcerpc_uint16(tvb, offset, pinfo, signature_tree, drep, hf_pn_io_security_capability_usage, &u16SecurityCapabilityUsage);
-    u16SecurityCapabilityUsage &= 0xF;
-
-    offset = dissect_dcerpc_uint16(tvb, offset, pinfo, signature_tree, drep, hf_pn_io_security_capability_algorithm_digital_signature_function, &u16SecurityCapabilityAlgorithm);
-    u16SecurityCapabilityAlgorithm >>= 8;
-
-    return offset;
+    return dissect_SCM_padding(tvb, offset, body_end, pinfo, tree);
 
 }
 
-/* dissect ExpectedCredentialTypeBlock (0x06E3) */
 static int
 dissect_ExpectedCredentialTypeBlock_block(tvbuff_t *tvb, int offset,
-    packet_info *pinfo, proto_tree *tree, proto_item *item, uint8_t *drep _U_,
+    packet_info *pinfo, proto_tree *tree, proto_item *item, uint8_t *drep,
     uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow, uint16_t u16BodyLength)
 {
-    uint8_t u8ExpectedCredentialType;
-    int     body_end = offset + u16BodyLength;
+    int body_end = offset + u16BodyLength;
+    uint32_t u32ExpectedCredentialType;
 
-    if (u8BlockVersionHigh != 1 || u8BlockVersionLow != 0) {
+    if (u8BlockVersionHigh != 2 || u8BlockVersionLow != 0) {
         expert_add_info_format(pinfo, item, &ei_pn_io_block_version,
             "Block version %u.%u not implemented yet!", u8BlockVersionHigh, u8BlockVersionLow);
         return offset;
     }
-
-    /* Reserved */
-    offset = dissect_pn_padding(tvb, offset, pinfo, tree, 1);
-
-    /* Reserved */
-    offset = dissect_pn_padding(tvb, offset, pinfo, tree, 1);
-
-    /* ExpectedCredentialType */
-    offset = dissect_dcerpc_uint8(tvb, offset, pinfo, tree, drep,
-        hf_pn_io_expected_credential_type, &u8ExpectedCredentialType);
-
-    /* Trailing padding (if any) */
-    if (offset < body_end) {
-        offset = dissect_pn_padding(tvb, offset, pinfo, tree, body_end - offset);
+    if (u16BodyLength < 6) {
+        expert_add_info_format(pinfo, item, &ei_pn_io_block_length,
+            "ExpectedCredentialTypeBlock body length %u is shorter than 6",
+            u16BodyLength);
+        return dissect_SCM_undecoded(tvb, offset, body_end, pinfo, tree);
     }
 
-    return offset;
+    proto_tree_add_item(tree, hf_pn_io_expected_credential_type_reserved, tvb,
+        offset, 2, ENC_NA);
+    offset += 2;
+
+    /* ExpectedCredentialType */
+    offset = dissect_dcerpc_uint32(tvb, offset, pinfo, tree, drep,
+        hf_pn_io_expected_credential_type, &u32ExpectedCredentialType);
+
+    return dissect_SCM_padding(tvb, offset, body_end, pinfo, tree);
 }
 
 /* dissect ARMetadataBlock (0x06E4) */
@@ -14955,10 +16029,16 @@ dissect_ARMetadataBlock_block(tvbuff_t *tvb, int offset,
     uint16_t u16ARType;
     int      body_end = offset + u16BodyLength;
 
-    if (u8BlockVersionHigh != 1 || u8BlockVersionLow != 0) {
+    if (u8BlockVersionHigh != 2 || u8BlockVersionLow != 0) {
         expert_add_info_format(pinfo, item, &ei_pn_io_block_version,
             "Block version %u.%u not implemented yet!", u8BlockVersionHigh, u8BlockVersionLow);
         return offset;
+    }
+    if (u16BodyLength < 22) {
+        expert_add_info_format(pinfo, item, &ei_pn_io_block_length,
+            "ARMetadataBlock body length %u is shorter than 22",
+            u16BodyLength);
+        return dissect_SCM_undecoded(tvb, offset, body_end, pinfo, tree);
     }
 
     /* ARType */
@@ -14972,12 +16052,7 @@ dissect_ARMetadataBlock_block(tvbuff_t *tvb, int offset,
     /* ARProperties */
     offset = dissect_ARProperties(tvb, offset, pinfo, tree, item, drep);
 
-    /* Trailing padding (if any) */
-    if (offset < body_end) {
-        offset = dissect_pn_padding(tvb, offset, pinfo, tree, body_end - offset);
-    }
-
-    return offset;
+    return dissect_SCM_padding(tvb, offset, body_end, pinfo, tree);
 }
 
 /* dissect the PDIRSubframeData block  0x022a */
@@ -15122,7 +16197,7 @@ dissect_DataDescription(tvbuff_t *tvb, int offset,
             current_aruuid = current_aruuid_frame->aruuid.data1;
         }
 
-        station_info = (stationInfo*)conversation_get_proto_data(conversation, current_aruuid);
+        station_info = pn_find_station_info(conversation, current_aruuid);
 
         if (station_info != NULL) {
             pn_find_dcp_station_info(station_info, conversation);
@@ -15238,7 +16313,7 @@ resolve_pa_profile_submodule_name(ioDataObject *io_data_object)
 
         case PA_PROFILE_BLOCK_TB:
             parent_class_name = try_val_to_str(parent_class, pn_io_pa_profile_transducer_block_parent_class_vals);
-            if (parent_class_name != NULL)
+            if (parent_class_name != NULL && parent_class < array_length(pn_io_pa_profile_transducer_block_class_vals))
             {
                 class_name = try_val_to_str(class, pn_io_pa_profile_transducer_block_class_vals[parent_class]);
                 (void)snprintf(io_data_object->moduleNameStr, MAX_NAMELENGTH, "%s - %s (%s)", block_object_name, parent_class_name, class_name);
@@ -15330,13 +16405,12 @@ dissect_ExpectedSubmoduleBlockReq_block(tvbuff_t *tvb, int offset,
         current_aruuid = current_aruuid_frame->aruuid.data1;
     }
 
-    station_info = (stationInfo*)conversation_get_proto_data(conversation, current_aruuid);
+    station_info = pn_find_station_info(conversation, current_aruuid);
 
     if (station_info != NULL) {
         pn_find_dcp_station_info(station_info, conversation);
 
         station_info->gsdFound = false;
-        station_info->gsdPathLength = false;
 
         const gsd_dev_key_t search_key = {.vendor_id = station_info->u16Vendor_id,
                                           .device_id = station_info->u16Device_id};
@@ -15457,7 +16531,10 @@ dissect_ExpectedSubmoduleBlockReq_block(tvbuff_t *tvb, int offset,
                 gsm_dev_module_t *module = wmem_map_lookup(value->modules, GUINT_TO_POINTER(io_data_object->moduleIdentNr));
                 if (module) {
                     io_data_object->amountInGSDML = module->amountInGSDML;
-                    io_data_object->moduleNameStr = module->text;
+                    /* moduleNameStr is a MAX_NAMELENGTH buffer, written to later on */
+                    if (module->text != NULL) {
+                        (void)g_strlcpy(io_data_object->moduleNameStr, module->text, MAX_NAMELENGTH);
+                    }
                 }
                 gsm_dev_submodule_t *submodule = wmem_map_lookup(value->submodules, GUINT_TO_POINTER(io_data_object->subModuleIdentNr));
                 if (submodule) {
@@ -15598,7 +16675,7 @@ dissect_ModuleDiffBlock_block(tvbuff_t *tvb, int offset,
                     current_aruuid = current_aruuid_frame->aruuid.data1;
                 }
 
-                station_info = (stationInfo*)conversation_get_proto_data(conversation, current_aruuid);
+                station_info = pn_find_station_info(conversation, current_aruuid);
 
                 if (station_info != NULL) {
                     pn_find_dcp_station_info(station_info, conversation);
@@ -15760,7 +16837,7 @@ dissect_CIMSNMPAdjust_block(tvbuff_t *tvb, int offset,
     packet_info *pinfo _U_, proto_tree *tree, proto_item *item, uint8_t *drep _U_, uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow,
     uint16_t u16BodyLength)
 {
-    uint16_t u16StartsAtOffset = offset;
+    int      u16StartsAtOffset = offset;
     uint16_t u16padding;
 
     if (u8BlockVersionHigh!=1 || u8BlockVersionLow!=0) {
@@ -15801,6 +16878,113 @@ dissect_CIMSNMPReal_block(tvbuff_t* tvb, int offset,
     return offset;
 }
 
+/* CIMCLRPC */
+static int
+dissect_CIMCLRPC_block(tvbuff_t *tvb, int offset,
+    packet_info *pinfo, proto_tree *tree, proto_item *item _U_, uint8_t *drep _U_,
+    uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow, uint16_t u16BodyLength)
+{
+    int start_offset = offset;
+
+    if (u8BlockVersionHigh != 1 || u8BlockVersionLow != 0) {
+        expert_add_info_format(pinfo, item, &ei_pn_io_block_version,
+            "Block version %u.%u not implemented yet!", u8BlockVersionHigh, u8BlockVersionLow);
+        return offset;
+    }
+
+    proto_tree_add_bitmask(tree, tvb, offset, hf_pn_io_clrpc_control,
+        ett_pn_io_cim_capability_id, pn_io_clrpc_control_fields, ENC_BIG_ENDIAN);
+    offset += 2;
+
+    if (u16BodyLength > (offset - start_offset)) {
+        offset = dissect_pn_padding(tvb, offset, pinfo, tree, u16BodyLength - (offset - start_offset));
+    }
+
+    return offset;
+}
+
+/* CIMDCP */
+static int
+dissect_CIMDCP_block(tvbuff_t *tvb, int offset,
+    packet_info *pinfo, proto_tree *tree, proto_item *item _U_, uint8_t *drep _U_,
+    uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow, uint16_t u16BodyLength)
+{
+    int start_offset = offset;
+
+    if (u8BlockVersionHigh != 1 || u8BlockVersionLow != 0) {
+        expert_add_info_format(pinfo, item, &ei_pn_io_block_version,
+            "Block version %u.%u not implemented yet!", u8BlockVersionHigh, u8BlockVersionLow);
+        return offset;
+    }
+
+    proto_tree_add_bitmask(tree, tvb, offset, hf_pn_io_dcp_set_control,
+        ett_pn_io_cim_capability_id, pn_io_dcp_set_control_fields, ENC_BIG_ENDIAN);
+    offset += 2;
+
+    proto_tree_add_bitmask(tree, tvb, offset, hf_pn_io_dcp_get_control,
+        ett_pn_io_cim_capability_id, pn_io_dcp_get_control_fields, ENC_BIG_ENDIAN);
+    offset += 2;
+
+    proto_tree_add_bitmask(tree, tvb, offset, hf_pn_io_dcp_multicast_control,
+        ett_pn_io_cim_capability_id, pn_io_dcp_multicast_control_fields, ENC_BIG_ENDIAN);
+    offset += 2;
+
+    if (u16BodyLength > (offset - start_offset)) {
+        offset = dissect_pn_padding(tvb, offset, pinfo, tree, u16BodyLength - (offset - start_offset));
+    }
+
+    return offset;
+}
+
+/* CIMLockdown */
+static int
+dissect_CIMLockdown_block(tvbuff_t *tvb, int offset,
+    packet_info *pinfo, proto_tree *tree, proto_item *item _U_, uint8_t *drep _U_,
+    uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow, uint16_t u16BodyLength)
+{
+    int start_offset = offset;
+
+    if (u8BlockVersionHigh != 1 || u8BlockVersionLow != 0) {
+        expert_add_info_format(pinfo, item, &ei_pn_io_block_version,
+            "Block version %u.%u not implemented yet!", u8BlockVersionHigh, u8BlockVersionLow);
+        return offset;
+    }
+
+    proto_tree_add_bitmask(tree, tvb, offset, hf_pn_io_lockdown_control,
+        ett_pn_io_cim_capability_id, pn_io_lockdown_control_fields, ENC_BIG_ENDIAN);
+    offset += 2;
+
+    if (u16BodyLength > (offset - start_offset)) {
+        offset = dissect_pn_padding(tvb, offset, pinfo, tree, u16BodyLength - (offset - start_offset));
+    }
+
+    return offset;
+}
+
+/* CIMPortSAP */
+static int
+dissect_CIMPortSAP_block(tvbuff_t *tvb, int offset,
+    packet_info *pinfo, proto_tree *tree, proto_item *item _U_, uint8_t *drep _U_,
+    uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow, uint16_t u16BodyLength)
+{
+    int start_offset = offset;
+
+    if (u8BlockVersionHigh != 1 || u8BlockVersionLow != 0) {
+        expert_add_info_format(pinfo, item, &ei_pn_io_block_version,
+            "Block version %u.%u not implemented yet!", u8BlockVersionHigh, u8BlockVersionLow);
+        return offset;
+    }
+
+    proto_tree_add_bitmask(tree, tvb, offset, hf_pn_io_port_control,
+        ett_pn_io_cim_capability_id, pn_io_port_control_fields, ENC_BIG_ENDIAN);
+    offset += 2;
+
+    if (u16BodyLength > (offset - start_offset)) {
+        offset = dissect_pn_padding(tvb, offset, pinfo, tree, u16BodyLength - (offset - start_offset));
+    }
+
+    return offset;
+}
 
 /* dissect the MultipleBlockHeader block */
 static int
@@ -16220,16 +17404,16 @@ dissect_PDTraceUnitData_block(tvbuff_t *tvb, int offset,
     return offset;
 }
 
-/* Dissect SXP-Destination-Endpoint: EndPointID(1) + Reserved(1) + VendorID(2) + DeviceID(2) + InstanceID(2) = 8 bytes */
+/* Dissect SXP-Endpoint: EndPointID(1) + Reserved(1) + VendorID(2) + DeviceID(2) + InstanceID(2) = 8 bytes */
 static int
-dissect_SXPDestinationEndpoint(tvbuff_t *tvb, int offset,
+dissect_SXPEndpoint(tvbuff_t *tvb, int offset,
     packet_info *pinfo, proto_tree *tree, proto_item *item _U_, uint8_t *drep _U_)
 {
     proto_item *endpoint_item;
     proto_tree *endpoint_tree;
     uint8_t     endpoint_reserved;
 
-    endpoint_item = proto_tree_add_item(tree, hf_pn_io_sxp_destination_endpoint, tvb, offset, 8, ENC_NA);
+    endpoint_item = proto_tree_add_item(tree, hf_pn_io_sxp_endpoint, tvb, offset, 8, ENC_NA);
     endpoint_tree = proto_item_add_subtree(endpoint_item, ett_pn_io_sxp_endpoint);
 
     proto_tree_add_item(endpoint_tree, hf_pn_io_sxp_endpoint_id, tvb, offset, 1, ENC_BIG_ENDIAN);
@@ -16301,8 +17485,8 @@ dissect_ARSXPBlockReq_block(tvbuff_t *tvb, int offset,
     /* ARProperties */
     offset = dissect_ARProperties(tvb, offset, pinfo, tree, item, drep);
 
-    /* SXP-Destination-Endpoint (8 bytes) */
-    offset = dissect_SXPDestinationEndpoint(tvb, offset, pinfo, tree, item, drep);
+    /* SXP-Endpoint (8 bytes) */
+    offset = dissect_SXPEndpoint(tvb, offset, pinfo, tree, item, drep);
 
     /* CMInitiatorMacAdd */
     offset = dissect_pn_mac(tvb, offset, pinfo, tree,
@@ -16319,7 +17503,7 @@ dissect_ARSXPBlockReq_block(tvbuff_t *tvb, int offset,
     /* Create or find the AR, so subsequent IOCRBlock/AlarmCRBlock can reference it */
     par = pnio_ar_find_by_aruuid(pinfo, &aruuid);
     if (par == NULL) {
-        par = pnio_ar_new(&aruuid);
+        par = pnio_ar_new(pinfo, &aruuid);
         memcpy((void *)(&par->controllermac), mac, sizeof(par->controllermac));
         par->arType = u16ARType;
     }
@@ -16378,8 +17562,8 @@ dissect_ARSXPBlockRsp_block(tvbuff_t *tvb, int offset,
     /* Reserved */
     offset = dissect_pn_padding(tvb, offset, pinfo, tree, 1);
 
-    /* SXP-Destination-Endpoint (8 bytes) */
-    offset = dissect_SXPDestinationEndpoint(tvb, offset, pinfo, tree, item, drep);
+    /* SXP-Endpoint (8 bytes) */
+    offset = dissect_SXPEndpoint(tvb, offset, pinfo, tree, item, drep);
 
     /* CMResponderMacAdd */
     offset = dissect_pn_mac(tvb, offset, pinfo, tree,
@@ -16395,7 +17579,7 @@ dissect_ARSXPBlockRsp_block(tvbuff_t *tvb, int offset,
 
     /* Find AR by ARUUID and store device MAC */
     par = pnio_ar_find_by_aruuid(pinfo, &aruuid);
-    if (par != NULL) {
+    if (par != NULL && !PINFO_FD_VISITED(pinfo)) {
         memcpy((void *)(&par->devicemac), mac, sizeof(par->devicemac));
     }
     *ar = par;
@@ -16467,7 +17651,7 @@ dissect_ARSXPBlockReq_v2_block(tvbuff_t *tvb, int offset,
     offset = dissect_pn_padding(tvb, offset, pinfo, tree, 1);
 
     /* SXP-Endpoint-Initiator (8 bytes) */
-    offset = dissect_SXPDestinationEndpoint(tvb, offset, pinfo, tree, item, drep);
+    offset = dissect_SXPEndpoint(tvb, offset, pinfo, tree, item, drep);
 
     /* CMInitiatorMacAdd */
     offset = dissect_pn_mac(tvb, offset, pinfo, tree,
@@ -16484,7 +17668,7 @@ dissect_ARSXPBlockReq_v2_block(tvbuff_t *tvb, int offset,
     /* Create or find the AR for subsequent block cross-referencing */
     par = pnio_ar_find_by_aruuid(pinfo, &aruuid);
     if (par == NULL) {
-        par = pnio_ar_new(&aruuid);
+        par = pnio_ar_new(pinfo, &aruuid);
         memcpy((void *)(&par->controllermac), mac, sizeof(par->controllermac));
         par->arType = u16ARType;
     }
@@ -16543,7 +17727,7 @@ dissect_ARSXPBlockRsp_v2_block(tvbuff_t *tvb, int offset,
     offset += 2;
 
     /* SXP-Endpoint-Responder (8 bytes) */
-    offset = dissect_SXPDestinationEndpoint(tvb, offset, pinfo, tree, item, drep);
+    offset = dissect_SXPEndpoint(tvb, offset, pinfo, tree, item, drep);
 
     /* CMResponderMacAdd */
     offset = dissect_pn_mac(tvb, offset, pinfo, tree,
@@ -16559,7 +17743,7 @@ dissect_ARSXPBlockRsp_v2_block(tvbuff_t *tvb, int offset,
 
     /* Find AR by ARUUID and store device MAC */
     par = pnio_ar_find_by_aruuid(pinfo, &aruuid);
-    if (par != NULL) {
+    if (par != NULL && !PINFO_FD_VISITED(pinfo)) {
         memcpy((void *)(&par->devicemac), mac, sizeof(par->devicemac));
     }
     *ar = par;
@@ -16681,6 +17865,243 @@ dissect_CIMCallingHomeAdjust_block(tvbuff_t *tvb, int offset,
     return offset;
 }
 
+static int
+dissect_CIMCapabilityEntry(tvbuff_t *tvb, int offset, packet_info *pinfo,
+    proto_tree *tree, uint8_t *drep, int entry_idx, int body_end)
+{
+    proto_item *entry_item;
+    proto_item *namespace_format_item;
+    proto_tree *entry_tree;
+    int         entry_start = offset;
+    uint8_t     entry_length;
+    uint8_t     namespace_format;
+    uint16_t    namespace_id;
+
+    if (body_end - offset < 8 || tvb_captured_length_remaining(tvb, offset) < 8)
+        return offset;
+
+    entry_length = tvb_get_uint8(tvb, offset);
+    if ((entry_length != 8 && entry_length != 16) ||
+        entry_length > body_end - offset ||
+        entry_length > tvb_captured_length_remaining(tvb, offset)) {
+        return offset;
+    }
+
+    if (entry_idx < 0) {
+        entry_item = proto_tree_add_subtree(tree, tvb, offset, entry_length,
+            ett_pn_io_cim_capability_entry, NULL, "CIM_CapabilityEntry");
+    } else {
+        entry_item = proto_tree_add_subtree_format(tree, tvb, offset, entry_length,
+            ett_pn_io_cim_capability_entry, NULL, "CIM_CapabilityEntry[%d]", entry_idx);
+    }
+    entry_tree = entry_item;
+
+    offset = dissect_dcerpc_uint8(tvb, offset, pinfo, entry_tree, drep,
+        hf_pn_io_cim_cap_entry_length, &entry_length);
+    namespace_format_item = proto_tree_add_item_ret_uint8(entry_tree,
+        hf_pn_io_cim_cap_namespace_format, tvb, offset, 1,
+        DREP_ENC_INTEGER(drep), &namespace_format);
+    offset += 1;
+    offset = dissect_dcerpc_uint16(tvb, offset, pinfo, entry_tree, drep,
+        hf_pn_io_cim_cap_namespace_id, &namespace_id);
+
+    if (namespace_format == 0x00 && namespace_id <= 0x0002)
+    {
+        proto_item_append_text(namespace_format_item, " - group %u", namespace_id);
+    }
+
+    if (namespace_format == 0x00 && namespace_id == 0x0000) { // group 0
+        proto_tree_add_bitmask(entry_tree, tvb, offset, hf_pn_io_cim_capability_id,
+            ett_pn_io_cim_capability_id, pn_io_cim_capability_id_group0_fields, ENC_BIG_ENDIAN);
+    }
+    else if (namespace_format == 0x00 && namespace_id == 0x0001) { // group 1
+        proto_tree_add_bitmask(entry_tree, tvb, offset, hf_pn_io_cim_capability_id,
+            ett_pn_io_cim_capability_id, pn_io_cim_capability_id_group1_fields, ENC_BIG_ENDIAN);
+    }
+    else if (namespace_format == 0x00 && namespace_id == 0x0002) { // group 2
+        proto_tree_add_bitmask(entry_tree, tvb, offset, hf_pn_io_cim_capability_id,
+            ett_pn_io_cim_capability_id, pn_io_cim_capability_id_group2_fields, ENC_BIG_ENDIAN);
+    }
+    else {
+        proto_tree_add_item(entry_tree, hf_pn_io_cim_capability_id, tvb, offset, 4, ENC_BIG_ENDIAN);
+    }
+    offset += 4;
+
+    if (entry_length == 16) {
+        offset = dissect_SXPEndpoint(tvb, offset, pinfo, entry_tree, entry_item, drep);  // TODO: test
+    }
+
+    proto_item_set_len(entry_item, offset - entry_start);
+
+    return offset;
+}
+
+/* dissect CIMCapabilities (0x0312) */
+static int
+dissect_CIMCapabilities_block(tvbuff_t *tvb, int offset,
+    packet_info *pinfo, proto_tree *tree, proto_item *item, uint8_t *drep,
+    uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow, uint16_t u16BodyLength)
+{
+    uint16_t num_entries;
+    uint16_t entry_idx;
+    int      body_end;
+
+    if (u8BlockVersionHigh != 1 || u8BlockVersionLow != 0) {
+        expert_add_info_format(pinfo, item, &ei_pn_io_block_version,
+            "Block version %u.%u not implemented yet!", u8BlockVersionHigh, u8BlockVersionLow);
+        return offset;
+    }
+
+    body_end = offset + u16BodyLength;
+
+    offset = dissect_dcerpc_uint16(tvb, offset, pinfo, tree, drep,
+        hf_pn_io_cim_capabilities_number_of_entries, &num_entries);
+
+    for (entry_idx = 0; entry_idx < num_entries && offset < body_end; entry_idx++) {
+        int next_offset = dissect_CIMCapabilityEntry(tvb, offset, pinfo, tree,
+            drep, entry_idx, body_end);
+        if (next_offset == offset)
+            break;
+        offset = next_offset;
+    }
+
+    return offset;
+}
+
+static int
+dissect_ARRecordAccessPolicy_block(tvbuff_t *tvb, int offset,
+    packet_info *pinfo, proto_tree *tree, proto_item *item, uint8_t *drep,
+    uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow, uint16_t u16BodyLength)
+{
+    uint16_t number_of_entries;
+    uint16_t entry_index;
+    uint16_t value16;
+    uint32_t value32;
+    int body_end = offset + u16BodyLength;
+
+    if (u8BlockVersionHigh != 1 || u8BlockVersionLow != 0) {
+        expert_add_info_format(pinfo, item, &ei_pn_io_block_version,
+            "Block version %u.%u not implemented yet!", u8BlockVersionHigh, u8BlockVersionLow);
+        return offset;
+    }
+
+    if (u16BodyLength < 2)
+        return dissect_pn_undecoded(tvb, offset, pinfo, tree, u16BodyLength);
+
+    offset = dissect_dcerpc_uint16(tvb, offset, pinfo, tree, drep,
+        hf_pn_io_number_of_entries, &number_of_entries);
+
+    for (entry_index = 0; entry_index < number_of_entries && body_end - offset >= 16; entry_index++) {
+        proto_item *entry_item;
+        proto_tree *entry_tree;
+
+        entry_item = proto_tree_add_item(tree, hf_pn_io_record_policy_set_data,
+            tvb, offset, 16, ENC_NA);
+        entry_tree = proto_item_add_subtree(entry_item, ett_pn_io_record_policy_set_data);
+        proto_item_append_text(entry_item, " %u", entry_index + 1);
+
+        proto_tree_add_item(entry_tree, hf_pn_io_ra_condition, tvb, offset, 2, ENC_BIG_ENDIAN);
+        dissect_dcerpc_uint16(tvb, offset, pinfo, entry_tree, drep,
+            hf_pn_io_ra_condition_reserved, &value16);
+        offset = dissect_dcerpc_uint16(tvb, offset, pinfo, entry_tree, drep,
+            hf_pn_io_ra_condition_ar_type, &value16);
+
+        proto_tree_add_item(entry_tree, hf_pn_io_ra_access, tvb, offset, 2, ENC_BIG_ENDIAN);
+        dissect_dcerpc_uint16(tvb, offset, pinfo, entry_tree, drep,
+            hf_pn_io_ra_access_reserved, &value16);
+        offset = dissect_dcerpc_uint16(tvb, offset, pinfo, entry_tree, drep,
+            hf_pn_io_ra_access_type, &value16);
+
+        proto_tree_add_item(entry_tree, hf_pn_io_ra_resource_slot, tvb, offset, 4, ENC_BIG_ENDIAN);
+        dissect_dcerpc_uint32(tvb, offset, pinfo, entry_tree, drep,
+            hf_pn_io_ra_resource_slot_end, &value32);
+        offset = dissect_dcerpc_uint32(tvb, offset, pinfo, entry_tree, drep,
+            hf_pn_io_ra_resource_slot_start, &value32);
+
+        proto_tree_add_item(entry_tree, hf_pn_io_ra_resource_subslot, tvb, offset, 4, ENC_BIG_ENDIAN);
+        dissect_dcerpc_uint32(tvb, offset, pinfo, entry_tree, drep,
+            hf_pn_io_ra_resource_subslot_end, &value32);
+        offset = dissect_dcerpc_uint32(tvb, offset, pinfo, entry_tree, drep,
+            hf_pn_io_ra_resource_subslot_start, &value32);
+
+        proto_tree_add_item(entry_tree, hf_pn_io_ra_resource_index, tvb, offset, 4, ENC_BIG_ENDIAN);
+        dissect_dcerpc_uint32(tvb, offset, pinfo, entry_tree, drep,
+            hf_pn_io_ra_resource_index_end, &value32);
+        offset = dissect_dcerpc_uint32(tvb, offset, pinfo, entry_tree, drep,
+            hf_pn_io_ra_resource_index_start, &value32);
+    }
+
+    if (offset < body_end)
+        offset = dissect_pn_undecoded(tvb, offset, pinfo, tree, body_end - offset);
+
+    return offset;
+}
+
+static int
+dissect_CIMControlBlockReq_block(tvbuff_t *tvb, int offset,
+    packet_info *pinfo, proto_tree *tree, proto_item *item, uint8_t *drep,
+    uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow, uint16_t u16BodyLength)
+{
+    e_guid_t aruuid;
+    int body_end = offset + u16BodyLength;
+
+    if (u8BlockVersionHigh != 2 || u8BlockVersionLow != 0) {
+        expert_add_info_format(pinfo, item, &ei_pn_io_block_version,
+            "Block version %u.%u not implemented yet!", u8BlockVersionHigh, u8BlockVersionLow);
+        return offset;
+    }
+
+    if (u16BodyLength < 26)
+        return dissect_pn_undecoded(tvb, offset, pinfo, tree, u16BodyLength);
+
+    proto_tree_add_bitmask(tree, tvb, offset, hf_pn_io_cim_control_command,
+        ett_pn_io_cim_control_command, pn_io_cim_control_command_fields, ENC_BIG_ENDIAN);
+    offset += 2;
+
+    offset = dissect_dcerpc_uuid_t(tvb, offset, pinfo, tree, drep,
+        hf_pn_io_ar_uuid, &aruuid);
+
+    offset = dissect_CIMCapabilityEntry(tvb, offset, pinfo, tree, drep, -1, body_end);
+
+    if (offset < body_end)
+        offset = dissect_pn_undecoded(tvb, offset, pinfo, tree, body_end - offset);
+
+    return offset;
+}
+
+static int
+dissect_CIMControlBlockRsp_block(tvbuff_t *tvb, int offset,
+    packet_info *pinfo, proto_tree *tree, proto_item *item, uint8_t *drep,
+    uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow, uint16_t u16BodyLength)
+{
+    e_guid_t aruuid;
+
+    if (u8BlockVersionHigh != 2 || u8BlockVersionLow != 0) {
+        expert_add_info_format(pinfo, item, &ei_pn_io_block_version,
+            "Block version %u.%u not implemented yet!", u8BlockVersionHigh, u8BlockVersionLow);
+        return offset;
+    }
+
+    if (u16BodyLength < 20)
+        return dissect_pn_undecoded(tvb, offset, pinfo, tree, u16BodyLength);
+
+    proto_tree_add_bitmask(tree, tvb, offset, hf_pn_io_cim_control_command,
+        ett_pn_io_cim_control_command, pn_io_cim_control_command_fields, ENC_BIG_ENDIAN);
+    offset += 2;
+
+    offset = dissect_dcerpc_uuid_t(tvb, offset, pinfo, tree, drep,
+        hf_pn_io_ar_uuid, &aruuid);
+
+    uint8_t status = 0;
+    offset = dissect_dcerpc_uint8(tvb, offset, pinfo, tree, drep,
+        hf_pn_io_cim_control_command_status, &status);
+
+    /* Reserved */
+    offset = dissect_pn_padding(tvb, offset, pinfo, tree, 1);
+
+    return offset;
+}
+
 /* dissect one PN-IO block (depending on the block type) */
 static unsigned
 // NOLINTNEXTLINE(misc-no-recursion)
@@ -16698,6 +18119,7 @@ dissect_block(tvbuff_t *tvb, unsigned offset,
     proto_item *header_item;
     proto_tree *header_tree;
     unsigned    remainingBytes;
+    tvbuff_t   *btvb;
 
     if (tvb_get_ntohs(tvb, offset) == 0) {
         /* XXX - Is this correct? This basic idea was added in commit
@@ -16751,132 +18173,135 @@ dissect_block(tvbuff_t *tvb, unsigned offset,
         u16BodyLength = remainingBytes;
     }
     increment_dissection_depth(pinfo);
+    /* No block body dissector may read beyond the declared block length.
+     * The offsets stay absolute. */
+    btvb = tvb_new_subset_length(tvb, 0, offset + u16BodyLength);
     switch (u16BlockType) {
     case(0x0001):
     case(0x0002):
-        dissect_AlarmNotification_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
+        dissect_AlarmNotification_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
             u16BodyLength);
         break;
     case(0x0008):
-        dissect_IODWriteReqHeader_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
+        dissect_IODWriteReqHeader_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
             u16Index, u32RecDataLen, ar);
         break;
     case(0x0009):
-        dissect_IODReadReqHeader_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
+        dissect_IODReadReqHeader_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
             u16Index, u32RecDataLen, ar);
         break;
     case(0x0010):
-        dissect_DiagnosisData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
+        dissect_DiagnosisData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
             u16BodyLength);
         break;
     case(0x0012):   /* ExpectedIdentificationData */
     case(0x0013):   /* RealIdentificationData */
-        dissect_IdentificationData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_IdentificationData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0014):
-        dissect_SubstituteValue_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
+        dissect_SubstituteValue_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
             u16BodyLength);
         break;
     case(0x0015):
-        dissect_RecordInputDataObjectElement_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_RecordInputDataObjectElement_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0016):
-        dissect_RecordOutputDataObjectElement_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_RecordOutputDataObjectElement_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     /*   0x0017 reserved */
     case(0x0018):
-        dissect_ARData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_ARData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x0019):
-        dissect_LogData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_LogData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x001A):
-        dissect_APIData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_APIData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x001B):
-        dissect_SRLData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_SRLData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0020):
-        dissect_IandM0_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_IandM0_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0021):
-        dissect_IandM1_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_IandM1_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0022):
-        dissect_IandM2_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_IandM2_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0023):
-        dissect_IandM3_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_IandM3_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0024):
-        dissect_IandM4_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_IandM4_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0025):
-        dissect_IandM5_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh,u8BlockVersionLow);
+        dissect_IandM5_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh,u8BlockVersionLow);
         break;
     case(0x0030):
-        dissect_IandM0FilterData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_IandM0FilterData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0031):
-        dissect_IandM0FilterData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_IandM0FilterData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0032):
-        dissect_IandM0FilterData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_IandM0FilterData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0034):
-        dissect_IandM5Data_block(tvb, offset, pinfo, sub_tree, sub_item, drep);
+        dissect_IandM5Data_block(btvb, offset, pinfo, sub_tree, sub_item, drep);
         break;
     case(0x0035):
-        dissect_AssetManagementData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_AssetManagementData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0036):
-        dissect_AM_FullInformation_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_AM_FullInformation_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0037):
-        dissect_AM_HardwareOnlyInformation_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_AM_HardwareOnlyInformation_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0038):
-        dissect_AM_FirmwareOnlyInformation_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_AM_FirmwareOnlyInformation_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0101):
-        dissect_ARBlockReq_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
+        dissect_ARBlockReq_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
             ar);
         break;
     case(0x0102):
-        dissect_IOCRBlockReq_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
+        dissect_IOCRBlockReq_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
             *ar);
         break;
     case(0x0103):
-        dissect_AlarmCRBlockReq_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
+        dissect_AlarmCRBlockReq_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
             *ar);
         break;
     case(0x0104):
-        dissect_ExpectedSubmoduleBlockReq_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_ExpectedSubmoduleBlockReq_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0106):
-        dissect_MCRBlockReq_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_MCRBlockReq_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0107):
-        dissect_SubFrameBlock_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_SubFrameBlock_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x0108):
     case(0x8108):
-        dissect_ARVendorBlockReq_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_ARVendorBlockReq_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x0109):
-        dissect_IRInfoBlock_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_IRInfoBlock_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x010A):
-        dissect_SRInfoBlock_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_SRInfoBlock_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x010C):
-        dissect_RSInfoBlock_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_RSInfoBlock_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x010D):
-        dissect_ARSXPBlockReq_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength, ar);
+        dissect_ARSXPBlockReq_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength, ar);
         break;
     case(0x010E):
-        dissect_ARSXPBlockReq_v2_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength, ar);
+        dissect_ARSXPBlockReq_v2_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength, ar);
         break;
     case(0x0110):
     case(0x0111):
@@ -16885,340 +18310,370 @@ dissect_block(tvbuff_t *tvb, unsigned offset,
     case(0x0114):
     case(0x0116):
     case(0x0117):
-        dissect_ControlPlugOrConnect_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, ar, u16BlockType);
+        dissect_ControlPlugOrConnect_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, ar, u16BlockType);
         break;
 
     case(0x0118):
-        dissect_ControlBlockPrmBegin(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength, ar);
+        dissect_ControlBlockPrmBegin(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength, ar);
         break;
 
     case(0x0119):
-        dissect_SubmoduleListBlock(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength, ar);
+        dissect_SubmoduleListBlock(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength, ar);
         break;
     case(0x011A):
-        dissect_SecurityRequest_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_SecurityRequest_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case (0x011B):
-        dissect_ARUUID_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_ARUUID_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0200): /* PDPortDataCheck */
-        dissect_PDPortData_Check_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
+        dissect_PDPortData_Check_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
             u16BodyLength);
         break;
     case(0x0201):
-        dissect_PDevData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_PDevData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0202): /*dissect_PDPortData_Adjust_block */
-        dissect_PDPortData_Adjust_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
+        dissect_PDPortData_Adjust_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
             u16BodyLength);
         break;
     case(0x0203):
-        dissect_PDSyncData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_PDSyncData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0204):
-        dissect_IsochronousModeData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_IsochronousModeData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0205):
-        dissect_PDIRData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_PDIRData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0206):
-        dissect_PDIRGlobalData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_PDIRGlobalData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0207):
-        dissect_PDIRFrameData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
+        dissect_PDIRFrameData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
             u16BodyLength);
         break;
     case(0x0208):
-        dissect_PDIRBeginEndData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
+        dissect_PDIRBeginEndData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
             u16BodyLength);
         break;
     case(0x0209):
-        dissect_AdjustDomainBoundary_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_AdjustDomainBoundary_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x020A):
-        dissect_CheckPeers_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_CheckPeers_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x020B):
-        dissect_CheckLineDelay_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_CheckLineDelay_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x020C):
-        dissect_CheckMAUType_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_CheckMAUType_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x020E):
-        dissect_AdjustMAUType_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_AdjustMAUType_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x020F):
-        dissect_PDPortDataReal_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_PDPortDataReal_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0210):
-        dissect_AdjustMulticastBoundary_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_AdjustMulticastBoundary_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0211):
-        dissect_PDInterfaceMrpDataAdjust_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_PDInterfaceMrpDataAdjust_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x0212):
-        dissect_PDInterfaceMrpDataReal_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_PDInterfaceMrpDataReal_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x0213):
-        dissect_PDInterfaceMrpDataCheck_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_PDInterfaceMrpDataCheck_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0214):
     case(0x0215):
-        dissect_PDPortMrpData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_PDPortMrpData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0216):
-        dissect_MrpManagerParams_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_MrpManagerParams_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0217):
-        dissect_MrpClientParams_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_MrpClientParams_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0218):
-        dissect_MrpRTModeManagerData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_MrpRTModeManagerData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0219):
-        dissect_MrpRingStateData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_MrpRingStateData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x021A):
-        dissect_MrpRTStateData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_MrpRTStateData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x021B):
-        dissect_AdjustPortState_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_AdjustPortState_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x021C):
-        dissect_CheckPortState_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_CheckPortState_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x021D):
-        dissect_MrpRTModeClientData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_MrpRTModeClientData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x021E):
-        dissect_CheckSyncDifference_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_CheckSyncDifference_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x021F):
-        dissect_CheckMAUTypeDifference_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_CheckMAUTypeDifference_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0220):
-        dissect_PDPortFODataReal_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_PDPortFODataReal_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x0221):
-        dissect_FiberOpticManufacturerSpecific_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_FiberOpticManufacturerSpecific_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x0222):
-        dissect_PDPortFODataAdjust_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_PDPortFODataAdjust_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0223):
-        dissect_PDPortFODataCheck_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_PDPortFODataCheck_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0224):
-        dissect_AdjustPeerToPeerBoundary_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_AdjustPeerToPeerBoundary_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0225):
-        dissect_AdjustDCPBoundary_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_AdjustDCPBoundary_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0226):
-        dissect_AdjustPreambleLength_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_AdjustPreambleLength_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0227):
-        dissect_CheckMAUTypeExtension_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_CheckMAUTypeExtension_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0228):
-        dissect_FiberOpticDiagnosisInfo_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_FiberOpticDiagnosisInfo_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0229):
-        dissect_AdjustMAUTypeExtension_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_AdjustMAUTypeExtension_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x022A):
-        dissect_PDIRSubframeData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_PDIRSubframeData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x022B):
-        dissect_PDSubFrameBlock_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_PDSubFrameBlock_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x022C):
-        dissect_PDPortDataRealExtended_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_PDPortDataRealExtended_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
 
     case(0x0230):
-        dissect_PDPortFODataCheck_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_PDPortFODataCheck_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0231):
-        dissect_MrpInstanceDataAdjust_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_MrpInstanceDataAdjust_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
             break;
     case(0x0232):
-        dissect_MrpInstanceDataReal_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_MrpInstanceDataReal_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
             break;
     case(0x0233):
-        dissect_MrpInstanceDataCheck_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_MrpInstanceDataCheck_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
             break;
     case(0x0240):
-        dissect_PDInterfaceDataReal_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_PDInterfaceDataReal_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0241) :
-        dissect_PDRsiInstances_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_PDRsiInstances_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0250):
-        dissect_PDInterfaceAdjust_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_PDInterfaceAdjust_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0251):
-        dissect_PDPortStatistic_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_PDPortStatistic_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0260):
-        dissect_OwnPort_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_OwnPort_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0261):
-        dissect_Neighbors_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_Neighbors_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0270):
-        dissect_CIMNetConfDataReal_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_CIMNetConfDataReal_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x0271):
-        dissect_CIMNetConfDataAdjust_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_CIMNetConfDataAdjust_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x0272):
-        dissect_CIMStationPortStatus_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_CIMStationPortStatus_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0273):
-        dissect_CIMStationQueueConfig_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_CIMStationQueueConfig_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0274):
-        dissect_NMEDomainTimeData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_NMEDomainTimeData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0275):
-        dissect_CIMNetConfStreamPathDataReal_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, false);
+        dissect_CIMNetConfStreamPathDataReal_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, false);
         break;
     case(0x0276):
-        dissect_CIMNetConfSyncTreeData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_CIMNetConfSyncTreeData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0277):
-        dissect_CIMNetConfUploadNetworkAttributes_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_CIMNetConfUploadNetworkAttributes_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0278):
-        dissect_CIMStationForwardingDelay_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_CIMStationForwardingDelay_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0279):
-        dissect_CIMNetConfExpectedNetworkAttributes_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_CIMNetConfExpectedNetworkAttributes_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x027A):
-        dissect_CIMNetConfStreamPathDataReal_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, true);
+        dissect_CIMNetConfStreamPathDataReal_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, true);
 	break;
     case(0x027B):
-        dissect_CIMStationPortIngressRateLimiter_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_CIMStationPortIngressRateLimiter_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x027C):
-        dissect_CIMStationEgressRateLimiter_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_CIMStationEgressRateLimiter_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x027D):
-        dissect_CIMStationPortCapabilities_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_CIMStationPortCapabilities_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x027E):
-        dissect_CIMStationExpectedNeighbor_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_CIMStationExpectedNeighbor_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x027F):
-        dissect_NMEDomainConfigReal_block(tvb, offset, pinfo, sub_tree, sub_item, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_NMEDomainConfigReal_block(btvb, offset, pinfo, sub_tree, sub_item, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x300):
-        dissect_CIMSNMPAdjust_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_CIMSNMPAdjust_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x302):
-        dissect_CIMSNMPReal_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_CIMSNMPReal_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        break;
+    case(0x303):
+    case(0x304):
+        dissect_CIMCLRPC_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        break;
+    case(0x305):
+    case(0x306):
+        dissect_CIMDCP_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        break;
+    case(0x307):
+    case(0x308):
+        dissect_CIMLockdown_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        break;
+    case(0x309):
+    case(0x30A):
+        dissect_CIMPortSAP_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x0310):
-        dissect_CIMCallingHomeAdjust_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+    case(0x0311):
+        dissect_CIMCallingHomeAdjust_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        break;
+    case(0x0312):
+        dissect_CIMCapabilities_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        break;
+    case(0x0313):
+    case(0x0314):
+        dissect_ARRecordAccessPolicy_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        break;
+    case(0x03FF):
+        dissect_CIMControlBlockReq_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x0400):
-        dissect_MultipleBlockHeader_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_MultipleBlockHeader_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x0401):
-        dissect_COContainerContent_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, *u16Index, u32RecDataLen, ar);
+        dissect_COContainerContent_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, *u16Index, u32RecDataLen, ar);
         break;
     case(0x0500):
-        dissect_RecordDataReadQuery_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, *u16Index, u16BodyLength);
+        dissect_RecordDataReadQuery_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, *u16Index, u16BodyLength);
         break;
     case(0x0600):
-        dissect_FSHello_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_FSHello_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0601):
-        dissect_FSParameter_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_FSParameter_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0608):
-        dissect_PDInterfaceFSUDataAdjust_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_PDInterfaceFSUDataAdjust_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x010B):
     case(0x0609):
-        dissect_ARFSUDataAdjust_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_ARFSUDataAdjust_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x06E0):
-        dissect_SecurityRequest_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_SAMRequest_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        break;
+    case(0x06E1):
+        dissect_ARUUID_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x06E2):
-        dissect_ARAlgorithmInfoBlock_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_ARAlgorithmInfoBlock_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x06E3):
-        dissect_ExpectedCredentialTypeBlock_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_ExpectedCredentialTypeBlock_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x06E4):
-        dissect_ARMetadataBlock_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_ARMetadataBlock_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x06F0):
-        dissect_SecurityRequest_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_SCMRequest_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x0800):
-        dissect_PE_ServiceRequest_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_PE_ServiceRequest_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x0801):
-        dissect_PE_ServiceResponse_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_PE_ServiceResponse_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x0810):
-        dissect_PE_EntityFilterData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_PE_EntityFilterData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0811):
-        dissect_PE_EntityStatusData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_PE_EntityStatusData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0900):
-        dissect_RS_AdjustObserver_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_RS_AdjustObserver_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0901):
-        dissect_RS_GetEvent_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_RS_GetEvent_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0902):
-        dissect_RS_AckEvent_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_RS_AckEvent_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0f00) :
-        dissect_Maintenance_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_Maintenance_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x0f05):
-        dissect_PE_Alarm_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_PE_Alarm_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x8001):
     case(0x8002):
-        dissect_Alarm_ack_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_Alarm_ack_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x8008):
-        dissect_IODWriteResHeader_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
+        dissect_IODWriteResHeader_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
             u16Index, u32RecDataLen, ar);
         break;
     case(0x8009):
-        dissect_IODReadResHeader_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
+        dissect_IODReadResHeader_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow,
             u16Index, u32RecDataLen, ar);
         break;
     case(0x8101):
-        dissect_ARBlockRes_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, ar);
+        dissect_ARBlockRes_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, ar);
         break;
     case(0x8102):
-        dissect_IOCRBlockRes_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, *ar);
+        dissect_IOCRBlockRes_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, *ar);
         break;
     case(0x8103):
-        dissect_AlarmCRBlockRes_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, *ar);
+        dissect_AlarmCRBlockRes_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, *ar);
         break;
     case(0x8104):
-        dissect_ModuleDiffBlock_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_ModuleDiffBlock_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0x8106):
-        dissect_ARServerBlock(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_ARServerBlock(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x810D):
-        dissect_ARSXPBlockRsp_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength, ar);
+        dissect_ARSXPBlockRsp_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength, ar);
         break;
     case(0x810E):
-        dissect_ARSXPBlockRsp_v2_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength, ar);
+        dissect_ARSXPBlockRsp_v2_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength, ar);
         break;
     case(0x8110):
     case(0x8111):
@@ -17228,32 +18683,35 @@ dissect_block(tvbuff_t *tvb, unsigned offset,
     case(0x8116):
     case(0x8117):
     case(0x8118):
-        dissect_ControlPlugOrConnect_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, ar, u16BlockType);
+        dissect_ControlPlugOrConnect_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, ar, u16BlockType);
         break;
     case(0x811A):
-        dissect_SecurityResponse_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_SecurityResponse_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x811C):
-        dissect_ReadAuditableEventsRsp_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_ReadAuditableEventsRsp_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        break;
+    case(0x83FF):
+        dissect_CIMControlBlockRsp_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x86E0):
-        dissect_SecurityResponse_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_SAMResponse_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0x86F0):
-        dissect_SecurityResponse_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
+        dissect_SCMResponse_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, u16BodyLength);
         break;
     case(0xB050):
     case(0xB051):
-        dissect_PDControlPLL_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_PDControlPLL_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0xB060):
-        dissect_PDTraceUnitControl_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_PDTraceUnitControl_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     case(0xB061):
-        dissect_PDTraceUnitData_block(tvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
+        dissect_PDTraceUnitData_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
         break;
     default:
-        dissect_pn_undecoded(tvb, offset, pinfo, sub_tree, u16BodyLength);
+        dissect_pn_undecoded(btvb, offset, pinfo, sub_tree, u16BodyLength);
     }
     decrement_dissection_depth(pinfo);
     offset += u16BodyLength;
@@ -17768,8 +19226,17 @@ dissect_RecordDataRead(tvbuff_t *tvb, int offset,
     case(0x80F4):   /* CIMNetConfExpectedNetworkAttributes */
     case(0x80F5):   /* CIMNetConfDataAdjust */
     case(0x8200):   /* CIMSNMPAdjust */
-
     case(0x8201):   /* CIMSNMPReal */
+    case(0x8202):   /* CIMCLRPCAdjust */
+    case(0x8203):   /* CIMCLRPCReal */
+    case(0x8204):   /* CIMDCPAdjust */
+    case(0x8205):   /* CIMDCPReal */
+    case(0x8206):   /* CIMLockdownAdjust */
+    case(0x8207):   /* CIMLockdownReal */
+    case(0x8208):   /* CIMPortSAPAdjust */
+    case(0x8209):   /* CIMPortSAPReal */
+    case(0x8210):   /* CIMCallingHomeAdjust */
+    case(0x8211):   /* CIMCallingHomeReal */
     case(0xaff0):   /* I&M0 */
     case(0xaff1):   /* I&M1 */
     case(0xaff2):   /* I&M2 */
@@ -17815,6 +19282,8 @@ dissect_RecordDataRead(tvbuff_t *tvb, int offset,
     case(0xf871):   /* PE_EntityStatusData*/
     case(0xf880) : /* AssetManagementData */
     case(0xf8f1):   /* PDRsiInstances */
+    case(0xf902):   /* Read Auditable Events using CIMAuditableEventServiceReq and CIMAuditableEventServiceRsp */
+    case(0xf904):   /* CIM_Capabilities */
         offset = dissect_block(tvb, offset, pinfo, tree, drep, &u16Index, &u32RecDataLen, &ar);
         break;
 
@@ -18082,7 +19551,7 @@ dissect_ProfiSafeParameterRequest(tvbuff_t *tvb, int offset,
             current_aruuid = current_aruuid_frame->aruuid.data1;
         }
 
-        station_info = (stationInfo*)conversation_get_proto_data(conversation, current_aruuid);
+        station_info = pn_find_station_info(conversation, current_aruuid);
 
         if (station_info != NULL) {
             pn_find_dcp_station_info(station_info, conversation);
@@ -18166,7 +19635,7 @@ dissect_RecordDataWrite(tvbuff_t *tvb, int offset,
         current_aruuid = current_aruuid_frame->aruuid.data1;
     }
 
-    station_info = (stationInfo*)conversation_get_proto_data(conversation, current_aruuid);
+    station_info = pn_find_station_info(conversation, current_aruuid);
 
     if (station_info != NULL) {
         pn_find_dcp_station_info(station_info, conversation);
@@ -18253,6 +19722,16 @@ dissect_RecordDataWrite(tvbuff_t *tvb, int offset,
     case(0x80CF):   /* RS_AdjustObserver */
     case(0x8200):   /* CIMSNMPAdjust */
     case(0x8201):   /* CIMSNMPReal */
+    case(0x8202):   /* CIMCLRPCAdjust */
+    case(0x8203):   /* CIMCLRPCReal */
+    case(0x8204):   /* CIMDCPAdjust */
+    case(0x8205):   /* CIMDCPReal */
+    case(0x8206):   /* CIMLockdownAdjust */
+    case(0x8207):   /* CIMLockdownReal */
+    case(0x8208):   /* CIMPortSAPAdjust */
+    case(0x8209):   /* CIMPortSAPReal */
+    case(0x8210):   /* CIMCallingHomeAdjust */
+    case(0x8211):   /* CIMCallingHomeReal */
     case(0xaff1):   /* I&M1 */
     case(0xaff2):   /* I&M2 */
     case(0xaff3):   /* I&M3 */
@@ -18397,6 +19876,8 @@ dissect_rsi_blocks(tvbuff_t* tvb, unsigned offset,
         offset = dissect_blocks(tvb, offset, pinfo, tree, drep);
         break;
     case(0x2): // Read request or response
+        /* IODReadHeader */
+        offset = dissect_block(tvb, offset, pinfo, tree, drep, &u16Index, &u32RecDataLen, &ar);
         offset = dissect_RecordDataRead(tvb, offset, pinfo, tree, drep, u16Index, u32RecDataLen);
         break;
     case(0x3): // Write request or response
@@ -18741,7 +20222,7 @@ dissect_PNIO_RTA_with_security(tvbuff_t* tvb, int offset,
 
 }
 
-unsigned dissect_PnoSecurity(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
+unsigned dissect_PnoActualCredentialType(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
   offset = dissect_ber_integer(implicit_tag, actx, tree, tvb, offset, hf_index, NULL);
 
   return offset;
@@ -18792,11 +20273,11 @@ unsigned dissect_PnoNameOfStation(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsi
   return offset;
 }
 
-static int dissect_PnoSecurity_PDU(tvbuff_t *tvb _U_, packet_info *pinfo _U_, proto_tree *tree _U_, void *data _U_) {
+static int dissect_PnoActualCredentialType_PDU(tvbuff_t *tvb _U_, packet_info *pinfo _U_, proto_tree *tree _U_, void *data _U_) {
     int offset = 0;
     asn1_ctx_t asn1_ctx;
     asn1_ctx_init(&asn1_ctx, ASN1_ENC_BER, true, pinfo);
-    offset = dissect_PnoSecurity(false, tvb, offset, &asn1_ctx, tree, hf_pn_io_security_pdu);
+    offset = dissect_PnoActualCredentialType(false, tvb, offset, &asn1_ctx, tree, hf_pn_io_actual_credential_type);
     return offset;
 }
 
@@ -19108,7 +20589,6 @@ static const dcerpc_sub_dissector pn_io_dissectors[] = {
 
 static void
 pnio_cleanup(void) {
-    g_list_free(pnio_ars);
     pnio_ars = NULL;
 }
 
@@ -19431,37 +20911,17 @@ proto_register_pn_io (void)
     },
     { &hf_pn_io_iocr_properties_reserved_1,
       { "Reserved1", "pn_io.iocr_properties.reserved1",
-        FT_UINT32, BASE_HEX, NULL, 0x00000FF0,
-        NULL, HFILL }
-    },
-    { &hf_pn_io_iocr_properties_media_redundancy,
-      { "MediaRedundancy", "pn_io.iocr_properties.media_redundancy",
-        FT_UINT32, BASE_HEX, VALS(pn_io_iocr_properties_media_redundancy), 0x00000800,
+        FT_UINT32, BASE_HEX, NULL, 0x00001FF0,
         NULL, HFILL }
     },
     { &hf_pn_io_iocr_properties_reserved_2,
       { "Reserved2", "pn_io.iocr_properties.reserved2",
-        FT_UINT32, BASE_HEX, NULL, 0x00FFF000,
+        FT_UINT32, BASE_HEX, NULL, 0x00FFE000,
         NULL, HFILL }
     },
     { &hf_pn_io_iocr_properties_reserved_3,
       { "Reserved3", "pn_io.iocr_properties.reserved3",
-        FT_UINT32, BASE_HEX, NULL, 0x0F000000,
-        NULL, HFILL }
-    },
-    { &hf_pn_io_iocr_properties_fast_forwarding_mac_adr,
-      { "FastForwardingMACAdr", "pn_io.iocr_properties.fast_forwarding_mac_adr",
-        FT_UINT32, BASE_HEX, NULL, 0x20000000,
-        NULL, HFILL }
-    },
-    { &hf_pn_io_iocr_properties_distributed_subframe_watchdog,
-      { "DistributedSubFrameWatchDog", "pn_io.iocr_properties.distributed_subframe_watchdog",
-        FT_UINT32, BASE_HEX, NULL, 0x40000000,
-        NULL, HFILL }
-    },
-    { &hf_pn_io_iocr_properties_full_subframe_structure,
-      { "FullSubFrameStructure", "pn_io.iocr_properties.full_subframe_structure",
-        FT_UINT32, BASE_HEX, NULL, 0x80000000,
+        FT_UINT32, BASE_HEX, NULL, 0xFF000000,
         NULL, HFILL }
     },
     { &hf_pn_io_SFIOCRProperties,
@@ -19522,6 +20982,11 @@ proto_register_pn_io (void)
     { &hf_pn_io_frame_id,
       { "FrameID", "pn_io.frame_id",
         FT_UINT16, BASE_HEX, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_gating_cycle,
+      { "GatingCycle", "pn_io.gating_cycle",
+        FT_UINT16, BASE_DEC, NULL, 0x0,
         NULL, HFILL }
     },
     { &hf_pn_io_send_clock_factor,
@@ -20068,12 +21533,12 @@ proto_register_pn_io (void)
     },
     { &hf_pn_io_submodule_properties_reduce_input_submodule_data_length,
       { "ReduceInputSubmoduleDataLength", "pn_io.submodule_properties.reduce_input_submodule_data_length",
-        FT_UINT16, BASE_HEX, VALS(pn_io_submodule_properties_reduce_input_submodule_data_length), 0x0008,
+        FT_UINT16, BASE_HEX, VALS(pn_io_submodule_properties_reduce_submodule_data_length), 0x0008,
         NULL, HFILL }
     },
     { &hf_pn_io_submodule_properties_reduce_output_submodule_data_length,
       { "ReduceOutputSubmoduleDataLength", "pn_io.submodule_properties.reduce_output_submodule_data_length",
-        FT_UINT16, BASE_HEX, VALS(pn_io_submodule_properties_reduce_output_submodule_data_length), 0x0010,
+        FT_UINT16, BASE_HEX, VALS(pn_io_submodule_properties_reduce_submodule_data_length), 0x0010,
         NULL, HFILL }
     },
     { &hf_pn_io_submodule_properties_discard_ioxs,
@@ -20291,14 +21756,54 @@ proto_register_pn_io (void)
         FT_UINT16, BASE_HEX, VALS(pn_io_channel_properties_maintenance), 0x0600,
         NULL, HFILL }
     },
-      { &hf_pn_io_channel_properties_specifier,
-        { "Specifier", "pn_io.channel_properties.specifier",
-          FT_UINT16, BASE_HEX, VALS(pn_io_channel_properties_specifier), 0x1800,
-          NULL, HFILL }
-      },
+    { &hf_pn_io_channel_properties_specifier,
+      { "Specifier", "pn_io.channel_properties.specifier",
+        FT_UINT16, BASE_HEX, VALS(pn_io_channel_properties_specifier), 0x1800,
+        NULL, HFILL }
+    },
     { &hf_pn_io_channel_properties_direction,
       { "Direction", "pn_io.channel_properties.direction",
         FT_UINT16, BASE_HEX, VALS(pn_io_channel_properties_direction), 0xE000,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_pral_channel_properties,
+      { "PRAL_ChannelProperties", "pn_io.pral.channel_properties",
+        FT_UINT16, BASE_HEX, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_pral_channel_properties_reserved_1,
+      { "Reserved_1", "pn_io.pral.channel_properties.reserved_1",
+        FT_UINT16, BASE_HEX, NULL, 0x00FF,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_pral_channel_properties_accumulative,
+      { "Accumulative", "pn_io.pral.channel_properties.accumulative",
+        FT_UINT16, BASE_HEX, VALS(pn_io_pral_channel_properties_accumulative), 0x0100,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_pral_channel_properties_reserved_2,
+      { "Reserved_2", "pn_io.pral.channel_properties.reserved_2",
+        FT_UINT16, BASE_HEX, NULL, 0x1E00,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_pral_channel_properties_direction,
+      { "Direction", "pn_io.pral.channel_properties.direction",
+        FT_UINT16, BASE_HEX, VALS(pn_io_channel_properties_direction), 0xE000,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_pral_reason,
+      { "PRAL_Reason", "pn_io.pral.reason",
+        FT_UINT16, BASE_HEX | BASE_RANGE_STRING, RVALS(pn_io_pral_reason), 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_pral_ext_reason,
+      { "PRAL_ExtReason", "pn_io.pral.ext_reason",
+        FT_UINT16, BASE_HEX | BASE_RANGE_STRING, RVALS(pn_io_pral_ext_reason), 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_pral_reason_add_value,
+      { "PRAL_ReasonAddValue", "pn_io.pral.reason_add_value",
+        FT_BYTES, BASE_NONE, NULL, 0x0,
         NULL, HFILL }
     },
 
@@ -20495,6 +22000,11 @@ proto_register_pn_io (void)
     { &hf_pn_io_trace_unit_cycle_number,
       { "CycleNumber", "pn_io.trace_unit.cycle_number",
         FT_UINT16, BASE_DEC, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_trace_unit_src_mac_addr,
+      { "MacAddr", "pn_io.trace_unit.maC_address",
+        FT_ETHER, BASE_NONE, NULL, 0x0,
         NULL, HFILL }
     },
     { &hf_pn_io_sync_send_factor,
@@ -20732,6 +22242,146 @@ proto_register_pn_io (void)
       { "CIMExpectedNetworkAttributesUUID", "pn_io.cim_expected_network_attributes_uuid",
         FT_GUID, BASE_NONE, NULL, 0x0,
         NULL, HFILL }
+    },
+    { &hf_pn_io_cim_capabilities_number_of_entries,
+      { "NumberOfEntries", "pn_io.cim_capabilities.number_of_entries",
+        FT_UINT16, BASE_DEC, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_cim_control_command, // TODO: are all the new filter names ok?
+        { "ControlCommandCIM", "pn_io.cim_control_command",
+            FT_UINT16, BASE_HEX, NULL, 0x0,
+            NULL, HFILL }
+    },
+    { &hf_pn_io_cim_control_command_done,
+        { "Done", "pn_io.cim_control_command.done",
+            FT_UINT16, BASE_HEX, VALS(pn_io_cim_control_command_done_vals), 0x0007,
+            NULL, HFILL }
+    },
+    { &hf_pn_io_cim_control_command_command,
+        { "Command", "pn_io.cim_control_command.command",
+            FT_UINT16, BASE_HEX, VALS(pn_io_cim_control_command_command_vals), 0x00F8,
+            NULL, HFILL }
+    },
+    { &hf_pn_io_cim_control_command_reserved,
+        { "Reserved", "pn_io.cim_control_command.reserved",
+            FT_UINT16, BASE_HEX, NULL, 0xFF00,
+            NULL, HFILL }
+    },
+    { &hf_pn_io_cim_control_command_status,
+        { "ControlCommandStatus", "pn_io.cim_control_status",
+            FT_UINT8, BASE_HEX | BASE_RANGE_STRING, RVALS(pn_io_cim_control_command_status_vals), 0x00,
+            NULL, HFILL }
+    },
+    { &hf_pn_io_cim_cap_entry_length,
+      { "CapEntryLength", "pn_io.cim_capabilities.cap_entry_length",
+        FT_UINT8, BASE_DEC, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_cim_cap_namespace_format,
+      { "CapNamespaceFormat", "pn_io.cim_capabilities.cap_namespace_format",
+        FT_UINT8, BASE_HEX, VALS(pn_io_cim_cap_namespace_format_vals), 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_cim_cap_namespace_id,
+      { "CapNamespaceID", "pn_io.cim_capabilities.cap_namespace_id",
+        FT_UINT16, BASE_HEX, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_cim_capability_id,
+      { "CIMCapabilityID", "pn_io.cim_capabilities.capability_id",
+        FT_UINT32, BASE_HEX, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_cim_capability_id_capability,
+      { "Capability", "pn_io.cim_capabilities.capability_id.capability",
+        FT_BOOLEAN, 32, TFS(&tfs_pn_io_cim_capability_supported), 0x00000001,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_cim_capability_id_group0_reserved1,
+        { "Reserved", "pn_io.cim_capabilities.capability_id.group0_reserved1",
+        FT_UINT32, BASE_HEX, NULL, 0x00000002,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_cim_capability_id_endpoint_list,
+      { "EndpointList", "pn_io.cim_capabilities.capability_id.endpoint_list",
+        FT_BOOLEAN, 32, TFS(&tfs_pn_io_cim_capability_supported), 0x00000004,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_cim_capability_id_group0_reserved2,
+        { "Reserved", "pn_io.cim_capabilities.capability_id.group0_reserved2",
+        FT_UINT32, BASE_HEX, NULL, 0x00000008,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_cim_capability_id_auditable_events,
+        { "AuditableEvents", "pn_io.cim_capabilities.capability_id.auditable_events",
+        FT_BOOLEAN, 32, TFS(&tfs_pn_io_cim_capability_supported), 0x00000010,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_cim_capability_id_group0_reserved3,
+        { "Reserved", "pn_io.cim_capabilities.capability_id.group0_reserved3",
+        FT_UINT32, BASE_HEX, NULL, 0x000003E0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_cim_capability_id_rdcp,
+        { "RDCPPolicy", "pn_io.cim_capabilities.capability_id.rdcp",
+        FT_BOOLEAN, 32, TFS(&tfs_pn_io_cim_capability_supported), 0x00000400,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_cim_capability_id_lldp_info,
+        { "LLDPInfo", "pn_io.cim_capabilities.capability_id.lldp_info",
+        FT_BOOLEAN, 32, TFS(&tfs_pn_io_cim_capability_supported), 0x00000800,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_cim_capability_id_group0_reserved4,
+        { "Reserved", "pn_io.cim_capabilities.capability_id.group0_reserved4",
+        FT_UINT32, BASE_HEX, NULL, 0xFFFFF000,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_cim_capability_id_snmp_policy,
+        { "SNMPPolicy", "pn_io.cim_capabilities.capability_id.snmp_policy",
+            FT_BOOLEAN, 32, TFS(&tfs_pn_io_cim_capability_supported), 0x00000001,
+            NULL, HFILL }
+    },
+    { &hf_pn_io_cim_capability_id_clrpc_policy,
+        { "CLRPCPolicy", "pn_io.cim_capabilities.capability_id.clrpc_policy",
+            FT_BOOLEAN, 32, TFS(&tfs_pn_io_cim_capability_supported), 0x00000002,
+            NULL, HFILL }
+    },
+    { &hf_pn_io_cim_capability_id_dcp_policy,
+        { "DCPPolicy", "pn_io.cim_capabilities.capability_id.dcp_policy",
+            FT_BOOLEAN, 32, TFS(&tfs_pn_io_cim_capability_supported), 0x00000004,
+            NULL, HFILL }
+    },
+    { &hf_pn_io_cim_capability_id_port_sap_policy,
+        { "PortSAPPolicy", "pn_io.cim_capabilities.capability_id.port_sap_policy",
+            FT_BOOLEAN, 32, TFS(&tfs_pn_io_cim_capability_supported), 0x00000008,
+            NULL, HFILL }
+    },
+    { &hf_pn_io_cim_capability_id_lockdown_policy,
+        { "LockdownPolicy", "pn_io.cim_capabilities.capability_id.lockdown_policy",
+            FT_BOOLEAN, 32, TFS(&tfs_pn_io_cim_capability_supported), 0x00000010,
+            NULL, HFILL }
+    },
+    { &hf_pn_io_cim_capability_id_group1_reserved,
+        { "Reserved", "pn_io.cim_capabilities.capability_id.group1_reserved",
+            FT_UINT32, BASE_HEX, NULL, 0xFFFFFFE0,
+            NULL, HFILL }
+    },
+    { &hf_pn_io_cim_capability_id_calling_home,
+        { "CallingHome", "pn_io.cim_capabilities.capability_id.calling_home",
+            FT_BOOLEAN, 32, TFS(&tfs_pn_io_cim_capability_supported), 0x00000001,
+            NULL, HFILL }
+    },
+    { &hf_pn_io_cim_capability_id_firmware_update,
+        { "FirmwareUpdate", "pn_io.cim_capabilities.capability_id.firmware_update",
+            FT_BOOLEAN, 32, TFS(&tfs_pn_io_cim_capability_supported), 0x00000002,
+            NULL, HFILL }
+    },
+    { &hf_pn_io_cim_capability_id_group2_reserved,
+        { "Reserved", "pn_io.cim_capabilities.capability_id.group2_reserved",
+            FT_UINT32, BASE_HEX, NULL, 0xFFFFFFFC,
+            NULL, HFILL }
     },
     { &hf_pn_io_port_capabilities_time_aware,
        { "PortCapabilities.TimeAware", "pn_io.port_capabilities.time_aware",
@@ -22810,6 +24460,21 @@ proto_register_pn_io (void)
         FT_UINT16, BASE_HEX | BASE_RANGE_STRING, RVALS(pn_io_security_operation), 0xFFFF,
         NULL, HFILL }
     },
+    { &hf_pn_io_sam_operation,
+    { "SAMOperation", "pn_io.sam_operation",
+        FT_UINT16, BASE_HEX | BASE_RANGE_STRING, RVALS(pn_io_sam_operation), 0xFFFF,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_scm_operation,
+    { "SCMOperation", "pn_io.scm_operation",
+        FT_UINT16, BASE_HEX | BASE_RANGE_STRING, RVALS(pn_io_scm_operation), 0xFFFF,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_devid_domain,
+    { "DevIDDomain", "pn_io.devid_domain",
+        FT_UINT32, BASE_HEX | BASE_RANGE_STRING, RVALS(pn_io_devid_domain), 0xFFFFFFFF,
+        NULL, HFILL }
+    },
     { &hf_pn_io_security_features,
     { "SecurityFeatures", "pn_io.security_features",
         FT_UINT16, BASE_HEX, NULL, 0x0,
@@ -22825,34 +24490,49 @@ proto_register_pn_io (void)
         FT_UINT16, BASE_HEX, NULL, 0x0,
         NULL, HFILL }
     },
+    { &hf_pn_io_scm_security_features_validity_period_checking,
+    { "SecurityFeatures.ValidityPeriodChecking", "pn_io.security_features.validity_period_checking",
+        FT_UINT16, BASE_HEX, VALS(pn_io_scm_validity_period_checking), 0x0001,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_scm_security_features_reserved,
+    { "SecurityFeatures.Reserved", "pn_io.scm.security_features.reserved",
+        FT_UINT16, BASE_HEX, NULL, 0xFFFE,
+        NULL, HFILL }
+    },
     { &hf_pn_io_rtc_algorithm,
-    { "RTCAlgorithm", "pn_io.rtc_algorithm",
+    { "InputOutputProtectionAlgorithm", "pn_io.rtc_algorithm",
         FT_UINT16, BASE_HEX, NULL, 0x0,
         NULL, HFILL }
     },
     { &hf_pn_io_rta_algorithm,
-    { "RTAAlgorithm", "pn_io.rta_algorithm",
+    { "AlarmProtectionAlgorithm", "pn_io.rta_algorithm",
         FT_UINT16, BASE_HEX, NULL, 0x0,
         NULL, HFILL }
     },
     { &hf_pn_io_rpc_algorithm,
-    { "RPCAlgorithm", "pn_io.rpc_algorithm",
+    { "SXPProtectionAlgorithm", "pn_io.rpc_algorithm",
         FT_UINT16, BASE_HEX, NULL, 0x0,
         NULL, HFILL }
     },
     { &hf_pn_io_derivation_algorithm,
-    { "DerivationAlgorithm", "pn_io.derivation_algorithm",
+    { "KeyDerivationAlgorithm", "pn_io.derivation_algorithm",
         FT_UINT16, BASE_HEX, NULL, 0x0,
         NULL, HFILL }
     },
     { &hf_pn_io_agreement_algorithm,
-    { "AgreementAlgorithm", "pn_io.agreement_algorithm",
+    { "KeyAgreementAlgorithm", "pn_io.agreement_algorithm",
         FT_UINT16, BASE_HEX, NULL, 0x0,
         NULL, HFILL }
     },
     { &hf_pn_io_signature_algorithm,
     { "SignatureAlgorithm", "pn_io.signature_algorithm",
         FT_UINT16, BASE_HEX, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_ar_algorithm_info_reserved,
+    { "Reserved", "pn_io.ar_algorithm_info.reserved",
+        FT_BYTES, BASE_NONE, NULL, 0x0,
         NULL, HFILL }
     },
     { &hf_pn_io_security_capability,
@@ -22925,6 +24605,31 @@ proto_register_pn_io (void)
         FT_UINT64, BASE_HEX, NULL, 0xFFFFFFFFFFFF0000,
         NULL, HFILL }
     },
+    { &hf_pn_io_scm_security_configuration_parameters_reserved,
+    { "SecurityConfigurationParameters.Reserved", "pn_io.scm.security_configuration_parameters.reserved",
+        FT_UINT64, BASE_HEX, NULL, 0x0000000000000003,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_scm_credential_validity_period_check,
+    { "SecurityConfigurationParameters.CredentialValidityPeriodCheck", "pn_io.security_configuration_parameters.credential_validity_period_check",
+        FT_UINT64, BASE_HEX | BASE_VAL64_STRING, VALS64(pn_io_scm_credential_validity_period_check), 0x000000000000000C,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_scm_security_configuration_parameters_reserved1,
+    { "SecurityConfigurationParameters.Reserved1", "pn_io.scm.security_configuration_parameters.reserved1",
+        FT_UINT64, BASE_HEX, NULL, 0x000000000000FFF0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_scm_sack_degradation_threshold_factor,
+    { "SecurityConfigurationParameters.SACKDegradationThresholdFactor", "pn_io.security_configuration_parameters.sack_degradation_threshold_factor",
+        FT_UINT64, BASE_HEX, NULL, 0x00000000FFFF0000,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_scm_security_configuration_parameters_reserved2,
+    { "SecurityConfigurationParameters.Reserved2", "pn_io.scm.security_configuration_parameters.reserved2",
+        FT_UINT64, BASE_HEX, NULL, 0xFFFFFFFF00000000,
+        NULL, HFILL }
+    },
     { &hf_pn_io_security_data,
     {   "SecurityData", "pn_io.security_data",
         FT_BYTES, BASE_NONE, NULL, 0x0,
@@ -22948,16 +24653,11 @@ proto_register_pn_io (void)
     },
     { &hf_pn_io_expected_credential_type,
     { "ExpectedCredentialType", "pn_io.expected_credential_type",
-        FT_UINT8, BASE_HEX, VALS(pn_io_credential_id_credential_type), 0x0,
+        FT_UINT32, BASE_HEX | BASE_RANGE_STRING, RVALS(pn_io_devid_domain), 0x0,
         NULL, HFILL }
     },
-    { &hf_pn_io_private_key_length,
-        { "PrivateKeyLength", "pn_io.private_key_length",
-        FT_UINT16, BASE_DEC, NULL, 0x0,
-        NULL, HFILL }
-    },
-    { &hf_pn_io_private_key,
-    { "PrivateKey", "pn_io.private_key",
+    { &hf_pn_io_expected_credential_type_reserved,
+    { "Reserved", "pn_io.expected_credential_type.reserved",
         FT_BYTES, BASE_NONE, NULL, 0x0,
         NULL, HFILL }
     },
@@ -22968,17 +24668,242 @@ proto_register_pn_io (void)
     },
     { &hf_pn_io_certificate,
     { "Certificate", "pn_io.certificate",
-        FT_BYTES, BASE_NONE, NULL, 0x0,
-        NULL, HFILL }
+        FT_BYTES, BASE_NO_DISPLAY_VALUE, NULL, 0x0,
+        "DER-encoded X.509 certificate", HFILL }
     },
     { &hf_pn_io_number_of_entries,
     { "NumberOfEntries", "pn_io.number_of_entries",
         FT_UINT16, BASE_HEX | BASE_RANGE_STRING, RVALS(pn_io_number_of_entries), 0x0,
         NULL, HFILL }
     },
+    { &hf_pn_io_record_policy_set_data,
+    { "RecordPolicySetData", "pn_io.record_policy_set_data",
+        FT_NONE, BASE_NONE, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_ra_condition,
+    { "RACondition", "pn_io.ra_condition",
+        FT_UINT16, BASE_HEX, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_ra_condition_ar_type,
+    { "ARType", "pn_io.ra_condition.ar_type",
+        FT_UINT16, BASE_HEX, VALS(pn_io_ra_condition_ar_type), 0x0003,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_ra_condition_reserved,
+    { "Reserved", "pn_io.ra_condition.reserved",
+        FT_UINT16, BASE_HEX, NULL, 0xFFFC,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_ra_access,
+    { "RAAccess", "pn_io.ra_access",
+        FT_UINT16, BASE_HEX, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_ra_access_type,
+    { "Type", "pn_io.ra_access.type",
+        FT_UINT16, BASE_HEX, VALS(pn_io_ra_access_type), 0x0003,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_ra_access_reserved,
+    { "Reserved", "pn_io.ra_access.reserved",
+        FT_UINT16, BASE_HEX, NULL, 0xFFFC,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_ra_resource_slot,
+    { "RAResourceSlot", "pn_io.ra_resource_slot",
+        FT_UINT32, BASE_HEX, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_ra_resource_slot_start,
+    { "Start", "pn_io.ra_resource_slot.start",
+        FT_UINT32, BASE_HEX, NULL, 0x0000FFFF,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_ra_resource_slot_end,
+    { "End", "pn_io.ra_resource_slot.end",
+        FT_UINT32, BASE_HEX, NULL, 0xFFFF0000,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_ra_resource_subslot,
+    { "RAResourceSubslot", "pn_io.ra_resource_subslot",
+        FT_UINT32, BASE_HEX, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_ra_resource_subslot_start,
+    { "Start", "pn_io.ra_resource_subslot.start",
+        FT_UINT32, BASE_HEX, NULL, 0x0000FFFF,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_ra_resource_subslot_end,
+    { "End", "pn_io.ra_resource_subslot.end",
+        FT_UINT32, BASE_HEX, NULL, 0xFFFF0000,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_ra_resource_index,
+    { "RAResourceIndex", "pn_io.ra_resource_index",
+        FT_UINT32, BASE_HEX, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_ra_resource_index_start,
+    { "Start", "pn_io.ra_resource_index.start",
+        FT_UINT32, BASE_HEX, NULL, 0x0000FFFF,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_ra_resource_index_end,
+    { "End", "pn_io.ra_resource_index.end",
+        FT_UINT32, BASE_HEX, NULL, 0xFFFF0000,
+        NULL, HFILL }
+    },
     { &hf_pn_io_snmp_control,
     { "SNMPControl", "pn_io.snmp_control",
         FT_UINT16, BASE_HEX, VALS(pn_io_snmp_control), 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_clrpc_control,
+    { "CLRPCControl", "pn_io.clrpc_control",
+        FT_UINT16, BASE_HEX, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_clrpc_control_clrpc_control,
+    { "CLRPCControl.CLRPCControl", "pn_io.clrpc_control.clrpc_control",
+        FT_BOOLEAN, 16, TFS(&tfs_pn_io_clrpc_control), 0x0001,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_clrpc_control_iod_interface,
+    { "CLRPCControl.IODinterface", "pn_io.clrpc_control.iod_interface",
+        FT_BOOLEAN, 16, TFS(&tfs_pn_io_clrpc_iod_interface), 0x0002,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_clrpc_control_ioc_interface,
+    { "CLRPCControl.IOCinterface", "pn_io.clrpc_control.ioc_interface",
+        FT_BOOLEAN, 16, TFS(&tfs_pn_io_clrpc_ioc_interface), 0x0004,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_clrpc_control_reserved,
+    { "CLRPCControl.Reserved_1", "pn_io.clrpc_control.reserved_1",
+        FT_UINT16, BASE_HEX, NULL, 0xFFF8,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_dcp_set_control,
+    { "DCPSetControl", "pn_io.dcp_set_control",
+        FT_UINT16, BASE_HEX, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_dcp_set_control_dcp_set_control,
+    { "DCPSetControl.DCPSetControl", "pn_io.dcp_set_control.dcp_set_control",
+        FT_BOOLEAN, 16, TFS(&tfs_pn_io_dcp_set_control), 0x0001,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_dcp_set_control_reserved_1,
+    { "DCPSetControl.Reserved_1", "pn_io.dcp_set_control.reserved_1",
+        FT_UINT16, BASE_HEX, NULL, 0x0002,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_dcp_set_control_set_name_of_station,
+    { "DCPSetControl.SetNameOfStation", "pn_io.dcp_set_control.set_name_of_station",
+        FT_BOOLEAN, 16, TFS(&tfs_pn_io_dcp_set_name_of_station), 0x0004,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_dcp_set_control_reserved_2,
+    { "DCPSetControl.Reserved_2", "pn_io.dcp_set_control.reserved_2",
+        FT_UINT16, BASE_HEX, NULL, 0xFFF8,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_dcp_get_control,
+    { "DCPGetControl", "pn_io.dcp_get_control",
+        FT_UINT16, BASE_HEX, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_dcp_get_control_dcp_get_control,
+    { "DCPGetControl.DCPGetControl", "pn_io.dcp_get_control.dcp_get_control",
+        FT_BOOLEAN, 16, TFS(&tfs_pn_io_dcp_get_control), 0x0001,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_dcp_get_control_reserved_1,
+    { "DCPGetControl.Reserved_1", "pn_io.dcp_get_control.reserved_1",
+        FT_UINT16, BASE_HEX, NULL, 0xFFFE,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_dcp_multicast_control,
+    { "DCPMulticastControl", "pn_io.dcp_multicast_control",
+        FT_UINT16, BASE_HEX, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_dcp_multicast_control_dcp_identify_control,
+    { "DCPMulticastControl.DCPIdentifyControl", "pn_io.dcp_multicast_control.dcp_identify_control",
+        FT_BOOLEAN, 16, TFS(&tfs_pn_io_dcp_identify_control), 0x0001,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_dcp_multicast_control_reserved_1,
+    { "DCPMulticastControl.Reserved_1", "pn_io.dcp_multicast_control.reserved_1",
+        FT_UINT16, BASE_HEX, NULL, 0x00FE,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_dcp_multicast_control_dcp_hello_control,
+    { "DCPMulticastControl.DCPHelloControl", "pn_io.dcp_multicast_control.dcp_hello_control",
+        FT_BOOLEAN, 16, TFS(&tfs_pn_io_dcp_hello_control), 0x0100,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_dcp_multicast_control_reserved_2,
+    { "DCPMulticastControl.Reserved_2", "pn_io.dcp_multicast_control.reserved_2",
+        FT_UINT16, BASE_HEX, NULL, 0xFE00,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_lockdown_control,
+    { "LockdownControl", "pn_io.lockdown_control",
+        FT_UINT16, BASE_HEX, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_lockdown_control_protectable_protocols,
+    { "LockdownControl.ProtectableProtocols", "pn_io.lockdown_control.protectable_protocols",
+        FT_UINT16, BASE_HEX, VALS(pn_io_lockdown_control_access_vals), 0x0003,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_lockdown_control_non_protectable_protocols,
+    { "LockdownControl.NonProtectableProtocols", "pn_io.lockdown_control.non_protectable_protocols",
+        FT_UINT16, BASE_HEX, VALS(pn_io_lockdown_control_access_vals), 0x000C,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_lockdown_control_reserved,
+    { "LockdownControl.Reserved", "pn_io.lockdown_control.reserved",
+        FT_UINT16, BASE_HEX, NULL, 0xFFF0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_port_control,
+    { "PortControl", "pn_io.port_control",
+        FT_UINT16, BASE_HEX, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_port_control_plain_tcp_server_port,
+    { "PortControl.PlainTCPServerPort", "pn_io.port_control.plain_tcp_server_port",
+        FT_UINT16, BASE_HEX, VALS(pn_io_port_control_enable_vals), 0x0003,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_port_control_plain_tcp_calling_home_port,
+    { "PortControl.PlainTCPCallingHomePort", "pn_io.port_control.plain_tcp_calling_home_port",
+        FT_UINT16, BASE_HEX, VALS(pn_io_port_control_enable_vals), 0x000C,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_port_control_reserved_1,
+    { "PortControl.Reserved_1", "pn_io.port_control.reserved_1",
+        FT_UINT16, BASE_HEX, NULL, 0x00F0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_port_control_plain_rtav3_server_sap,
+    { "PortControl.PlainRTAv3ServerSAP", "pn_io.port_control.plain_rtav3_server_sap",
+        FT_UINT16, BASE_HEX, VALS(pn_io_port_control_enable_vals), 0x0300,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_port_control_plain_rtav3_calling_home_sap,
+    { "PortControl.PlainRTAv3CallingHomeSAP", "pn_io.port_control.plain_rtav3_calling_home_sap",
+        FT_UINT16, BASE_HEX, VALS(pn_io_port_control_enable_vals), 0x0C00,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_port_control_reserved_2,
+    { "PortControl.Reserved_2", "pn_io.port_control.reserved_2",
+        FT_UINT16, BASE_HEX, NULL, 0xF000,
         NULL, HFILL }
     },
     { &hf_pn_io_snmp_community_name_length,
@@ -23008,7 +24933,12 @@ proto_register_pn_io (void)
     },
     { &hf_pn_io_certification_request,
     { "Certification Request", "pn_io.certification_request",
-        FT_STRING, BASE_NONE, NULL, 0x0,
+        FT_BYTES, BASE_NONE, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_certification_request_information,
+    { "Certification Request Information", "pn_io.certification_request_information",
+        FT_BYTES, BASE_NONE, NULL, 0x0,
         NULL, HFILL }
     },
     { &hf_pn_io_eap_data,
@@ -23016,9 +24946,9 @@ proto_register_pn_io (void)
           FT_BYTES, BASE_NONE, NULL, 0x00,
           NULL, HFILL }
     },
-    { &hf_pn_io_security_pdu,
-    { "Security", "pn_io.security",
-        FT_NONE, BASE_NONE, NULL, 0,
+    { &hf_pn_io_actual_credential_type,
+    { "ActualCredentialType", "pn_io.actual_credential_type",
+        FT_UINT32, BASE_DEC, VALS(pn_io_credential_id_credential_type), 0,
         NULL, HFILL }},
     { &hf_pn_io_managing_roles_pdu,
     { "ManagingRoles", "pn_io.managing_roles",
@@ -23046,8 +24976,8 @@ proto_register_pn_io (void)
         NULL, HFILL }},
 
     /* SXP block fields */
-    { &hf_pn_io_sxp_destination_endpoint,
-      { "SXP-Destination-Endpoint", "pn_io.sxp.destination_endpoint",
+    { &hf_pn_io_sxp_endpoint,
+      { "SXP-Endpoint", "pn_io.sxp.endpoint",
         FT_NONE, BASE_NONE, NULL, 0x0,
         NULL, HFILL }},
     { &hf_pn_io_sxp_endpoint_id,
@@ -23245,6 +25175,8 @@ proto_register_pn_io (void)
         &ett_pn_io_dcp_boundary,
         &ett_pn_io_credential_id,
         &ett_pn_io_security,
+        &ett_pn_io_certification_request,
+        &ett_pn_io_certification_request_information,
         &ett_pn_io_security_configuration_parameters,
         &ett_pn_io_security_features,
         &ett_pn_io_security_capability,
@@ -23266,7 +25198,7 @@ proto_register_pn_io (void)
         &ett_pn_io_pe_measurement_value,
         &ett_pn_io_pe_operational_mode,
         &ett_pn_io_neighbor,
-		&ett_pn_io_nme_domain_vid_config,
+        &ett_pn_io_nme_domain_vid_config,
         &ett_pn_io_nme_name_address,
         &ett_pn_io_traffic_class_translate_entry,
         &ett_pn_io_cim_station_port_status,
@@ -23276,7 +25208,11 @@ proto_register_pn_io (void)
         &ett_pn_io_port_ingress_rate_limiter,
         &ett_pn_io_port_queue_egress_rate_limiter,
         &ett_pn_io_time_sync_properties,
-		&ett_pn_io_cim_station_element_id,
+        &ett_pn_io_cim_station_element_id,
+        &ett_pn_io_cim_capability_entry,
+        &ett_pn_io_cim_capability_id,
+        &ett_pn_io_cim_control_command,
+        &ett_pn_io_record_policy_set_data,
         &ett_pn_io_snmp_command_name,
         &ett_pn_io_managing_roles,
         &ett_pn_io_usage_roles,
@@ -23320,6 +25256,7 @@ proto_register_pn_io (void)
     proto_pn_io_implicitar = proto_register_protocol_in_name_only("PROFINET IO (Implicit Ar)", "PNIO (Implicit Ar)", "pn_io_implicitar", proto_pn_io, FT_PROTOCOL);
     proto_pn_io_apdu_status = proto_register_protocol_in_name_only("PROFINET IO (Apdu Status)", "PNIO (Apdu Status)", "pn_io_apdu_status", proto_pn_io, FT_PROTOCOL);
     proto_pn_io_time_aware_status = proto_register_protocol_in_name_only("PROFINET IO (Time Aware Status)", "PNIO (Time Aware Status)", "pn_io_time_aware_status", proto_pn_io, FT_PROTOCOL);
+    proto_pn_io_station_info = proto_register_protocol_in_name_only("PROFINET IO (Station Info)", "PNIO (Station Info)", "pn_io_station_info", proto_pn_io, FT_PROTOCOL);
 
     proto_register_field_array (proto_pn_io, hf, array_length (hf));
     proto_register_subtree_array (ett, array_length (ett));
@@ -23372,6 +25309,10 @@ proto_reg_handoff_pn_io (void)
     // find and add eap dissector
     eap_handle = find_dissector_add_dependency("eap", proto_pn_io);
 
+    /* PKCS#10 CSR + CRI dissectors for SecurityOperation 0x0006 */
+    pkcs10_handle = find_dissector_add_dependency("pkcs10", proto_pn_io);
+    pkcs10_cri_handle = find_dissector_add_dependency("pkcs10.cri", proto_pn_io);
+
     /* Register the protocols as dcerpc */
     dcerpc_init_uuid (proto_pn_io_device, ett_pn_io, &uuid_pn_io_device, ver_pn_io_device, pn_io_dissectors, hf_pn_io_opnum);
     dcerpc_init_uuid (proto_pn_io_controller, ett_pn_io, &uuid_pn_io_controller, ver_pn_io_controller, pn_io_dissectors, hf_pn_io_opnum);
@@ -23379,7 +25320,7 @@ proto_reg_handoff_pn_io (void)
     dcerpc_init_uuid (proto_pn_io_parameterserver, ett_pn_io, &uuid_pn_io_parameterserver, ver_pn_io_parameterserver, pn_io_dissectors, hf_pn_io_opnum);
     dcerpc_init_uuid (proto_pn_io_implicitar, ett_pn_io, &uuid_pn_io_implicitar, ver_pn_io_implicitar, pn_io_dissectors, hf_pn_io_opnum);
 
-    register_ber_oid_dissector("1.3.6.1.4.1.24686.1",   dissect_PnoSecurity_PDU, proto_pn_io, "id-pno-security");
+    register_ber_oid_dissector("1.3.6.1.4.1.24686.1.0", dissect_PnoActualCredentialType_PDU, proto_pn_io, "id-pno-actualCredentialType");
     register_ber_oid_dissector("1.3.6.1.4.1.24686.1.1", dissect_PnoManagingRoles_PDU, proto_pn_io, "id-pno-managingRoles");
     register_ber_oid_dissector("1.3.6.1.4.1.24686.1.2", dissect_PnoUsageRoles_PDU, proto_pn_io, "id-pno-usageRoles");
     register_ber_oid_dissector("1.3.6.1.4.1.24686.1.3", dissect_PnouniformComponentIdentifier_PDU, proto_pn_io, "id-pno-uniformComponentIdentifier");

@@ -2234,7 +2234,7 @@ dissect_zcl_price_get_credit_payment(tvbuff_t *tvb, proto_tree *tree, unsigned *
 static void
 dissect_zcl_price_publish_price(tvbuff_t *tvb, proto_tree *tree, unsigned *offset)
 {
-    int length;
+    unsigned length;
 
     static int * const trailing_digit[] = {
         &hf_zbee_zcl_price_tier,
@@ -2484,7 +2484,7 @@ dissect_zcl_price_publish_calorific_value(tvbuff_t *tvb, proto_tree *tree, unsig
 static void
 dissect_zcl_price_publish_tariff_information(tvbuff_t *tvb, proto_tree *tree, unsigned *offset)
 {
-    int length;
+    unsigned length;
 
     static int * const price_trailing_digit[] = {
         &hf_zbee_zcl_price_tariff_information_price_trailing_digit,
@@ -2743,7 +2743,7 @@ static void
 dissect_zcl_price_publish_tier_labels(tvbuff_t *tvb, proto_tree *tree, unsigned *offset)
 {
     uint8_t number_of_labels;
-    int length;
+    unsigned length;
 
     /* Provider ID */
     proto_tree_add_item(tree, hf_zbee_zcl_price_provider_id, tvb, *offset, 4, ENC_LITTLE_ENDIAN);
@@ -2916,7 +2916,7 @@ dissect_zcl_price_publish_cpp_event(tvbuff_t *tvb, proto_tree *tree, unsigned *o
 static void
 dissect_zcl_price_publish_credit_payment(tvbuff_t *tvb, proto_tree *tree, unsigned *offset)
 {
-    int length;
+    unsigned length;
 
     /* Provider ID */
     proto_tree_add_item(tree, hf_zbee_zcl_price_provider_id, tvb, *offset, 4, ENC_LITTLE_ENDIAN);
@@ -4079,7 +4079,7 @@ dissect_zcl_drlc_get_scheduled_events(tvbuff_t *tvb, proto_tree *tree, unsigned 
     if (rem_len > 3) {
         /* Issuer Event ID */
         proto_tree_add_item(tree, hf_zbee_zcl_drlc_get_scheduled_events_issuer_event_id, tvb,
-                            *offset, rem_len, ENC_LITTLE_ENDIAN);
+                            *offset, 4, ENC_LITTLE_ENDIAN);
         *offset += 4;
     }
 } /*dissect_zcl_drlc_report_event_status*/
@@ -4376,7 +4376,7 @@ proto_register_zbee_zcl_drlc(void)
             { "Signature", "zbee_zcl_se.drlc.report_event.signature",
             FT_BYTES, BASE_NONE, NULL, 0x0, NULL, HFILL } },
 
-        { & hf_zbee_zcl_drlc_get_scheduled_events_earliest_end_time,
+        { &hf_zbee_zcl_drlc_get_scheduled_events_earliest_end_time,
             { "Earliest End Time", "zbee_zcl_se.drlc.get_scheduled_events.earliest_end_time",
             FT_ABSOLUTE_TIME, ABSOLUTE_TIME_UTC, TIME_VALS(now_strings), 0x0, NULL, HFILL } },
 
@@ -4386,7 +4386,7 @@ proto_register_zbee_zcl_drlc(void)
 
         { &hf_zbee_zcl_drlc_get_scheduled_events_issuer_event_id,
             { "Minimum Issuer Event ID", "zbee_zcl_se.drlc.get_scheduled_events.issuer_event_id",
-            FT_UINT8, BASE_HEX, NULL, 0x0, NULL, HFILL } },
+            FT_UINT32, BASE_HEX, NULL, 0x0, NULL, HFILL } },
     };
 
     /* ZCL DRLC subtrees */
@@ -6596,7 +6596,7 @@ dissect_zcl_met_get_profile_response(tvbuff_t *tvb, proto_tree *tree, unsigned *
 {
 
     /* End Time */
-    proto_tree_add_item(tree, hf_zbee_zcl_met_get_profile_response_end_time, tvb, *offset, 4, ENC_LITTLE_ENDIAN);
+    proto_tree_add_item(tree, hf_zbee_zcl_met_get_profile_response_end_time, tvb, *offset, 4, ENC_TIME_ZBEE_ZCL|ENC_LITTLE_ENDIAN);
     *offset += 4;
 
     /* Status */
@@ -6918,8 +6918,7 @@ dissect_zcl_met_get_notified_msg(tvbuff_t *tvb, proto_tree *tree, unsigned *offs
     *offset += 1;
 
     /* Notification Flag attribute ID */
-    noti_flags_number = tvb_get_uint16(tvb, *offset, ENC_LITTLE_ENDIAN);
-    proto_tree_add_item(tree, hf_zbee_zcl_met_get_notified_msg_notification_flag_attribute_id, tvb, *offset, 2, ENC_LITTLE_ENDIAN);
+    proto_tree_add_item_ret_uint16(tree, hf_zbee_zcl_met_get_notified_msg_notification_flag_attribute_id, tvb, *offset, 2, ENC_LITTLE_ENDIAN, &noti_flags_number);
     *offset += 2;
 
     dissect_zcl_met_notification_flags(tvb, tree, offset, noti_flags_number);
@@ -8031,7 +8030,7 @@ dissect_zbee_zcl_msg(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* 
 static void
 dissect_zcl_msg_display(tvbuff_t *tvb, proto_tree *tree, unsigned *offset)
 {
-    int msg_len;
+    unsigned msg_len;
 
     static int * const message_ctrl_flags[] = {
         &hf_zbee_zcl_msg_ctrl_tx,
@@ -8056,7 +8055,7 @@ dissect_zcl_msg_display(tvbuff_t *tvb, proto_tree *tree, unsigned *offset)
     *offset += 1;
 
     /* Start Time */
-    proto_tree_add_item(tree, hf_zbee_zcl_msg_start_time, tvb, *offset, 4, ENC_LITTLE_ENDIAN);
+    proto_tree_add_item(tree, hf_zbee_zcl_msg_start_time, tvb, *offset, 4, ENC_TIME_ZBEE_ZCL|ENC_LITTLE_ENDIAN);
     *offset += 4;
 
     /* Duration In Minutes*/
@@ -8143,7 +8142,7 @@ dissect_zcl_msg_get_cancel(tvbuff_t *tvb, proto_tree *tree, unsigned *offset)
 static void
 dissect_zcl_msg_confirm(tvbuff_t *tvb, proto_tree *tree, unsigned *offset)
 {
-    int msg_len;
+    unsigned msg_len;
 
     /* Message ID */
     proto_tree_add_item(tree, hf_zbee_zcl_msg_message_id, tvb, *offset, 4, ENC_LITTLE_ENDIAN);
@@ -8236,7 +8235,7 @@ proto_register_zbee_zcl_msg(void)
 /* End of 'Extended Message Control' fields */
 
         { &hf_zbee_zcl_msg_start_time,
-            { "Start Time", "zbee_zcl_se.msg.message.start_time", FT_ABSOLUTE_TIME, ABSOLUTE_TIME_UTC, NULL,
+            { "Start Time", "zbee_zcl_se.msg.message.start_time", FT_ABSOLUTE_TIME, ABSOLUTE_TIME_UTC, TIME_VALS(now_strings),
             0x00, NULL, HFILL } },
 
         { &hf_zbee_zcl_msg_duration,
@@ -9459,14 +9458,14 @@ dissect_zcl_pp_select_available_emergency_credit(tvbuff_t *tvb, proto_tree *tree
 static void
 dissect_zcl_pp_change_debt(tvbuff_t *tvb, proto_tree *tree, unsigned *offset)
 {
-    uint8_t label_length;
+    unsigned label_length;
 
     /* Issuer Event ID */
     proto_tree_add_item(tree, hf_zbee_zcl_pp_change_debt_issuer_event_id, tvb, *offset, 4, ENC_LITTLE_ENDIAN);
     *offset += 4;
 
     /* Debt Label */
-    label_length = tvb_get_uint8(tvb, *offset) + 1;
+    label_length = (unsigned)tvb_get_uint8(tvb, *offset) + 1;
     proto_tree_add_item(tree, hf_zbee_zcl_pp_change_debt_label, tvb, *offset, label_length, ENC_NA);
     *offset += label_length;
 
@@ -9540,7 +9539,7 @@ dissect_zcl_pp_emergency_credit_setup(tvbuff_t *tvb, proto_tree *tree, unsigned 
 static void
 dissect_zcl_pp_consumer_top_up(tvbuff_t *tvb, proto_tree *tree, unsigned *offset)
 {
-    int length;
+    unsigned length;
 
     /* Originating Device */
     proto_tree_add_item(tree, hf_zbee_zcl_pp_consumer_top_up_originating_device, tvb, *offset, 1, ENC_NA);
@@ -9865,7 +9864,7 @@ static void
 dissect_zcl_pp_publish_top_up_log(tvbuff_t *tvb, proto_tree *tree, unsigned *offset)
 {
     unsigned i = 0;
-    int length;
+    unsigned length;
     proto_tree *sub_tree;
 
     /* Command Index */
@@ -11357,7 +11356,7 @@ dissect_zcl_calendar_get_special_days(tvbuff_t *tvb, proto_tree *tree, unsigned 
 static void
 dissect_zcl_calendar_publish_calendar(tvbuff_t *tvb, proto_tree *tree, unsigned *offset)
 {
-    int length;
+    unsigned length;
 
     /* Provider Id */
     proto_tree_add_item(tree, hf_zbee_zcl_calendar_provider_id, tvb, *offset, 4, ENC_LITTLE_ENDIAN);
@@ -11430,8 +11429,7 @@ dissect_zcl_calendar_publish_day_profile(tvbuff_t *tvb, proto_tree *tree, unsign
     *offset += 1;
 
     /* Total Number of Schedule Entries */
-    schedule_entries_count = tvb_get_uint8(tvb, *offset);
-    proto_tree_add_item(tree, hf_zbee_zcl_calendar_total_number_of_schedule_entries, tvb, *offset, 1, ENC_NA);
+    proto_tree_add_item_ret_uint8(tree, hf_zbee_zcl_calendar_total_number_of_schedule_entries, tvb, *offset, 1, ENC_NA, &schedule_entries_count);
     *offset += 1;
 
     /* Command Index */
@@ -11606,8 +11604,7 @@ dissect_zcl_calendar_publish_special_days(tvbuff_t *tvb, proto_tree *tree, unsig
     *offset += 1;
 
     /* Total Number of Special Days */
-    total_special_days_count = tvb_get_uint8(tvb, *offset);
-    proto_tree_add_item(tree, hf_zbee_zcl_calendar_total_number_of_special_days, tvb, *offset, 1, ENC_NA);
+    proto_tree_add_item_ret_uint8(tree, hf_zbee_zcl_calendar_total_number_of_special_days, tvb, *offset, 1, ENC_NA, &total_special_days_count);
     *offset += 1;
 
     /* Command Index */
@@ -12085,7 +12082,7 @@ dissect_zbee_zcl_daily_schedule(tvbuff_t *tvb, packet_info *pinfo, proto_tree *t
 static void
 dissect_zcl_daily_schedule_publish_schedule(tvbuff_t *tvb, proto_tree *tree, unsigned *offset)
 {
-    int length;
+    unsigned length;
 
     /* Provider Id */
     proto_tree_add_item(tree, hf_zbee_zcl_daily_schedule_provider_id, tvb, *offset, 4, ENC_LITTLE_ENDIAN);
@@ -12142,8 +12139,7 @@ dissect_zcl_daily_schedule_publish_day_profile(tvbuff_t *tvb, proto_tree *tree, 
     *offset += 4;
 
     /* Total Number of Schedule Entries */
-    schedule_entries_count = tvb_get_uint8(tvb, *offset);
-    proto_tree_add_item(tree, hf_zbee_zcl_daily_schedule_total_number_of_schedule_entries, tvb, *offset, 1, ENC_NA);
+    proto_tree_add_item_ret_uint8(tree, hf_zbee_zcl_daily_schedule_total_number_of_schedule_entries, tvb, *offset, 1, ENC_NA, &schedule_entries_count);
     *offset += 1;
 
     /* Command Index */
@@ -12155,8 +12151,7 @@ dissect_zcl_daily_schedule_publish_day_profile(tvbuff_t *tvb, proto_tree *tree, 
     *offset += 1;
 
     /* Calendar Type */
-    calendar_type = tvb_get_uint8(tvb, *offset);
-    proto_tree_add_item(tree, hf_zbee_zcl_daily_schedule_type, tvb, *offset, 1, ENC_NA);
+    proto_tree_add_item_ret_uint8(tree, hf_zbee_zcl_daily_schedule_type, tvb, *offset, 1, ENC_NA, &calendar_type);
     *offset += 1;
 
     for (int i = 0; tvb_reported_length_remaining(tvb, *offset) >= 4 && i < schedule_entries_count; i++) {
@@ -13173,7 +13168,7 @@ dissect_zcl_device_management_publish_change_of_tenancy(proto_tree *tree, tvbuff
 
     /* Proposed Tenancy Change Control */
     proto_tree_add_bitmask(tree, tvb, *offset, hf_zbee_zcl_device_management_publish_change_of_tenancy_proposed_tenancy_change_control,
-                               ett_zbee_zcl_device_management_proposed_tenancy_change_control, hf_zbee_zcl_device_management_publish_change_of_tenancy_proposed_tenancy_change_control_flags, ENC_NA);
+                               ett_zbee_zcl_device_management_proposed_tenancy_change_control, hf_zbee_zcl_device_management_publish_change_of_tenancy_proposed_tenancy_change_control_flags, ENC_LITTLE_ENDIAN);
     *offset += 4;
 
 } /*dissect_zcl_device_management_publish_change_of_tenancy*/
@@ -13188,8 +13183,8 @@ dissect_zcl_device_management_publish_change_of_tenancy(proto_tree *tree, tvbuff
 static void
 dissect_zcl_device_management_publish_change_of_supplier(proto_tree *tree, tvbuff_t *tvb, unsigned *offset)
 {
-    int name_length;
-    int detail_length;
+    unsigned name_length;
+    unsigned detail_length;
 
     /* Current Provider ID */
     proto_tree_add_item(tree, hf_zbee_zcl_device_management_publish_change_of_supplier_current_provider_id, tvb, *offset, 4, ENC_LITTLE_ENDIAN);
@@ -13235,7 +13230,7 @@ dissect_zcl_device_management_publish_change_of_supplier(proto_tree *tree, tvbuf
 static void
 dissect_zcl_device_management_request_new_password_response(proto_tree *tree, tvbuff_t *tvb, unsigned *offset)
 {
-    int      password_length;
+    unsigned password_length;
 
     /* Issuer Event ID */
     proto_tree_add_item(tree, hf_zbee_zcl_device_management_request_new_password_issuer_event_id, tvb, *offset, 4, ENC_LITTLE_ENDIAN);
@@ -13246,8 +13241,7 @@ dissect_zcl_device_management_request_new_password_response(proto_tree *tree, tv
     *offset += 4;
 
     /* Duration in minutes */
-    /* TODO: if really big endian, should use ENC_BIG_ENDIAN.. */
-    proto_tree_add_item(tree, hf_zbee_zcl_device_management_request_new_password_duration_in_minutes, tvb, *offset, 2, ENC_BIG_ENDIAN);
+    proto_tree_add_item(tree, hf_zbee_zcl_device_management_request_new_password_duration_in_minutes, tvb, *offset, 2, ENC_LITTLE_ENDIAN);
     *offset += 2;
 
     /* Password Type */
@@ -13270,7 +13264,7 @@ dissect_zcl_device_management_request_new_password_response(proto_tree *tree, tv
 static void
 dissect_zcl_device_management_update_site_id(proto_tree *tree, tvbuff_t *tvb, unsigned *offset)
 {
-    int      siteid_length;
+    unsigned siteid_length;
 
     /* Issuer Event ID */
     proto_tree_add_item(tree, hf_zbee_zcl_device_management_update_site_id_issuer_event_id, tvb, *offset, 4, ENC_LITTLE_ENDIAN);
@@ -13317,8 +13311,7 @@ dissect_zcl_device_management_set_event_configuration(proto_tree *tree, tvbuff_t
     *offset += 1;
 
     /* Configuration Control */
-    config_control = tvb_get_uint8(tvb, *offset);
-    proto_tree_add_item(tree, hf_zbee_zcl_device_management_set_event_configuration_configuration_control, tvb, *offset, 1, ENC_NA);
+    proto_tree_add_item_ret_uint8(tree, hf_zbee_zcl_device_management_set_event_configuration_configuration_control, tvb, *offset, 1, ENC_NA, &config_control);
     *offset += 1;
 
     /* Event Configuration Payload */
@@ -13377,7 +13370,7 @@ dissect_zcl_device_management_get_event_configuration(proto_tree *tree, tvbuff_t
 static void
 dissect_zcl_device_management_update_cin(proto_tree *tree, tvbuff_t *tvb, unsigned *offset)
 {
-    int      customer_id_length;
+    unsigned customer_id_length;
 
     /* Issuer Event ID */
     proto_tree_add_item(tree, hf_zbee_zcl_device_management_update_cin_issuer_event_id, tvb, *offset, 4, ENC_LITTLE_ENDIAN);
@@ -14053,7 +14046,7 @@ dissect_zcl_events_clear_event_log_request(tvbuff_t *tvb, proto_tree *tree, unsi
 static void
 dissect_zcl_events_publish_event(tvbuff_t *tvb, proto_tree *tree, unsigned *offset)
 {
-    int         length;
+    unsigned    length;
 
     if (gPREF_zbee_se_protocol_version >= ZBEE_SE_VERSION_1_2) {
         /* Log ID - Introduced from ZCL version 1.2 */
@@ -14089,7 +14082,7 @@ static void
 dissect_zcl_events_publish_event_log(tvbuff_t *tvb, proto_tree *tree, unsigned *offset)
 {
     proto_tree* event_log_tree;
-    int         length;
+    unsigned    length;
 
     /* Total Number of Matching Events */
     proto_tree_add_item(tree, hf_zbee_zcl_events_publish_event_log_total_number_of_matching_events, tvb, *offset, 2, ENC_LITTLE_ENDIAN);
@@ -14461,8 +14454,7 @@ dissect_zcl_mdu_pairing_response(tvbuff_t *tvb, proto_tree *tree, unsigned *offs
     *offset += 4;
 
     /* Total Number of Devices */
-    devices_num = tvb_get_uint8(tvb, *offset);
-    proto_tree_add_item(tree, hf_zbee_zcl_mdu_pairing_total_devices_number, tvb, *offset, 1, ENC_NA);
+    proto_tree_add_item_ret_uint8(tree, hf_zbee_zcl_mdu_pairing_total_devices_number, tvb, *offset, 1, ENC_NA, &devices_num);
     *offset += 1;
 
     /* Command index */
@@ -14971,7 +14963,7 @@ static void
 dissect_zcl_ke_suite2_certificate(tvbuff_t *tvb, proto_tree *tree, unsigned *offset)
 {
     nstime_t      valid_from_time;
-    nstime_t      valid_to_time;
+    nstime_t      valid_to_time = NSTIME_INIT_ZERO;
     uint32_t      valid_to;
     uint8_t       key_usage;
     proto_tree   *usage_tree;

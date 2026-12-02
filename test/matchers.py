@@ -9,7 +9,8 @@
 
 import re
 
-class MatchAny(object):
+
+class MatchAny:
     '''Matches any other value.'''
 
     def __init__(self, type=None):
@@ -19,10 +20,10 @@ class MatchAny(object):
         return self.type is None or self.type is type(other)
 
     def __repr__(self):
-        return '<MatchAny type=%s>' % (self.type.__name__,)
+        return f'<MatchAny type={self.type.__name__}>'
 
 
-class MatchObject(object):
+class MatchObject:
     '''Matches all expected fields of an object, ignoring excess others.'''
 
     def __init__(self, fields):
@@ -32,10 +33,10 @@ class MatchObject(object):
         return all(other.get(k) == v for k, v in self.fields.items())
 
     def __repr__(self):
-        return '<MatchObject fields=%r>' % (self.fields,)
+        return f'<MatchObject fields={self.fields!r}>'
 
 
-class MatchList(object):
+class MatchList:
     '''Matches elements of a list. Optionally checks list length.'''
 
     def __init__(self, item, n=None, match_element=all):
@@ -49,11 +50,10 @@ class MatchList(object):
         return self.match_element(self.item == elm for elm in other)
 
     def __repr__(self):
-        return '<MatchList item=%r n=%r match_element=%s>' % \
-                (self.item, self.n, self.match_element.__name__)
+        return f'<MatchList item={self.item!r} n={self.n!r} match_element={self.match_element.__name__}>'
 
 
-class MatchRegExp(object):
+class MatchRegExp:
     '''Matches a string against a regular expression.'''
 
     def __init__(self, pattern):
@@ -63,4 +63,4 @@ class MatchRegExp(object):
         return type(other) is str and re.match(self.pattern, other)
 
     def __repr__(self):
-        return '<MatchRegExp pattern=%r>' % (self.pattern)
+        return f'<MatchRegExp pattern={self.pattern!r}>'

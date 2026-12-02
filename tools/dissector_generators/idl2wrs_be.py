@@ -40,15 +40,13 @@
 
 """Wireshark IDL compiler back-end."""
 
-from __future__ import print_function
 
+import contextlib
 import sys
 from os import path
-import contextlib
-
-from omniidl import idlast, idltype, output
 
 from idl2wrs_gen import wireshark_gen_C
+from omniidl import idlast, idltype, output
 
 
 class WiresharkVisitor:
@@ -195,9 +193,8 @@ class WiresharkVisitor:
         if unnode not in self.unlist:
             self.unlist.append(unnode)  # store union node if unique
 
-            if unnode.constrType():  # enum defined within switch type
-                if isinstance(unnode.switchType(), idltype.Declared):
-                    self.visitDeclared(unnode.switchType())
+            if unnode.constrType() and isinstance(unnode.switchType(), idltype.Declared):
+                self.visitDeclared(unnode.switchType())
 
             for c in unnode.cases():
                 ct = c.caseType()

@@ -16,9 +16,6 @@
 #include <wsutil/array.h>
 #include <wsutil/ws_assert.h>
 
-static void
-debug_register(GSList *reg, uint32_t num);
-
 const char *
 dfvm_opcode_tostr(dfvm_opcode_t code)
 {
@@ -71,6 +68,8 @@ dfvm_opcode_tostr(dfvm_opcode_t code)
 		case DFVM_STACK_PUSH:		return "STACK_PUSH";
 		case DFVM_STACK_POP:		return "STACK_POP";
 		case DFVM_NOT_ALL_ZERO:		return "NOT_ALL_ZERO";
+		case DFVM_SAVE_ACCUM:		return "SAVE_ACCUM";
+		case DFVM_XOR_SAVED:		return "XOR_SAVED";
 		case DFVM_NO_OP:		return "NO_OP";
 	}
 	return "(fix-opcode-string)";
@@ -617,6 +616,11 @@ append_op_args(wmem_strbuf_t *buf, dfvm_insn_t *insn, GSList **stack_print,
 		case DFVM_IF_TRUE_GOTO:
 		case DFVM_IF_FALSE_GOTO:
 			wmem_strbuf_append_printf(buf, "%u", arg1->value.numeric);
+			break;
+
+		case DFVM_SAVE_ACCUM:
+		case DFVM_XOR_SAVED:
+			wmem_strbuf_append_printf(buf, "S%u", arg1->value.numeric);
 			break;
 
 		case DFVM_RETURN:
@@ -1345,32 +1349,6 @@ static void debug_op_error(const fvalue_t *v1, const fvalue_t *v2, const char *o
 	g_free(s2);
 }
 
-/* Used for temporary debugging only, don't leave in production code (at
- * a minimum WS_DEBUG_HERE must be replaced by another log level). */
-static void _U_
-debug_register(GSList *reg, uint32_t num)
-{
-	wmem_strbuf_t *buf;
-	GSList *l;
-	char *s;
-
-	buf = wmem_strbuf_new(NULL, NULL);
-
-	wmem_strbuf_append_printf(buf, "Reg#%"PRIu32" = { ", num);
-	for (l = reg; l != NULL; l = l->next) {
-		s = fvalue_to_debug_repr(NULL, l->data);
-		wmem_strbuf_append_printf(buf, "%s <%s>", s, fvalue_type_name(l->data));
-		g_free(s);
-		if (l->next != NULL) {
-			wmem_strbuf_append(buf, ", ");
-		}
-	}
-	wmem_strbuf_append_c(buf, '}');
-	WS_DEBUG_HERE("%s", wmem_strbuf_get_str(buf));
-	wmem_strbuf_destroy(buf);
-}
-
-
 typedef fvalue_t* (*DFVMBinaryFunc)(const fvalue_t*, const fvalue_t*, char **);
 
 static void
@@ -1383,7 +1361,7 @@ mk_binary_internal(DFVMBinaryFunc func, GPtrArray *fv1, GPtrArray *fv2, df_cell_
 		for (size_t j = 0; j < fv2->len; j++) {
 			result = func(fv1->pdata[i], fv2->pdata[j], &err_msg);
 			if (result == NULL) {
-				debug_op_error(fv1->pdata[i], fv2->pdata[i], "&", err_msg);
+				debug_op_error(fv1->pdata[i], fv2->pdata[j], "&", err_msg);
 				g_free(err_msg);
 				err_msg = NULL;
 			}
@@ -1425,7 +1403,6 @@ mk_binary(dfilter_t *df, DFVMBinaryFunc func,
 	df_cell_init(to_rp, true);
 
 	mk_binary_internal(func, val1, val2, to_rp);
-	//debug_register(result, to_arg->value.numeric);
 }
 
 static void
@@ -1732,6 +1709,14 @@ dfvm_apply_full(dfilter_t *df, proto_tree *tree, GPtrArray **fvals)
 
 			case DFVM_NOT_ALL_ZERO:
 				accum = !all_zero(df, arg1);
+				break;
+
+			case DFVM_SAVE_ACCUM:
+				df->saved_accums[arg1->value.numeric] = accum;
+				break;
+
+			case DFVM_XOR_SAVED:
+				accum = accum != df->saved_accums[arg1->value.numeric];
 				break;
 
 			case DFVM_ALL_CONTAINS:

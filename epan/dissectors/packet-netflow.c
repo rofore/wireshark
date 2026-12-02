@@ -132,6 +132,7 @@
 #include <epan/sminmpec.h>
 #include <epan/to_str.h>
 #include <epan/expert.h>
+#include <epan/exceptions.h>
 #include <epan/addr_resolv.h>
 #include <epan/conversation.h>
 #include <epan/proto_data.h>
@@ -144,6 +145,7 @@
 #include "packet-tcp.h"
 #include "packet-udp.h"
 #include "packet-ntp.h"
+#include "packet-e212.h"
 
 void proto_register_netflow(void);
 void proto_reg_handoff_netflow(void);
@@ -1812,6 +1814,20 @@ static const value_string v10_template_types_ixia[] = {
     {  384, "Mobile Network Name"},
     {  385, "IMEI Mobile Device Model"},
     {  386, "IMEI Mobile Device Manufacturer"},
+    {  387, "Tunnel Interface Name"},
+    {  510, "HTTP Body"},
+    {  523, "TLS Client Hello Bytes"},
+    {  524, "TLS Client Key Share Groups"},
+    {  525, "TLS Client Signature Algorithms Offered"},
+    {  526, "TLS Client Supported Groups"},
+    {  527, "TLS Handshake Alert Code"},
+    {  528, "TLS Handshake Duration (ms)"},
+    {  529, "TLS Handshake Failure Reason"},
+    {  530, "TLS Hello Retry Request"},
+    {  531, "TLS Key Exchange Group"},
+    {  532, "TLS Key Exchange Group ID"},
+    {  533, "TLS Signature Algorithm"},
+    {  534, "TLS Version"},
     { 0, NULL }
 };
 static value_string_ext v10_template_types_ixia_ext = VALUE_STRING_EXT_INIT(v10_template_types_ixia);
@@ -3686,6 +3702,18 @@ static int      hf_pie_ixia_http_alt_svc;
 static int      hf_pie_ixia_unidirectional;
 static int      hf_pie_ixia_http_tls_server_rand;
 static int      hf_pie_ixia_http_tls_session_id;
+static int      hf_pie_ixia_tls_client_hello_bytes;
+static int      hf_pie_ixia_tls_client_key_share_groups;
+static int      hf_pie_ixia_tls_client_sig_algs_offered;
+static int      hf_pie_ixia_tls_client_supported_groups;
+static int      hf_pie_ixia_tls_handshake_alert_code;
+static int      hf_pie_ixia_tls_handshake_duration_ms;
+static int      hf_pie_ixia_tls_handshake_failure_reason;
+static int      hf_pie_ixia_tls_hello_retry_request;
+static int      hf_pie_ixia_tls_key_exchange_group;
+static int      hf_pie_ixia_tls_key_exchange_group_id;
+static int      hf_pie_ixia_tls_signature_algorithm;
+static int      hf_pie_ixia_tls_version;
 static int      hf_pie_ixia_sip_to;
 static int      hf_pie_ixia_sip_from;
 static int      hf_pie_ixia_sip_call_id;
@@ -3749,6 +3777,8 @@ static int      hf_pie_ixia_gtp_mobile_country_name;
 static int      hf_pie_ixia_gtp_mobile_network_name;
 static int      hf_pie_ixia_gtp_mobile_device_model;
 static int      hf_pie_ixia_gtp_mobile_device_manufacturer;
+static int      hf_pie_ixia_gtp_tunnel_interface_name;
+static int      hf_pie_ixia_http_body;
 
 static int      hf_pie_netscaler;
 static int      hf_pie_netscaler_roundtriptime;
@@ -4390,7 +4420,7 @@ static void store_sequence_analysis_info(uint32_t domain_id, uint32_t seqnum, un
         *result_state = *domain_state;
 
         /* Add into result table for current frame number */
-        p_add_proto_data(wmem_file_scope(), pinfo, proto_netflow, 0, result_state);
+        p_add_proto_data(wmem_file_scope(), pinfo, proto_netflow, (uint8_t)pinfo->curr_layer_num, result_state);
     }
 
     /* Update domain info for the next frame to consult.
@@ -4406,7 +4436,7 @@ static void show_sequence_analysis_info(uint32_t domain_id, uint32_t seqnum,
                                         proto_item *flow_sequence_ti, proto_tree *tree)
 {
     /* Look for info stored for this frame */
-    netflow_domain_state_t *state = (netflow_domain_state_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_netflow, 0);
+    netflow_domain_state_t *state = (netflow_domain_state_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_netflow, (uint8_t)pinfo->curr_layer_num);
     if (state != NULL) {
         proto_item *ti;
 
@@ -5265,18 +5295,62 @@ enum duration_type_e {
     duration_type_max    /* not used - for sizing only */
 };
 
+/* Dissect the items of a subTemplateList; the dissection depth is restored
+   also when an exception unwinds. *offset_p is advanced past the items. */
+static void
+// NOLINTNEXTLINE(misc-no-recursion)
+dissect_subtemplate_items(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, int *offset_p,
+                          int end_offset, v9_v10_tmplt_t *subtmplt_p, hdrinfo_t *hdrinfo_p)
+{
+    int count = 1;
+
+    increment_dissection_depth(pinfo);
+    TRY {
+        while (*offset_p < end_offset) {
+            proto_tree *sub_tree = proto_tree_add_subtree_format(pdutree, tvb, *offset_p, subtmplt_p->length,
+                                                     ett_subtemplate_list, NULL, "List Item %d", count++);
+            unsigned consumed = dissect_v9_v10_pdu_data(tvb, pinfo, sub_tree, *offset_p, subtmplt_p, hdrinfo_p, TF_ENTRIES);
+            if (0 == consumed) {
+                /* To protect against infinite loop in case of malformed records with
+                   0 length template or tmplt_p->fields_p[1] == NULL or tmplt_p->field_count == 0
+                */
+                break;
+            }
+            *offset_p += consumed;
+        }
+    }
+    FINALLY {
+        decrement_dissection_depth(pinfo);
+    }
+    ENDTRY;
+}
+
 /* SubTemplateList reference https://tools.ietf.org/html/rfc6313#section-4.5.2 */
 static void
 // NOLINTNEXTLINE(misc-no-recursion)
 dissect_v10_pdu_subtemplate_list(tvbuff_t* tvb, packet_info* pinfo, proto_item* pduitem, int offset,
                                  uint16_t length, hdrinfo_t* hdrinfo_p)
 {
-    int            start_offset = offset;
-    int            end_offset   = offset + length;
+    int            start_offset;
+    int            end_offset;
     uint32_t       semantic, subtemplate_id;
     v9_v10_tmplt_t *subtmplt_p;
     v9_v10_tmplt_t  tmplt_key;
     proto_tree     *pdutree = proto_item_add_subtree(pduitem, ett_subtemplate_list);
+
+    if (length < 3) {
+        proto_tree_add_expert_format(pdutree, pinfo, &ei_cflow_subtemplate_bad_length,
+                                     tvb, offset, length,
+                                     "Field Length (%u bytes) is too short for a subTemplateList header",
+                                     length);
+        return;
+    }
+    /* Confine the list to its own field, so that the items cannot overlap
+       the following fields of the record. */
+    tvb = tvb_new_subset_length(tvb, offset, length);
+    offset = 0;
+    start_offset = offset;
+    end_offset   = offset + length;
 
     proto_tree_add_item_ret_uint(pdutree, hf_cflow_subtemplate_semantic, tvb, offset, 1, ENC_BIG_ENDIAN, &semantic);
     proto_tree_add_item_ret_uint(pdutree, hf_cflow_subtemplate_id, tvb, offset+1, 2, ENC_BIG_ENDIAN, &subtemplate_id);
@@ -5289,9 +5363,6 @@ dissect_v10_pdu_subtemplate_list(tvbuff_t* tvb, packet_info* pinfo, proto_item* 
 
     if (subtmplt_p != NULL) {
         proto_item *ti;
-        int        count = 1;
-        proto_tree *sub_tree;
-        unsigned   consumed;
 
         /* Provide a link back to template frame */
         ti = proto_tree_add_uint(pdutree, hf_template_frame, tvb,
@@ -5301,20 +5372,7 @@ dissect_v10_pdu_subtemplate_list(tvbuff_t* tvb, packet_info* pinfo, proto_item* 
         }
         proto_item_set_generated(ti);
 
-        increment_dissection_depth(pinfo);
-        while (offset < end_offset) {
-            sub_tree = proto_tree_add_subtree_format(pdutree, tvb, offset, subtmplt_p->length,
-                                                     ett_subtemplate_list, NULL, "List Item %d", count++);
-            consumed = dissect_v9_v10_pdu_data(tvb, pinfo, sub_tree, offset, subtmplt_p, hdrinfo_p, TF_ENTRIES);
-            if (0 == consumed) {
-                /* To protect against infinite loop in case of malformed records with
-                   0 length template or tmplt_p->fields_p[1] == NULL or tmplt_p->field_count == 0
-                */
-                break;
-            }
-            offset += consumed;
-        }
-        decrement_dissection_depth(pinfo);
+        dissect_subtemplate_items(tvb, pinfo, pdutree, &offset, end_offset, subtmplt_p, hdrinfo_p);
         if (offset != end_offset) {
             int data_bytes = offset - start_offset;
             proto_tree_add_expert_format(pdutree, NULL, &ei_cflow_subtemplate_bad_length,
@@ -5328,6 +5386,63 @@ dissect_v10_pdu_subtemplate_list(tvbuff_t* tvb, packet_info* pinfo, proto_item* 
                                      "Subtemplate Data (%u byte%s), template %u not found",
                                      length, plurality(length, "", "s"), subtemplate_id);
     }
+}
+
+/* Dissect the L2 frame of IE 315 and always restore the state of the
+ * netflow packet, also when the sub-dissector throws an exception.
+ *
+ * Before passing the packet to the eth dissector to decode IE315,
+ * need to save the addresses of the current netflow packet.
+ * This is because when we pass the packet to the next dissector,
+ * it will overwrite the info column
+ * (which currently displays the addresses of the netflow packet)
+ * with the addresses of the l2 packet carried by IE315.
+ * Once the decode of this IE is done we rewrite the info column with
+ * the saved addresses.
+ */
+static void
+dissect_data_link_frame_section(tvbuff_t *tvb_new, packet_info *pinfo, proto_tree *tree)
+{
+    bool        save_writable;
+    port_type   save_ptype;
+    uint32_t    save_srcport, save_destport;
+    address     save_dl_src, save_dl_dst, save_net_src, save_net_dst, save_src, save_dst;
+
+    /* Save Writable Context */
+    save_writable = col_get_writable (pinfo->cinfo, -1);
+
+    /* Disable overwriting of the info column by the sub dissectors*/
+    col_set_writable (pinfo->cinfo, -1, false);
+    /* Save the source and destination addresses and ports */
+    copy_address_shallow(&save_dl_src, &pinfo->dl_src);
+    copy_address_shallow(&save_dl_dst, &pinfo->dl_dst);
+    copy_address_shallow(&save_net_src, &pinfo->net_src);
+    copy_address_shallow(&save_net_dst, &pinfo->net_dst);
+    copy_address_shallow(&save_src, &pinfo->src);
+    copy_address_shallow(&save_dst, &pinfo->dst);
+    save_ptype = pinfo->ptype;
+    save_srcport = pinfo->srcport;
+    save_destport = pinfo->destport;
+
+    TRY {
+        /* Call the L2 dissector */
+        call_dissector(eth_handle, tvb_new, pinfo, tree);
+    }
+    FINALLY {
+        /* reset the state of the info column */
+        col_set_writable (pinfo->cinfo, -1, save_writable);
+        /* Copy back the source and the destination addresses */
+        copy_address_shallow(&pinfo->dl_src, &save_dl_src);
+        copy_address_shallow(&pinfo->dl_dst, &save_dl_dst);
+        copy_address_shallow(&pinfo->net_src, &save_net_src);
+        copy_address_shallow(&pinfo->net_dst, &save_net_dst);
+        copy_address_shallow(&pinfo->src, &save_src);
+        copy_address_shallow(&pinfo->dst, &save_dst);
+        pinfo->ptype = save_ptype;
+        pinfo->srcport = save_srcport;
+        pinfo->destport = save_destport;
+    }
+    ENDTRY;
 }
 
 static unsigned
@@ -5412,6 +5527,8 @@ dissect_v9_v10_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, 
         uint32_t     pen;
         const char *pen_str;
         int          vstr_len;
+        const uint8_t *string_value;
+        uint64_t     imsi_value;
 
         type    = entries_p[i].type;
         length  = entries_p[i].length;
@@ -6195,10 +6312,14 @@ dissect_v9_v10_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, 
             break;
 
         case 95: /* NBAR applicationId */
+            if (length == 0)
+                break;
             ti = proto_tree_add_item(pdutree, hf_cflow_nbar_appl_id_class_eng_id,
                                      tvb, offset, 1, ENC_BIG_ENDIAN);
-            proto_tree_add_item(pdutree, hf_cflow_nbar_appl_id_selector_id,
-                                tvb, offset+1, length -1, ENC_NA);
+            if (length > 1) {
+                proto_tree_add_item(pdutree, hf_cflow_nbar_appl_id_selector_id,
+                                    tvb, offset+1, length-1, ENC_NA);
+            }
             break;
 
         case 96: /* NBAR applicationName */
@@ -7111,56 +7232,12 @@ dissect_v9_v10_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, 
 
         case 315: /* Data Link Frame Section */
             {
-                bool save_writable;
-                port_type save_ptype;
-                uint32_t save_srcport, save_destport;
-                address save_dl_src, save_dl_dst, save_net_src, save_net_dst, save_src, save_dst;
                 ti = proto_tree_add_item(pdutree, hf_cflow_data_link_frame_section,
                         tvb, offset, length, ENC_NA);
                 dl_frame_sec_tree = proto_item_add_subtree (ti, ett_data_link_frame_sec);
                 tvbuff_t *tvb_new = tvb_new_subset_length (tvb, offset, length);
 
-                /* Before passing the packet to the eth dissector to decode IE315,
-                 * need to save the addresses of the current netflow packet.
-                 * This is because when we pass the packet to the next dissector,
-                 * it will overwrite the info column
-                 * (which currently displays the addresses of the netflow packet)
-                 * with the addresses of the l2 packet carried by IE315.
-                 * Once the decode of this IE is done we rewrite the info column with
-                 * the saved addresses.
-                 */
-
-                /* Save Writable Context */
-                save_writable = col_get_writable (pinfo->cinfo, -1);
-
-                /* Disable overwriting of the info column by the sub dissectors*/
-                col_set_writable (pinfo->cinfo, -1, false);
-                /* Save the source and destination addresses and ports */
-                copy_address_shallow(&save_dl_src, &pinfo->dl_src);
-                copy_address_shallow(&save_dl_dst, &pinfo->dl_dst);
-                copy_address_shallow(&save_net_src, &pinfo->net_src);
-                copy_address_shallow(&save_net_dst, &pinfo->net_dst);
-                copy_address_shallow(&save_src, &pinfo->src);
-                copy_address_shallow(&save_dst, &pinfo->dst);
-                save_ptype = pinfo->ptype;
-                save_srcport = pinfo->srcport;
-                save_destport = pinfo->destport;
-
-                /* Call the L2 dissector */
-                call_dissector(eth_handle, tvb_new, pinfo, dl_frame_sec_tree);
-
-                /* reset the state of the info column */
-                col_set_writable (pinfo->cinfo, -1, save_writable);
-                /* Copy back the source and the destination addresses */
-                copy_address_shallow(&pinfo->dl_src, &save_dl_src);
-                copy_address_shallow(&pinfo->dl_dst, &save_dl_dst);
-                copy_address_shallow(&pinfo->net_src, &save_net_src);
-                copy_address_shallow(&pinfo->net_dst, &save_net_dst);
-                copy_address_shallow(&pinfo->src, &save_src);
-                copy_address_shallow(&pinfo->dst, &save_dst);
-                pinfo->ptype = save_ptype;
-                pinfo->srcport = save_srcport;
-                pinfo->destport = save_destport;
+                dissect_data_link_frame_section(tvb_new, pinfo, dl_frame_sec_tree);
             }
             break;
 
@@ -7890,8 +7967,9 @@ dissect_v9_v10_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, 
             break;
 
         case 455: /* mobileIMSI */
-            ti = proto_tree_add_item(pdutree, hf_cflow_mobile_imsi,
-                                     tvb, offset, length, ENC_UTF_8);
+            ti = proto_tree_add_item_ret_string(pdutree, hf_cflow_mobile_imsi,
+                                     tvb, offset, length, ENC_UTF_8, pinfo->pool, &string_value);
+            add_assoc_imsi_item(tvb, pinfo, pdutree, (const char *)string_value);
             break;
 
         case 456: /* mobileMSISDN */
@@ -9236,8 +9314,9 @@ dissect_v9_v10_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, 
 
         case (NTOP_BASE + 227):           /* GTPV1_END_USER_IMSI */
         case ((VENDOR_NTOP << 16) | 227): /* GTPV1_END_USER_IMSI */
-            ti = proto_tree_add_item(pdutree, hf_pie_ntop_gtpv1_end_user_imsi,
-                                     tvb, offset, length, ENC_ASCII);
+            ti = proto_tree_add_item_ret_string(pdutree, hf_pie_ntop_gtpv1_end_user_imsi,
+                                     tvb, offset, length, ENC_ASCII, pinfo->pool, &string_value);
+            add_assoc_imsi_item(tvb, pinfo, pdutree, (const char *)string_value);
             break;
 
         case (NTOP_BASE + 228):           /* GTPV1_END_USER_MSISDN */
@@ -9338,8 +9417,9 @@ dissect_v9_v10_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, 
 
         case (NTOP_BASE + 247):           /* RADIUS_USER_IMSI */
         case ((VENDOR_NTOP << 16) | 247): /* RADIUS_USER_IMSI */
-            ti = proto_tree_add_item(pdutree, hf_pie_ntop_radius_user_imsi,
-                                     tvb, offset, length, ENC_ASCII);
+            ti = proto_tree_add_item_ret_string(pdutree, hf_pie_ntop_radius_user_imsi,
+                                     tvb, offset, length, ENC_ASCII, pinfo->pool, &string_value);
+            add_assoc_imsi_item(tvb, pinfo, pdutree, (const char *)string_value);
             break;
 
         case (NTOP_BASE + 248):           /* RADIUS_USER_IMEI */
@@ -9434,8 +9514,9 @@ dissect_v9_v10_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, 
 
         case (NTOP_BASE + 276):           /* GTPV2_END_USER_IMSI */
         case ((VENDOR_NTOP << 16) | 276): /* GTPV2_END_USER_IMSI */
-            ti = proto_tree_add_item(pdutree, hf_pie_ntop_gtpv2_end_user_imsi,
-                                     tvb, offset, length, ENC_ASCII);
+            ti = proto_tree_add_item_ret_string(pdutree, hf_pie_ntop_gtpv2_end_user_imsi,
+                                     tvb, offset, length, ENC_ASCII, pinfo->pool, &string_value);
+            add_assoc_imsi_item(tvb, pinfo, pdutree, (const char *)string_value);
             break;
 
         case (NTOP_BASE + 277):           /* GTPV2_END_USER_MSISDN */
@@ -10684,8 +10765,9 @@ dissect_v9_v10_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, 
                                      tvb, offset, length, ENC_BIG_ENDIAN);
             break;
         case ((VENDOR_IXIA << 16) | 181):
-            ti = proto_tree_add_item(pdutree, hf_pie_ixia_imsi,
-                                     tvb, offset, length, ENC_ASCII);
+            ti = proto_tree_add_item_ret_string(pdutree, hf_pie_ixia_imsi,
+                                     tvb, offset, length, ENC_ASCII, pinfo->pool, &string_value);
+            add_assoc_imsi_item(tvb, pinfo, pdutree, (const char *)string_value);
             break;
         case ((VENDOR_IXIA << 16) | 182):
             ti = proto_tree_add_item(pdutree, hf_pie_ixia_user_agent,
@@ -11127,8 +11209,9 @@ dissect_v9_v10_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, 
                                      tvb, offset, length, ENC_ASCII);
             break;
         case ((VENDOR_IXIA << 16) | 289):
-            ti = proto_tree_add_item(pdutree, hf_pie_ixia_gtp_IMSI,
-                                     tvb, offset, length, ENC_BIG_ENDIAN);
+            ti = proto_tree_add_item_ret_uint64(pdutree, hf_pie_ixia_gtp_IMSI,
+                                     tvb, offset, length, ENC_BIG_ENDIAN, &imsi_value);
+            add_assoc_imsi_item(tvb, pinfo, pdutree, wmem_strdup_printf(pinfo->pool, "%" PRIu64, imsi_value));
             break;
         case ((VENDOR_IXIA << 16) | 290):
             ti = proto_tree_add_item(pdutree, hf_pie_ixia_gtp_ULI_SAI_SAC,
@@ -11521,6 +11604,62 @@ dissect_v9_v10_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, 
             break;
         case ((VENDOR_IXIA << 16) | 386):
             ti = proto_tree_add_item(pdutree, hf_pie_ixia_gtp_mobile_device_manufacturer,
+                                     tvb, offset, length, ENC_ASCII);
+            break;
+        case ((VENDOR_IXIA << 16) | 387):
+            ti = proto_tree_add_item(pdutree, hf_pie_ixia_gtp_tunnel_interface_name,
+                                     tvb, offset, length, ENC_ASCII);
+            break;
+        case ((VENDOR_IXIA << 16) | 510):
+            ti = proto_tree_add_item(pdutree, hf_pie_ixia_http_body,
+                                     tvb, offset, length, ENC_ASCII);
+            break;
+        case ((VENDOR_IXIA << 16) | 523):
+            ti = proto_tree_add_item(pdutree, hf_pie_ixia_tls_client_hello_bytes,
+                                     tvb, offset, length, ENC_BIG_ENDIAN);
+            break;
+        case ((VENDOR_IXIA << 16) | 524):
+            ti = proto_tree_add_item(pdutree, hf_pie_ixia_tls_client_key_share_groups,
+                                     tvb, offset, length, ENC_ASCII);
+            break;
+        case ((VENDOR_IXIA << 16) | 525):
+            ti = proto_tree_add_item(pdutree, hf_pie_ixia_tls_client_sig_algs_offered,
+                                     tvb, offset, length, ENC_ASCII);
+            break;
+        case ((VENDOR_IXIA << 16) | 526):
+            ti = proto_tree_add_item(pdutree, hf_pie_ixia_tls_client_supported_groups,
+                                     tvb, offset, length, ENC_ASCII);
+            break;
+        case ((VENDOR_IXIA << 16) | 527):
+            ti = proto_tree_add_item(pdutree, hf_pie_ixia_tls_handshake_alert_code,
+                                     tvb, offset, length, ENC_BIG_ENDIAN);
+            break;
+        case ((VENDOR_IXIA << 16) | 528):
+            ti = proto_tree_add_item(pdutree, hf_pie_ixia_tls_handshake_duration_ms,
+                                     tvb, offset, length, ENC_BIG_ENDIAN);
+            break;
+        case ((VENDOR_IXIA << 16) | 529):
+            ti = proto_tree_add_item(pdutree, hf_pie_ixia_tls_handshake_failure_reason,
+                                     tvb, offset, length, ENC_ASCII);
+            break;
+        case ((VENDOR_IXIA << 16) | 530):
+            ti = proto_tree_add_item(pdutree, hf_pie_ixia_tls_hello_retry_request,
+                                     tvb, offset, length, ENC_BIG_ENDIAN);
+            break;
+        case ((VENDOR_IXIA << 16) | 531):
+            ti = proto_tree_add_item(pdutree, hf_pie_ixia_tls_key_exchange_group,
+                                     tvb, offset, length, ENC_ASCII);
+            break;
+        case ((VENDOR_IXIA << 16) | 532):
+            ti = proto_tree_add_item(pdutree, hf_pie_ixia_tls_key_exchange_group_id,
+                                     tvb, offset, length, ENC_BIG_ENDIAN);
+            break;
+        case ((VENDOR_IXIA << 16) | 533):
+            ti = proto_tree_add_item(pdutree, hf_pie_ixia_tls_signature_algorithm,
+                                     tvb, offset, length, ENC_ASCII);
+            break;
+        case ((VENDOR_IXIA << 16) | 534):
+            ti = proto_tree_add_item(pdutree, hf_pie_ixia_tls_version,
                                      tvb, offset, length, ENC_ASCII);
             break;
             /* END Ixia Communications */
@@ -12424,13 +12563,21 @@ dissect_v9_v10_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, 
                                      tvb, offset, length, ENC_BIG_ENDIAN);
             break;
         case ((VENDOR_CISCO << 16) | 9357):
+            if (length < 3) {
+                /* Too short for the trailing count: show the bytes as they are */
+                ti = proto_tree_add_item(pdutree, hf_pie_cisco_application_http_uri_statistics,
+                                         tvb, offset, length, ENC_UTF_8);
+                break;
+            }
             cti = proto_tree_add_item(pdutree, hf_pie_cisco_application_http_uri_statistics,
                                      tvb, offset, length - 3, ENC_UTF_8);
             string_tree = proto_item_add_subtree(cti, ett_str_len);
             proto_tree_add_item(string_tree, hf_pie_cisco_application_http_uri_statistics_count,
                                      tvb, offset + (length - 2), 2, ENC_BIG_ENDIAN);
-            proto_tree_add_uint(string_tree, hf_string_len_short, tvb,
-                                gen_str_offset-vstr_len, 1, string_len_short);
+            if (vstr_len != 0) {
+                proto_tree_add_uint(string_tree, hf_string_len_short, tvb,
+                                    gen_str_offset-vstr_len, 1, string_len_short);
+            }
             break;
         case ((VENDOR_CISCO << 16) | 12232):
             ti = proto_tree_add_item(pdutree, hf_pie_cisco_application_category_name,
@@ -12445,6 +12592,12 @@ dissect_v9_v10_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, 
                                      tvb, offset, length, ENC_UTF_8);
             break;
         case ((VENDOR_CISCO << 16) | 12235):
+            if (length < 6) {
+                /* Too short for the application ids: show the bytes as they are */
+                ti = proto_tree_add_item(pdutree, hf_pie_cisco_application_http_host,
+                                         tvb, offset, length, ENC_ASCII);
+                break;
+            }
             cti = proto_tree_add_item(pdutree, hf_pie_cisco_application_http_host,
                                      tvb, offset + 6 , length - 6, ENC_ASCII);
             string_tree = proto_item_add_subtree(cti, ett_str_len);
@@ -12452,8 +12605,10 @@ dissect_v9_v10_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, 
                                      tvb, offset, 4, ENC_NA);
             proto_tree_add_item(string_tree, hf_pie_cisco_application_http_host_sub_app_id,
                                      tvb, offset + 4, 2, ENC_NA);
-            proto_tree_add_uint(string_tree, hf_string_len_short, tvb,
-                                gen_str_offset-vstr_len, 1, string_len_short);
+            if (vstr_len != 0) {
+                proto_tree_add_uint(string_tree, hf_string_len_short, tvb,
+                                    gen_str_offset-vstr_len, 1, string_len_short);
+            }
             break;
         case ((VENDOR_CISCO << 16) | 12236):
             ti = proto_tree_add_item(pdutree, hf_pie_cisco_connection_client_ipv4_address,
@@ -13273,7 +13428,6 @@ dissect_v9_v10_options_template(tvbuff_t *tvb, packet_info *pinfo, proto_tree *p
         proto_item_append_text(tmplt_item,
                                " (Scope Count = %u; Data Count = %u)",
                                option_scope_field_count, option_field_count);
-        proto_item_set_len(tmplt_item, 6 +4*(option_scope_field_count+option_field_count));
 
         if (v9_tmplt_max_fields &&
             (option_field_count > v9_tmplt_max_fields)) {
@@ -13318,8 +13472,8 @@ dissect_v9_v10_options_template(tvbuff_t *tvb, packet_info *pinfo, proto_tree *p
                     /* ToDo: Test for changed template ? If so: expert ?             */
                     break; /* Don't cache this template */
                 }
-                tmplt.fields_p[TF_SCOPES]  = (v9_v10_tmplt_entry_t *)wmem_alloc0(wmem_file_scope(), option_scope_field_count *sizeof(v9_v10_tmplt_entry_t));
-                tmplt.fields_p[TF_ENTRIES] = (v9_v10_tmplt_entry_t *)wmem_alloc0(wmem_file_scope(), option_field_count       *sizeof(v9_v10_tmplt_entry_t));
+                tmplt.fields_p[TF_SCOPES]  = wmem_alloc0_array(wmem_file_scope(), v9_v10_tmplt_entry_t, option_scope_field_count);
+                tmplt.fields_p[TF_ENTRIES] = wmem_alloc0_array(wmem_file_scope(), v9_v10_tmplt_entry_t, option_field_count);
                 break;
             } while (false);
         }
@@ -13329,6 +13483,8 @@ dissect_v9_v10_options_template(tvbuff_t *tvb, packet_info *pinfo, proto_tree *p
 
         offset = dissect_v9_v10_template_fields(tvb, pinfo, tmplt_tree, offset,
                                                 hdrinfo_p, &tmplt, TF_ENTRIES);
+
+        proto_item_set_len(tmplt_item, offset - orig_offset);
 
         if ((tmplt_p == NULL) && (tmplt.fields_p[TF_SCOPES] || tmplt.fields_p[TF_ENTRIES])) {
             /* create permanent template copy for storage in template table */
@@ -13373,6 +13529,7 @@ dissect_v9_v10_data_template(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdut
         v9_v10_tmplt_t *tmplt_p;
         v9_v10_tmplt_t  tmplt;
         proto_tree     *tmplt_tree;
+        proto_item     *tmplt_item;
         proto_item     *ti;
         uint16_t        id;
         uint16_t        count;
@@ -13387,9 +13544,8 @@ dissect_v9_v10_data_template(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdut
 
         count = tvb_get_ntohs(tvb, offset + 2);
 
-        tmplt_tree = proto_tree_add_subtree_format(pdutree, tvb, offset,
-                                         4 + 4 * count /* hdrsiz + count*2*(sizeof uint16_t)*/,
-                                         ett_template, NULL, "Template (Id = %u, Count = %u)", id, count);
+        tmplt_tree = proto_tree_add_subtree_format(pdutree, tvb, offset, -1,
+                                         ett_template, &tmplt_item, "Template (Id = %u, Count = %u)", id, count);
 
         proto_tree_add_item(tmplt_tree, hf_cflow_template_id, tvb,
                             offset, 2, ENC_BIG_ENDIAN);
@@ -13429,12 +13585,14 @@ dissect_v9_v10_data_template(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdut
                     /* ToDo: Test for changed template ? If so: expert ?             */
                     break; /* Don't cache this template */
                 }
-                tmplt.fields_p[TF_ENTRIES] = (v9_v10_tmplt_entry_t *)wmem_alloc0(wmem_file_scope(), count * sizeof(v9_v10_tmplt_entry_t));
+                tmplt.fields_p[TF_ENTRIES] = wmem_alloc0_array(wmem_file_scope(), v9_v10_tmplt_entry_t, count);
                 break;
             } while (false);
         }
         offset = dissect_v9_v10_template_fields(tvb, pinfo, tmplt_tree, offset,
                                                 hdrinfo_p, &tmplt, TF_ENTRIES);
+
+        proto_item_set_len(tmplt_item, offset - orig_offset);
 
         if ((tmplt_p == NULL) && tmplt.fields_p[TF_ENTRIES]) {
             netflow_domain_state_t *domain_state;
@@ -13499,12 +13657,23 @@ static unsigned
 v9_v10_tmplt_table_hash(const void *k)
 {
     const v9_v10_tmplt_t *tmplt_p = (const v9_v10_tmplt_t *)k;
+    uint32_t              key[6];
     uint32_t              val;
 
-    val = tmplt_p->src_id + (tmplt_p->tmplt_id << 9) + tmplt_p->src_port + tmplt_p->dst_port;
+    /* The exporter chooses every field of the key, so use the seeded hash
+       over all of them; a linear combination is easy to make collide. */
+    key[0] = tmplt_p->src_id;
+    key[1] = tmplt_p->tmplt_id;
+    key[2] = tmplt_p->src_port;
+    key[3] = tmplt_p->dst_port;
+    key[4] = (uint32_t)tmplt_p->src_addr.type << 16 | (uint32_t)tmplt_p->src_addr.len;
+    key[5] = (uint32_t)tmplt_p->dst_addr.type << 16 | (uint32_t)tmplt_p->dst_addr.len;
+    val = (uint32_t)wmem_strong_hash((const uint8_t *)key, sizeof key);
 
-    val = add_address_to_hash(val, &tmplt_p->src_addr);
-    val = add_address_to_hash(val, &tmplt_p->dst_addr);
+    if (tmplt_p->src_addr.len > 0 && tmplt_p->src_addr.data != NULL)
+        val ^= (uint32_t)wmem_strong_hash((const uint8_t *)tmplt_p->src_addr.data, (size_t)tmplt_p->src_addr.len) * 31;
+    if (tmplt_p->dst_addr.len > 0 && tmplt_p->dst_addr.data != NULL)
+        val ^= (uint32_t)wmem_strong_hash((const uint8_t *)tmplt_p->dst_addr.data, (size_t)tmplt_p->dst_addr.len) * 37;
 
     return val;
 }
@@ -20064,6 +20233,90 @@ proto_register_netflow(void)
           "SSL/TLS Session ID", HFILL}
         },
 
+        /* ixia, 3054 / 523 */
+        {&hf_pie_ixia_tls_client_hello_bytes,
+         {"TLS Client Hello Bytes", "cflow.pie.ixia.tls-client-hello-bytes",
+          FT_UINT16, BASE_DEC, NULL, 0x0,
+          "Size of the TLS ClientHello handshake message", HFILL}
+        },
+
+        /* ixia, 3054 / 524 */
+        {&hf_pie_ixia_tls_client_key_share_groups,
+         {"TLS Client Key Share Groups", "cflow.pie.ixia.tls-client-key-share-groups",
+          FT_STRING, BASE_NONE, NULL, 0x0,
+          "TLS groups for which the client sent key shares", HFILL}
+        },
+
+        /* ixia, 3054 / 525 */
+        {&hf_pie_ixia_tls_client_sig_algs_offered,
+         {"TLS Client Signature Algorithms Offered", "cflow.pie.ixia.tls-client-sig-algs-offered",
+          FT_STRING, BASE_NONE, NULL, 0x0,
+          "TLS signature algorithms offered by the client", HFILL}
+        },
+
+        /* ixia, 3054 / 526 */
+        {&hf_pie_ixia_tls_client_supported_groups,
+         {"TLS Client Supported Groups", "cflow.pie.ixia.tls-client-supported-groups",
+          FT_STRING, BASE_NONE, NULL, 0x0,
+          "TLS groups supported by the client", HFILL}
+        },
+
+        /* ixia, 3054 / 527 */
+        {&hf_pie_ixia_tls_handshake_alert_code,
+         {"TLS Handshake Alert Code", "cflow.pie.ixia.tls-handshake-alert-code",
+          FT_UINT16, BASE_DEC, NULL, 0x0,
+          "TLS alert description seen before the handshake completed", HFILL}
+        },
+
+        /* ixia, 3054 / 528 */
+        {&hf_pie_ixia_tls_handshake_duration_ms,
+         {"TLS Handshake Duration (ms)", "cflow.pie.ixia.tls-handshake-duration-ms",
+          FT_UINT32, BASE_DEC, NULL, 0x0,
+          "Observable TLS handshake interval in milliseconds", HFILL}
+        },
+
+        /* ixia, 3054 / 529 */
+        {&hf_pie_ixia_tls_handshake_failure_reason,
+         {"TLS Handshake Failure Reason", "cflow.pie.ixia.tls-handshake-failure-reason",
+          FT_STRING, BASE_NONE, NULL, 0x0,
+          "Classification of an observed TLS alert", HFILL}
+        },
+
+        /* ixia, 3054 / 530 */
+        {&hf_pie_ixia_tls_hello_retry_request,
+         {"TLS Hello Retry Request", "cflow.pie.ixia.tls-hello-retry-request",
+          FT_UINT8, BASE_DEC, NULL, 0x0,
+          "Whether the server sent a HelloRetryRequest", HFILL}
+        },
+
+        /* ixia, 3054 / 531 */
+        {&hf_pie_ixia_tls_key_exchange_group,
+         {"TLS Key Exchange Group", "cflow.pie.ixia.tls-key-exchange-group",
+          FT_STRING, BASE_NONE, NULL, 0x0,
+          "Server-selected or HelloRetryRequest-requested TLS group", HFILL}
+        },
+
+        /* ixia, 3054 / 532 */
+        {&hf_pie_ixia_tls_key_exchange_group_id,
+         {"TLS Key Exchange Group ID", "cflow.pie.ixia.tls-key-exchange-group-id",
+          FT_UINT16, BASE_DEC, NULL, 0x0,
+          "IANA TLS Supported Groups codepoint", HFILL}
+        },
+
+        /* ixia, 3054 / 533 */
+        {&hf_pie_ixia_tls_signature_algorithm,
+         {"TLS Signature Algorithm", "cflow.pie.ixia.tls-signature-algorithm",
+          FT_STRING, BASE_NONE, NULL, 0x0,
+          "Signature algorithm used by the server", HFILL}
+        },
+
+        /* ixia, 3054 / 534 */
+        {&hf_pie_ixia_tls_version,
+         {"TLS Version", "cflow.pie.ixia.tls-version",
+          FT_STRING, BASE_NONE, NULL, 0x0,
+          "Effective negotiated TLS version", HFILL}
+        },
+
         /* ixia, 3054 / 324 */
         {&hf_pie_ixia_sip_to,
          {"SIP To", "cflow.pie.ixia.sip-to",
@@ -20511,6 +20764,20 @@ proto_register_netflow(void)
         /* ixia, 3054 / 386 */
         {&hf_pie_ixia_gtp_mobile_device_manufacturer,
          {"GTP Mobile Device Manufacturer", "cflow.pie.ixia.gtp-mobile-device-manufacturer",
+          FT_STRING, BASE_NONE, NULL, 0x0,
+          NULL, HFILL}
+        },
+
+        /* ixia, 3054 / 387 */
+        {&hf_pie_ixia_gtp_tunnel_interface_name,
+         {"GTP Tunnel Interface Name", "cflow.pie.ixia.gtp-tunnel-interface-name",
+          FT_STRING, BASE_NONE, NULL, 0x0,
+          NULL, HFILL}
+        },
+
+        /* ixia, 3054 / 510 */
+        {&hf_pie_ixia_http_body,
+         {"HTTP Body", "cflow.pie.ixia.http-body",
           FT_STRING, BASE_NONE, NULL, 0x0,
           NULL, HFILL}
         },
@@ -22580,16 +22847,19 @@ static unsigned
 get_netflow_pdu_len(packet_info *pinfo _U_, tvbuff_t *tvb, int offset, void *data _U_)
 {
     unsigned int    ver;
-    uint16_t        plen;
+    unsigned        plen;
 
     ver = tvb_get_ntohs(tvb, offset);
     if (ver == 10) {
         plen = tvb_get_ntohs(tvb, offset+2);
-    } else {
-        plen = tvb_reported_length(tvb);
+        /* A length shorter than the IPFIX header is bogus; do not ask TCP
+           for one more segment again and again, take what is left. */
+        if (plen < 16)
+            return tvb_reported_length_remaining(tvb, offset);
+        return plen;
     }
 
-  return plen;
+    return tvb_reported_length_remaining(tvb, offset);
 }
 
 static int

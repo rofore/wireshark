@@ -123,7 +123,7 @@ dissect_cryptoauth(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *da
 
     if (fc00_tree)
     {
-        GChecksum *hash  = g_checksum_new(G_CHECKSUM_SHA512);
+        GChecksum *hash;
         size_t digest_len = g_checksum_type_get_length(G_CHECKSUM_SHA512);
         proto_tree *key_tree;
 
@@ -138,6 +138,7 @@ dissect_cryptoauth(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *da
 
         tvb_memcpy(tvb, raw_key, PUBLIC_KEY_OFF, PUBLIC_KEY_LEN);
 
+        hash = g_checksum_new(G_CHECKSUM_SHA512);
         g_checksum_update(hash, (unsigned char*)raw_key, PUBLIC_KEY_LEN);
         g_checksum_get_digest(hash, ip_buf, &digest_len);
         g_checksum_free(hash);
@@ -212,7 +213,7 @@ proto_register_fc00(void)
 
         { &hf_fc00_auth_derivations,
           { "Auth Derivations", "fc00.auth_challenge.derivations",
-            FT_UINT16, BASE_DEC, NULL, 0x7F,
+            FT_UINT16, BASE_DEC, NULL, 0x7FFF,
             NULL, HFILL }
         },
 
@@ -237,7 +238,7 @@ proto_register_fc00(void)
         { &hf_fc00_ip_address,
           { "IPv6 Address", "fc00.ip",
             FT_IPv6, BASE_NONE, NULL, 0x0,
-            "Double SHA256 hash of public key", HFILL }
+            "Double SHA512 hash of public key", HFILL }
         },
 
         { &hf_fc00_authenticator,

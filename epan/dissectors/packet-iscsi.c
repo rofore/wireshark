@@ -710,7 +710,7 @@ addTextKeys(packet_info *pinfo, proto_tree *tt, tvbuff_t *tvb, unsigned offset, 
         } else if (tvb_strneql(keyvalue_tvb, 0, "MaxRecvDataSegmentLength=", strlen("MaxRecvDataSegmentLength=")) == 0) {
             proto_tree_add_uint(tt, hf_iscsi_Login_MaxRecvDataSegmentLength, keyvalue_tvb, 0, len,
                                 (int)strtol(value, NULL, 0));
-        } else if (tvb_strneql(keyvalue_tvb, 0, "OFMarker=", strlen("IFMarker=")) == 0) {
+        } else if (tvb_strneql(keyvalue_tvb, 0, "OFMarker=", strlen("OFMarker=")) == 0) {
             proto_tree_add_string(tt, hf_iscsi_Login_OFMarker, keyvalue_tvb, 0, len, value);
         } else if (tvb_strneql(keyvalue_tvb, 0, "SendTargets=", strlen("SendTargets=")) == 0) {
             proto_tree_add_string(tt, hf_iscsi_Login_SendTargets, keyvalue_tvb, 0, len, value);
@@ -925,23 +925,25 @@ dissect_iscsi_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned 
         (opcode == ISCSI_OPCODE_SCSI_DATA_OUT) ||
         (opcode == ISCSI_OPCODE_R2T)) {
         /* first time we see this packet. check if we can find the request */
-        switch(opcode){
-        case ISCSI_OPCODE_SCSI_RESPONSE:
-            cdata->itlq.last_exchange_frame=pinfo->num;
-            break;
-        case ISCSI_OPCODE_R2T:
-            cdata->r2t_frame=pinfo->num;
-            break;
-        case ISCSI_OPCODE_SCSI_DATA_IN:
-            /* a bit ugly but we need to check the S bit here */
-            if(tvb_get_uint8(tvb, offset+1)&ISCSI_SCSI_DATA_FLAG_S){
+        if (!PINFO_FD_VISITED(pinfo)) {
+            switch(opcode){
+            case ISCSI_OPCODE_SCSI_RESPONSE:
                 cdata->itlq.last_exchange_frame=pinfo->num;
+                break;
+            case ISCSI_OPCODE_R2T:
+                cdata->r2t_frame=pinfo->num;
+                break;
+            case ISCSI_OPCODE_SCSI_DATA_IN:
+                /* a bit ugly but we need to check the S bit here */
+                if(tvb_get_uint8(tvb, offset+1)&ISCSI_SCSI_DATA_FLAG_S){
+                    cdata->itlq.last_exchange_frame=pinfo->num;
+                }
+                cdata->data_in_frame=pinfo->num;
+                break;
+            case ISCSI_OPCODE_SCSI_DATA_OUT:
+                cdata->data_out_frame=pinfo->num;
+                break;
             }
-            cdata->data_in_frame=pinfo->num;
-            break;
-        case ISCSI_OPCODE_SCSI_DATA_OUT:
-            cdata->data_out_frame=pinfo->num;
-            break;
         }
 
     } else if (opcode == ISCSI_OPCODE_SCSI_COMMAND) {
@@ -1105,7 +1107,7 @@ dissect_iscsi_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned 
                 NULL
             };
 
-            proto_tree_add_bitmask(tree, tvb, offset + 1, hf_iscsi_Flags, ett_iscsi_Flags, flags, ENC_NA);
+            proto_tree_add_bitmask(ti, tvb, offset + 1, hf_iscsi_Flags, ett_iscsi_Flags, flags, ENC_NA);
 
             if(b&0x40){
                 cdata->itlq.task_flags|=SCSI_DATA_READ;
@@ -1184,7 +1186,7 @@ dissect_iscsi_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned 
             NULL
         };
 
-        proto_tree_add_bitmask(tree, tvb, offset + 1, hf_iscsi_Flags, ett_iscsi_Flags, flags, ENC_NA);
+        proto_tree_add_bitmask(ti, tvb, offset + 1, hf_iscsi_Flags, ett_iscsi_Flags, flags, ENC_NA);
         proto_tree_add_item(ti, hf_iscsi_SCSIResponse_Response, tvb, offset + 2, 1, ENC_BIG_ENDIAN);
         proto_tree_add_item(ti, hf_iscsi_SCSIResponse_Status, tvb, offset + 3, 1, ENC_BIG_ENDIAN);
         if(iscsi_protocol_version > ISCSI_PROTOCOL_DRAFT09) {
@@ -1436,7 +1438,7 @@ dissect_iscsi_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned 
             NULL
         };
 
-        proto_tree_add_bitmask(tree, tvb, offset + 1, hf_iscsi_Flags, ett_iscsi_Flags, flags, ENC_NA);
+        proto_tree_add_bitmask(ti, tvb, offset + 1, hf_iscsi_Flags, ett_iscsi_Flags, flags, ENC_NA);
 
         if(iscsi_protocol_version > ISCSI_PROTOCOL_DRAFT09) {
             proto_tree_add_item(ti, hf_iscsi_TotalAHSLength, tvb, offset + 4, 1, ENC_BIG_ENDIAN);
@@ -1672,13 +1674,22 @@ dissect_iscsi_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned 
         proto_tree_add_item(ti, hf_iscsi_DataSN, tvb, offset + 36, 4, ENC_BIG_ENDIAN);
         offset = handleHeaderDigest(iscsi_session, ti, tvb, offset, 48);
 
-        next_opcode = tvb_get_uint8(tvb, offset) & OPCODE_MASK;
+        /* The data segment holds the header of the rejected PDU. */
+        if (data_segment_len >= 48 &&
+            tvb_captured_length_remaining(tvb, offset) >= 48 &&
+            wmem_list_count(pinfo->layers) + 16 < prefs.gui_max_tree_depth) {
+            tvbuff_t *rej_tvb = tvb_new_subset_length_caplen(tvb, offset,
+                    MIN(data_segment_len, (unsigned)tvb_captured_length_remaining(tvb, offset)),
+                    MIN(data_segment_len, (unsigned)tvb_reported_length_remaining(tvb, offset)));
 
-        tt = proto_tree_add_subtree(ti, tvb, offset, -1, ett_iscsi_RejectHeader, NULL, "Rejected Header");
+            next_opcode = tvb_get_uint8(rej_tvb, 0) & OPCODE_MASK;
 
-        increment_dissection_depth(pinfo);
-        dissect_iscsi_pdu(tvb, pinfo, tt, offset, next_opcode, 0, iscsi_session, conversation);
-        decrement_dissection_depth(pinfo);
+            tt = proto_tree_add_subtree(ti, rej_tvb, 0, -1, ett_iscsi_RejectHeader, NULL, "Rejected Header");
+
+            increment_dissection_depth(pinfo);
+            dissect_iscsi_pdu(rej_tvb, pinfo, tt, 0, next_opcode, 0, iscsi_session, conversation);
+            decrement_dissection_depth(pinfo);
+        }
     } else if(opcode == ISCSI_OPCODE_VENDOR_SPECIFIC_I0 ||
               opcode == ISCSI_OPCODE_VENDOR_SPECIFIC_I1 ||
               opcode == ISCSI_OPCODE_VENDOR_SPECIFIC_I2 ||
@@ -2596,7 +2607,7 @@ dissect_iscsi(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bool check_po
             uint32_t crc;
             /* we have enough data to test if HeaderDigest is enabled */
             crc= ~crc32c_tvb_offset_calculate(tvb, offset, 48+ahsLen*4, CRC32C_PRELOAD);
-            if(crc==tvb_get_ntohl(tvb,48+ahsLen*4)){
+            if(crc==tvb_get_ntohl(tvb,offset+48+ahsLen*4)){
                 iscsi_session->header_digest = ISCSI_DIGEST_CRC32;
             } else {
                 iscsi_session->header_digest = ISCSI_DIGEST_NONE;
@@ -2628,8 +2639,8 @@ dissect_iscsi(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bool check_po
             (iscsi_session->data_digest == ISCSI_DIGEST_AUTO)) {
             uint32_t crc;
             /* we have enough data to test if DataDigest is enabled */
-            crc = ~crc32c_tvb_offset_calculate(tvb, data_segment_offset, data_segment_len_padded, CRC32C_PRELOAD);
-            if (crc == tvb_get_ntohl(tvb, data_segment_offset + data_segment_len_padded)) {
+            crc = ~crc32c_tvb_offset_calculate(tvb, offset + data_segment_offset, data_segment_len_padded, CRC32C_PRELOAD);
+            if (crc == tvb_get_ntohl(tvb, offset + data_segment_offset + data_segment_len_padded)) {
                 iscsi_session->data_digest = ISCSI_DIGEST_CRC32;
             } else {
                 iscsi_session->data_digest = ISCSI_DIGEST_NONE;
@@ -3223,27 +3234,27 @@ proto_register_iscsi(void)
                 0x0, NULL, HFILL }},
         { &hf_iscsi_Login_TargetPortalGroupTag,
           { "Target Portal Group Tag", "iscsi.login.target_portal_group_tag",
-            FT_UINT8, BASE_DEC, NULL,
+            FT_UINT32, BASE_DEC, NULL,
                 0x0, NULL, HFILL }},
         { &hf_iscsi_Login_MaxBurstLength,
           { "Max Burst Length", "iscsi.login.max_burst_length",
-            FT_UINT8, BASE_DEC, NULL,
+            FT_UINT32, BASE_DEC, NULL,
                 0x0, NULL, HFILL }},
         { &hf_iscsi_Login_FirstBurstLength,
           { "First Burst Length", "iscsi.login.first_burst_length",
-            FT_UINT8, BASE_DEC, NULL,
+            FT_UINT32, BASE_DEC, NULL,
                 0x0, NULL, HFILL }},
         { &hf_iscsi_Login_DefaultTime2Wait,
           { "Default Time To Wait", "iscsi.login.default_time_to_wait",
-            FT_UINT8, BASE_DEC, NULL,
+            FT_UINT32, BASE_DEC, NULL,
                 0x0, NULL, HFILL }},
         { &hf_iscsi_Login_DefaultTime2Retain,
           { "Default Time To Retain", "iscsi.login.default_time_to_retain",
-            FT_UINT8, BASE_DEC, NULL,
+            FT_UINT32, BASE_DEC, NULL,
                 0x0, NULL, HFILL }},
         { &hf_iscsi_Login_MaxOutstandingR2T,
           { "Max Outstanding R2T", "iscsi.login.max_outstanding_r2t",
-            FT_UINT8, BASE_DEC, NULL,
+            FT_UINT32, BASE_DEC, NULL,
                 0x0, NULL, HFILL }},
         { &hf_iscsi_Login_ErrorRecoveryLevel,
           { "Error Recovery Level", "iscsi.error_recovery_level",
@@ -3251,11 +3262,11 @@ proto_register_iscsi(void)
                 0x0, NULL, HFILL }},
         { &hf_iscsi_Login_MaxConnections,
           { "Max Connections", "iscsi.login.max_connections",
-            FT_UINT8, BASE_DEC, NULL,
+            FT_UINT32, BASE_DEC, NULL,
                 0x0, NULL, HFILL }},
         { &hf_iscsi_Login_MaxRecvDataSegmentLength,
           { "Max Recv Data Segment Length", "iscsi.login.max_recv_data_segment_length",
-            FT_UINT8, BASE_DEC, NULL,
+            FT_UINT32, BASE_DEC, NULL,
                 0x0, NULL, HFILL }},
         { &hf_iscsi_KeyValue,
           { "KeyValue", "iscsi.keyvalue",

@@ -550,7 +550,7 @@ static const value_string sick_cola_sopas_error_vals[] = {
 
 static const unit_name_string sick_cola_units_ticks_mm = { "ticks/mm", NULL };
 
-static uint8_t get_crc8_xor(tvbuff_t *p, uint8_t len, uint8_t offset) {
+static uint8_t get_crc8_xor(tvbuff_t *p, unsigned len, unsigned offset) {
 	uint8_t FCS = 0x00;
 	uint8_t tmp;
 
@@ -595,7 +595,10 @@ cola_ascii_add_parameter_U32(proto_tree *tree, int hf_parameter, packet_info *pi
 	}
 
 	if (!ws_hexstrtou32(str_parameter, NULL, &paramU32))
+	{
+		expert_add_info_format(pinfo, tree, &ei_sick_cola_command_parameter, "Parse error for %s", field_name);
 		return false;
+	}
 
 	proto_tree_add_uint(tree, hf_parameter, tvb, *offset, parameter_end_offset - *offset, paramU32/scale_factor);
 
@@ -619,7 +622,10 @@ cola_ascii_add_parameter_REAL(proto_tree *tree, int hf_parameter, packet_info *p
 	}
 
 	if (!ws_hexstrtou32(str_parameter, NULL, &paramU32))
+	{
+		expert_add_info_format(pinfo, tree, &ei_sick_cola_command_parameter, "Parse error for %s", field_name);
 		return false;
+	}
 
 	memcpy(&paramFloat, &paramU32, 4);
 	proto_tree_add_float(tree, hf_parameter, tvb, *offset, parameter_end_offset - *offset, paramFloat);
@@ -643,7 +649,10 @@ cola_ascii_add_parameter_I32(proto_tree *tree, int hf_parameter, packet_info *pi
 	}
 
 	if (!ws_hexstrtou32(str_parameter, NULL, &paramU32))
+	{
+		expert_add_info_format(pinfo, tree, &ei_sick_cola_command_parameter, "Parse error for %s", field_name);
 		return false;
+	}
 
 	proto_tree_add_int(tree, hf_parameter, tvb, *offset, parameter_end_offset - *offset, ((int32_t)paramU32)/scale_factor);
 
@@ -666,7 +675,10 @@ cola_ascii_add_parameter_I16(proto_tree *tree, int hf_parameter, packet_info *pi
 	}
 
 	if (!ws_hexstrtou16(str_parameter, NULL, &paramU16))
+	{
+		expert_add_info_format(pinfo, tree, &ei_sick_cola_command_parameter, "Parse error for %s", field_name);
 		return false;
+	}
 
 	proto_tree_add_int(tree, hf_parameter, tvb, *offset, parameter_end_offset - *offset, (int16_t)paramU16);
 
@@ -688,7 +700,10 @@ cola_ascii_add_parameter_2U8(proto_tree *tree, int hf_parameter, packet_info *pi
 	}
 
 	if (!ws_hexstrtou16(str_parameter, NULL, &param1))
+	{
+		expert_add_info_format(pinfo, tree, &ei_sick_cola_command_parameter, "Parse error for %s", field_name);
 		return false;
+	}
 
 	*offset = parameter_end_offset+1;
 	str_parameter = cola_get_ascii_parameter_string(pinfo, tvb, *offset, &parameter_end_offset);
@@ -699,7 +714,10 @@ cola_ascii_add_parameter_2U8(proto_tree *tree, int hf_parameter, packet_info *pi
 	}
 
 	if (!ws_hexstrtou16(str_parameter, NULL, &param2))
+	{
+		expert_add_info_format(pinfo, tree, &ei_sick_cola_command_parameter, "Parse error for %s", field_name);
 		return false;
+	}
 
 	paramU16 = ((param1 << 8) & 0xFF00) | (param2 & 0x00FF);
 
@@ -754,8 +772,9 @@ diplay_timestamp_field(proto_tree *tree, tvbuff_t *tvb, int offset, int hf_field
 		time_info.tm_isdst = -1;
 
 		time_info_seconds = mktime(&time_info);
-		ns_time_info.secs = time_info_seconds;
-		ns_time_info.nsecs = tvb_get_ntohl(tvb, time_offset)*1000;
+		uint32_t usecs = tvb_get_ntohl(tvb, time_offset);
+		ns_time_info.secs = time_info_seconds + usecs / 1000000;
+		ns_time_info.nsecs = (usecs % 1000000) * 1000;
 		proto_tree_add_time(tree, hf_field, tvb, offset, 11, &ns_time_info);
 		offset += 11;
 	}
@@ -1149,7 +1168,8 @@ dissect_sick_cola_method(proto_tree *tree, packet_info *pinfo, tvbuff_t *tvb, bo
 			proto_tree_add_item(tree, hf_sick_cola_set_access_mode_user_level, tvb, offset, 1, ENC_BIG_ENDIAN);
 			offset += 1;
 			password = tvb_get_ntohl(tvb, offset);
-			proto_tree_add_string(tree, hf_sick_cola_set_access_mode_password, tvb, offset, 4, dword_to_hex(str_password, password));
+			*dword_to_hex(str_password, password) = '\0';
+			proto_tree_add_string(tree, hf_sick_cola_set_access_mode_password, tvb, offset, 4, str_password);
 			offset += 4;
 		}
 		else
@@ -1313,15 +1333,7 @@ dissect_binary_scan_data(proto_tree *tree, packet_info *pinfo _U_, tvbuff_t *tvb
 	offset += 2;
 	proto_tree_add_item(status_info_tree, hf_sick_cola_scan_data_do_status, tvb, offset, 2, ENC_BIG_ENDIAN);
 	offset += 2;
-	int16_t layer_angle;
-	if (tvb_get_string_int16(tvb, offset, 4, ENC_STR_HEX, &layer_angle, NULL))
-	{
-		proto_tree_add_int(status_info_tree, hf_sick_cola_scan_data_layer_angle, tvb, offset, 2, layer_angle);
-	}
-	else
-	{
-		proto_tree_add_int(status_info_tree, hf_sick_cola_scan_data_layer_angle, tvb, offset, 2, 0);
-	}
+	proto_tree_add_item(status_info_tree, hf_sick_cola_scan_data_layer_angle, tvb, offset, 2, ENC_BIG_ENDIAN);
 	offset += 2;
 
 	frequency_tree = proto_tree_add_subtree(tree, tvb, offset, 8, ett_scan_data_frequency, NULL, "Frequencies");
@@ -1572,7 +1584,10 @@ dissect_ascii_scan_data(proto_tree *tree, packet_info *pinfo, tvbuff_t *tvb, int
 
 	uint32_t encoder_amount;
 	if (!ws_hexstrtou32(str_parameter, NULL, &encoder_amount))
+	{
+		expert_add_info_format(pinfo, tree, &ei_sick_cola_command_parameter, "Parse error for ScanData Amount of Encoder");
 		return false;
+	}
 
 	proto_tree_add_uint(tree, hf_sick_cola_scan_data_encoder_amount, tvb, offset, parameter_end_offset-offset, encoder_amount);
 	offset = parameter_end_offset + 1;
@@ -1596,12 +1611,15 @@ dissect_ascii_scan_data(proto_tree *tree, packet_info *pinfo, tvbuff_t *tvb, int
 	uint32_t num_channels, channel, angular_step, datasize;
 	int channel_start;
 	if (!ws_hexstrtou32(str_parameter, NULL, &num_channels))
+	{
+		expert_add_info_format(pinfo, tree, &ei_sick_cola_command_parameter, "Parse error for ScanData Amount of 16-bit channels");
 		return false;
+	}
 
 	save_offset = offset;
 	output_channel16_tree = proto_tree_add_subtree(tree, tvb, offset, 0, ett_scan_data_16bit_output_channels, &output_channel16_item, "16-bit Channels");
 
-	proto_tree_add_uint(output_channel16_tree, hf_sick_cola_scan_data_num_16bit_channels, tvb, parameter_end_offset-offset, 2, num_channels);
+	proto_tree_add_uint(output_channel16_tree, hf_sick_cola_scan_data_num_16bit_channels, tvb, offset, parameter_end_offset-offset, num_channels);
 	offset = parameter_end_offset + 1;
 
 	for (channel = 0; channel < num_channels; channel++)
@@ -1668,12 +1686,15 @@ dissect_ascii_scan_data(proto_tree *tree, packet_info *pinfo, tvbuff_t *tvb, int
 	}
 
 	if (!ws_hexstrtou32(str_parameter, NULL, &num_channels))
+	{
+		expert_add_info_format(pinfo, tree, &ei_sick_cola_command_parameter, "Parse error for ScanData Amount of 8-bit channels");
 		return false;
+	}
 
 	save_offset = offset;
 	output_channel8_tree = proto_tree_add_subtree(tree, tvb, offset, 0, ett_scan_data_8bit_output_channels, &output_channel8_item, "8-bit Channels");
 
-	proto_tree_add_uint(output_channel8_tree, hf_sick_cola_scan_data_num_8bit_channels, tvb, parameter_end_offset-offset, 2, num_channels);
+	proto_tree_add_uint(output_channel8_tree, hf_sick_cola_scan_data_num_8bit_channels, tvb, offset, parameter_end_offset-offset, num_channels);
 	offset = parameter_end_offset + 1;
 
 	for (channel = 0; channel < num_channels; channel++)
@@ -1923,16 +1944,16 @@ dissect_sick_cola_answer_sra(proto_tree *tree, packet_info *pinfo, tvbuff_t *tvb
 	{
 		if (binary)
 		{
-			proto_tree_add_item(tree, hf_sick_cola_ntp_max_offset_time, tvb, offset, 1, ENC_BIG_ENDIAN);
-			offset += 1;
+			proto_tree_add_item(tree, hf_sick_cola_ntp_max_offset_time, tvb, offset, 4, ENC_BIG_ENDIAN);
+			offset += 4;
 		}
 	}
 	else if (strcmp(answer_name, "TSCTCdelay") == 0)
 	{
 		if (binary)
 		{
-			proto_tree_add_item(tree, hf_sick_cola_ntp_max_offset_time, tvb, offset, 1, ENC_BIG_ENDIAN);
-			offset += 1;
+			proto_tree_add_item(tree, hf_sick_cola_ntp_max_offset_time, tvb, offset, 4, ENC_BIG_ENDIAN);
+			offset += 4;
 		}
 	}
 	else if (strcmp(answer_name, "CLFogFilterEn") == 0)
@@ -2135,7 +2156,8 @@ dissect_sick_cola_answer_san(proto_tree *tree, packet_info *pinfo, tvbuff_t *tvb
 	{
 		if (binary)
 		{
-			offset = diplay_timestamp_field(tree, tvb, offset, hf_sick_cola_set_date_time_status_code, binary);
+			proto_tree_add_item(tree, hf_sick_cola_set_date_time_status_code, tvb, offset, 1, ENC_BIG_ENDIAN);
+			offset += 1;
 		}
 	}
 	else if (strcmp(answer_name, "mDOSetOutput") == 0)
@@ -2253,6 +2275,9 @@ get_sick_cola_b_pdu_len(packet_info *pinfo _U_, tvbuff_t *tvb, int offset, void 
 
 	len = tvb_get_ntohl(tvb, offset+4);
 
+	/* Saturate instead of wrapping around to a small length */
+	if (len > UINT32_MAX - (SICK_COLA_B_HEADER_SIZE + 1))
+		return UINT32_MAX;
 	return len+SICK_COLA_B_HEADER_SIZE+1;
 }
 
@@ -2288,7 +2313,12 @@ dissect_sick_cola_b_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
 	col_set_str(pinfo->cinfo, COL_INFO, (char*)tvb_get_string_enc(pinfo->pool, tvb, offset, 4, ENC_ASCII));
 	offset += 4;
 
-	command_tvb = tvb_new_subset_length(tvb, offset, length);
+	/* The length includes the command */
+	if (length < 4) {
+		expert_add_info_format(pinfo, command_item, &ei_sick_cola_command, "Length %u is shorter than the command", length);
+		return tvb_captured_length(tvb);
+	}
+	command_tvb = tvb_new_subset_length(tvb, offset, length-4);
 	switch (command)
 	{
 	case SICK_COLA_COMMAND_READ:
@@ -2401,6 +2431,12 @@ dissect_sick_cola_a(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* d
 	col_set_str(pinfo->cinfo, COL_INFO, (char*)tvb_get_string_enc(pinfo->pool, tvb, offset, 4, ENC_ASCII));
 	offset += 4;
 
+	if (etxp < offset)
+	{
+		/* The ETX is inside the command */
+		expert_add_info_format(pinfo, command_item, &ei_sick_cola_command, "ETX within the command");
+		return tvb_captured_length(tvb);
+	}
 	command_tvb = tvb_new_subset_length(tvb, offset, etxp-offset);
 	switch (command)
 	{

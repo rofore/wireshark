@@ -557,8 +557,10 @@ static const value_string mausb_cancel_transfer_status_string[] = {
 };
 
 #define MAUSB_CANCEL_TRANSFER_STATUS_MASK 0x07
+#define MAUSB_CANCEL_TRANSFER_RSVD_MASK 0xfffff8
 
 #define MAUSB_CLEAR_TRANSFERS_RESP_NUM_MASK 0x1f
+#define MAUSB_CLEAR_TRANSFERS_RESP_RSVD_MASK 0xffffffe0
 #define MAUSB_CLEAR_TRANSFERS_STATUS_MASK 0x01
 #define MAUSB_CLEAR_TRANSFERS_PARTIAL_MASK 0x02
 #define MAUSB_CLEAR_TRANSFERS_RESP_BLOCK_RSVD_MASK 0xfffffffc
@@ -709,11 +711,11 @@ static int ett_clear_transfers_block;
 
 /* Dissects an individual Device Capability Descriptor */
 static uint16_t dissect_mausb_dev_cap_desc(proto_tree *tree, tvbuff_t *tvb,
-                                          packet_info *pinfo, int16_t offset)
+                                          packet_info *pinfo, uint16_t offset)
 {
     uint8_t desc_len;
     uint8_t cap_type;
-    int16_t desc_offset;
+    uint16_t desc_offset;
     proto_item *len_field;
     proto_tree *dev_cap_tree;
 
@@ -757,6 +759,10 @@ static uint16_t dissect_mausb_dev_cap_desc(proto_tree *tree, tvbuff_t *tvb,
         expert_add_info(pinfo, len_field, &ei_dev_cap_len);
     }
 
+    /* A descriptor is at least its length and type octets; never stand still. */
+    if (desc_len < 2) {
+        return offset + 2;
+    }
     return offset + desc_len;
 }
 
@@ -765,7 +771,7 @@ static uint16_t dissect_mausb_dev_cap_desc(proto_tree *tree, tvbuff_t *tvb,
  * also dissects Capability Descriptors
  */
 static uint16_t dissect_mausb_mgmt_pkt_cap_resp(struct mausb_header *header,
-       proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo, int16_t offset)
+       proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo, uint16_t offset)
 {
 
     unsigned desc_len;
@@ -908,7 +914,7 @@ static uint8_t mausb_get_size_ep_des(tvbuff_t *tvb, int offset)
 
 /* dissect an individual block for ClearTransfers */
 static uint16_t dissect_clear_transfers_block(proto_tree *tree,
-               tvbuff_t *tvb, int16_t offset, bool req)
+               tvbuff_t *tvb, uint16_t offset, bool req)
 {
     proto_item *ti;
     proto_tree *block_tree;
@@ -975,7 +981,7 @@ static uint16_t dissect_clear_transfers_block(proto_tree *tree,
 
 /* dissects portions of a MA USB packet specific to ClearTransfers packets */
 static uint16_t dissect_mausb_mgmt_pkt_clear_transfers(proto_tree *tree,
-               tvbuff_t *tvb, int16_t offset, bool req)
+               tvbuff_t *tvb, uint16_t offset, bool req)
 {
     uint8_t num_block;
     int i;
@@ -997,10 +1003,10 @@ static uint16_t dissect_mausb_mgmt_pkt_clear_transfers(proto_tree *tree,
 
         /* Number of entries */
         proto_tree_add_item(tree, hf_mausb_clear_transfers_resp_num, tvb,
-                            offset, 1, ENC_LITTLE_ENDIAN);
+                            offset, 4, ENC_LITTLE_ENDIAN);
         /* Rsvd */
         proto_tree_add_item(tree, hf_mausb_clear_transfers_resp_rsvd, tvb,
-                            offset, 1, ENC_LITTLE_ENDIAN);
+                            offset, 4, ENC_LITTLE_ENDIAN);
         offset += 4;
     }
 
@@ -1013,7 +1019,7 @@ static uint16_t dissect_mausb_mgmt_pkt_clear_transfers(proto_tree *tree,
 
 /* dissects portions of a MA USB packet specific to Endpoint Handle Request packets */
 static uint16_t dissect_mausb_mgmt_pkt_ep_handle( proto_tree *tree, tvbuff_t *tvb,
-            packet_info *pinfo, int16_t start, bool req, bool del)
+            packet_info *pinfo, uint16_t start, bool req, bool del)
 {
     urb_info_t urb;
     proto_item *size_field = NULL;
@@ -1232,7 +1238,7 @@ static uint16_t dissect_mausb_mgmt_pkt_cancel_transfer( proto_tree *tree,
 /* dissects portions of a MA USB packet specific to particular management packets */
 static uint16_t dissect_mausb_mgmt_pkt_flds(struct mausb_header *header,
         proto_tree *tree, tvbuff_t *tvb,
-        packet_info *pinfo, int16_t start)
+        packet_info *pinfo, uint16_t start)
 {
 
     proto_item *ti;
@@ -2128,7 +2134,7 @@ proto_register_mausb(void)
         },
         { &hf_mausb_clear_transfers_resp_rsvd,
              { "Reserved", "mausb.clear_transfers_resp.rsvd", FT_UINT32, BASE_HEX,
-               NULL, ~MAUSB_CLEAR_TRANSFERS_RESP_NUM_MASK, NULL, HFILL
+               NULL, MAUSB_CLEAR_TRANSFERS_RESP_RSVD_MASK, NULL, HFILL
              }
         },
         { &hf_mausb_cancel_transfer_status,
@@ -2139,7 +2145,7 @@ proto_register_mausb(void)
         },
         { &hf_mausb_cancel_transfer_rsvd_2,
             { "Reserved", "mausb.cancel_transfer.rsvd_2", FT_UINT24, BASE_HEX,
-              NULL, ~MAUSB_CANCEL_TRANSFER_STATUS_MASK, NULL, HFILL
+              NULL, MAUSB_CANCEL_TRANSFER_RSVD_MASK, NULL, HFILL
             }
         },
         { &hf_mausb_clear_transfers_status,

@@ -27,6 +27,7 @@
 #include <wsutil/exported_pdu_tlvs.h>
 #include <wsutil/pint.h>
 #include <wsutil/please_report_bug.h>
+#include <wsutil/strtoi.h>
 #ifdef HAVE_PLUGINS
 #include <wsutil/plugins.h>
 #endif
@@ -206,17 +207,6 @@ wtap_file_get_idb_info(wtap *wth)
 	return idb_info;
 }
 
-wtapng_dpib_lookup_info_t *
-wtap_file_get_dpib_lookup_info(wtap *wth)
-{
-	wtapng_dpib_lookup_info_t *lookup_info;
-
-	lookup_info = g_new(wtapng_dpib_lookup_info_t, 1);
-	lookup_info->dpibs = wth->dpibs;
-
-	return lookup_info;
-}
-
 wtap_block_t
 wtap_get_next_interface_description(wtap *wth)
 {
@@ -304,10 +294,144 @@ wtap_add_idb(wtap *wth, wtap_block_t idb)
 	g_array_append_val(wth->interface_data, idb);
 }
 
-void
-wtap_add_dpib(wtap *wth, wtap_block_t dpib)
+unsigned
+wtap_file_get_num_pibs(wtap *wth)
 {
-	g_array_append_val(wth->dpibs, dpib);
+	if (!wth->pibs) {
+		return 0;
+	}
+	return wth->pibs->len;
+}
+
+wtap_block_t
+wtap_file_get_pib(wtap *wth, unsigned pib_num)
+{
+	if ((wth == NULL) || (wth->pibs == NULL) || (pib_num >= wth->pibs->len))
+		return NULL;
+
+	return g_array_index(wth->pibs, wtap_block_t, pib_num);
+}
+
+#define NS_PER_S 1000000000U
+
+/* Most blocks with the same process ID examined for one packet. */
+#define WTAP_PIB_MAX_SCAN 64
+
+static void
+wtap_pib_index_free(void *pib_nums)
+{
+	g_array_free((GArray *)pib_nums, true);
+}
+
+void
+wtap_add_pib(wtap *wth, wtap_block_t pib, int64_t offset)
+{
+	wtapng_process_info_mandatory_t *pib_mand;
+	GArray *pib_nums;
+	unsigned pib_num;
+
+	pib_num = wth->pibs->len;
+	g_array_append_val(wth->pibs, pib);
+	if (wth->pib_offsets == NULL)
+		wth->pib_offsets = g_array_new(false, false, sizeof(int64_t));
+	g_array_append_val(wth->pib_offsets, offset);
+
+	/*
+	 * Index the block by its process ID, as packets refer to a process
+	 * by its ID.
+	 */
+	if (wth->pibs_by_pid == NULL) {
+		wth->pibs_by_pid = g_hash_table_new_full(g_direct_hash,
+		    g_direct_equal, NULL, wtap_pib_index_free);
+	}
+	pib_mand = (wtapng_process_info_mandatory_t *)wtap_block_get_mandatory_data(pib);
+	pib_nums = (GArray *)g_hash_table_lookup(wth->pibs_by_pid,
+	    GUINT_TO_POINTER(pib_mand->process_id));
+	if (pib_nums == NULL) {
+		pib_nums = g_array_new(false, false, sizeof(unsigned));
+		g_hash_table_insert(wth->pibs_by_pid,
+		    GUINT_TO_POINTER(pib_mand->process_id), pib_nums);
+	}
+	g_array_append_val(pib_nums, pib_num);
+}
+
+bool
+wtap_file_find_pib(wtap *wth, uint32_t process_id, const nstime_t *ts,
+    int64_t file_off, unsigned *pib_num)
+{
+	GArray *pib_nums;
+	unsigned i, count, num = 0;
+	wtap_block_t pib;
+	uint64_t start_time;
+	nstime_t start_ts;
+
+	if (wth == NULL || wth->pibs_by_pid == NULL)
+		return false;
+	pib_nums = (GArray *)g_hash_table_lookup(wth->pibs_by_pid,
+	    GUINT_TO_POINTER(process_id));
+	if (pib_nums == NULL)
+		return false;
+
+	/*
+	 * Consider only the blocks that precede the packet in the file: a
+	 * writer describes a process before the first packet it attributes
+	 * to it, so a later block describes a later process with the same
+	 * ID.  If no block precedes the packet, because the writer put them
+	 * at the end or the packet's position is not known, consider them
+	 * all.
+	 */
+	count = pib_nums->len;
+	if (file_off >= 0 && wth->pib_offsets != NULL) {
+		/*
+		 * The blocks are added in file order, so their offsets
+		 * increase along pib_nums; binary search for the first
+		 * block that follows the packet.
+		 */
+		unsigned lo = 0, hi = count;
+
+		while (lo < hi) {
+			unsigned mid = lo + (hi - lo) / 2;
+
+			if (g_array_index(wth->pib_offsets, int64_t,
+			        g_array_index(pib_nums, unsigned, mid)) > file_off)
+				hi = mid;
+			else
+				lo = mid + 1;
+		}
+		count = lo;
+		if (count == 0)
+			count = pib_nums->len;
+	}
+
+	/*
+	 * Search backwards, so that the most recent block for a process ID
+	 * that was reused wins, skipping the blocks for processes that
+	 * started after the given time.  If every block has a later start
+	 * time, the clocks probably disagree; take the last of them, as its
+	 * position in the file is the evidence left.
+	 */
+	for (i = count; i > 0; i--) {
+		if (count - i >= WTAP_PIB_MAX_SCAN) {
+			/* Bound the work per packet; use the fallback. */
+			i = 0;
+			break;
+		}
+		num = g_array_index(pib_nums, unsigned, i - 1);
+		if (ts == NULL)
+			break;
+		pib = g_array_index(wth->pibs, wtap_block_t, num);
+		if (wtap_block_get_uint64_option_value(pib, OPT_PIB_STARTTIME,
+		    &start_time) != WTAP_OPTTYPE_SUCCESS)
+			break;
+		start_ts.secs = (time_t)(start_time / NS_PER_S);
+		start_ts.nsecs = (int)(start_time % NS_PER_S);
+		if (nstime_cmp(&start_ts, ts) <= 0)
+			break;
+	}
+	if (i == 0)
+		num = g_array_index(pib_nums, unsigned, count - 1);
+	*pib_num = num;
+	return true;
 }
 
 static wtap_block_t
@@ -590,7 +714,7 @@ wtap_dump_params_init(wtap_dump_params *params, wtap *wth)
 	params->nrbs_growing = wth->nrbs;
 	params->dsbs_growing = wth->dsbs;
 	params->mevs_growing = wth->meta_events;
-	params->dpibs_growing = wth->dpibs;
+	params->pibs_growing = wth->pibs;
 	params->dont_copy_idbs = false;
 }
 
@@ -617,7 +741,7 @@ wtap_dump_params_init_no_idbs(wtap_dump_params *params, wtap *wth)
 	params->nrbs_growing = wth->nrbs;
 	params->dsbs_growing = wth->dsbs;
 	params->mevs_growing = wth->meta_events;
-	params->dpibs_growing = wth->dpibs;
+	params->pibs_growing = wth->pibs;
 	params->dont_copy_idbs = true;
 }
 
@@ -638,6 +762,12 @@ void
 wtap_dump_params_discard_meta_events(wtap_dump_params *params)
 {
 	params->mevs_growing = NULL;
+}
+
+void
+wtap_dump_params_discard_process_info(wtap_dump_params *params)
+{
+	params->pibs_growing = NULL;
 }
 
 void
@@ -1341,7 +1471,28 @@ static const struct encap_type_info encap_table_base[] = {
 	{ "dect_nr", "DECT-2020 New Radio (NR) MAC layer" },
 
 	/* WTAP_ENCAP_MMODULE */
-	{ "m_module", "Bachmann M-Module File" },
+	{ "m_module", "Bachmann M-Module file" },
+
+	/* WTAP_ENCAP_PROCMON */
+	{ "procmon", "Microsoft Process Monitor file"},
+
+	/* WTAP_ENCAP_ZWAVE_TAP */
+	{ "zwave-tap", "Z-Wave Wireless with TAP pseudo-header" },
+
+	/* WTAP_ENCAP_DECT_NR_TAP */
+	{ "dect_nr_tap", "DECT-2020 New Radio (NR) TAP header" },
+
+	/* WTAP_ENCAP_GSMTAP_UM */
+	{ "gsmtap_um", "GSMTAP Um" },
+
+	/* WTAP_ENCAP_DEKTEC_SDI */
+	{ "dektec-sdi", "DekTec SDI frame" },
+
+	/* WTAP_ENCAP_DSA */
+	{ "dsa", "Marvell DSA-tagged Ethernet" },
+
+	/* WTAP_ENCAP_EDSA */
+	{ "edsa", "Marvell EDSA-tagged Ethernet" },
 };
 
 static int wtap_num_encap_types = array_length(encap_table_base);
@@ -1547,7 +1698,7 @@ static const char * const wtap_errlist[] = {
 const char *
 wtap_strerror(int err)
 {
-	static char errbuf[128];
+	static WS_THREAD_LOCAL char errbuf[128];
 	unsigned int wtap_errlist_index;
 
 	if (err < 0) {
@@ -1630,7 +1781,11 @@ wtap_close(wtap *wth)
 	wtap_block_array_free(wth->interface_data);
 	wtap_block_array_free(wth->dsbs);
 	wtap_block_array_free(wth->meta_events);
-	wtap_block_array_free(wth->dpibs);
+	wtap_block_array_free(wth->pibs);
+	if (wth->pibs_by_pid != NULL)
+		g_hash_table_destroy(wth->pibs_by_pid);
+	if (wth->pib_offsets != NULL)
+		g_array_free(wth->pib_offsets, true);
 
 	g_free(wth);
 }
@@ -1743,6 +1898,28 @@ wtapng_process_dsb(wtap *wth, wtap_block_t dsb)
 		wth->add_new_secrets(dsb_mand->secrets_type, dsb_mand->secrets_data, dsb_mand->secrets_len);
 }
 
+void wtap_set_cb_pcapng_block(wtap *wth, wtap_pcapng_block_callback_t callback, void *user_data) {
+	if (!wth) {
+		return;
+	}
+
+	wth->pcapng_block_cb = callback;
+	wth->pcapng_block_cb_data = user_data;
+
+	/*
+	 * Replay all meta events that were read so far to the new callback.
+	 */
+	if (wth->meta_events) {
+		for (unsigned i = 0; i < wth->meta_events->len; i++) {
+			wtap_block_t block = g_array_index(wth->meta_events, wtap_block_t, i);
+			const wtapng_meta_event_mandatory_t *mev_mand =
+				(const wtapng_meta_event_mandatory_t*)wtap_block_get_mandatory_data(block);
+			callback(mev_mand->mev_block_type, mev_mand->mev_data,
+			         mev_mand->mev_data_len, user_data);
+		}
+	}
+}
+
 /*
  * Reset a wtap_rec to an initialized state, making it ready for a
  * new record.
@@ -1750,27 +1927,13 @@ wtapng_process_dsb(wtap *wth, wtap_block_t dsb)
 static void
 wtap_reset_rec(wtap *wth, wtap_rec *rec)
 {
+	wtap_rec_reset(rec);
 	/*
 	 * Set the time stamp precision to the file's time stamp
 	 * precision value, as a default. If it's per-packet,
 	 * the read routine must override it.
 	 */
 	rec->tsprec = wth->file_tsprec;
-	rec->block = NULL;
-	rec->block_was_modified = false;
-
-	/*
-	 * Assume the file has only one section; the module for the
-	 * file type needs to indicate the section number if there's
-	 * more than one section.
-	 */
-	rec->section_number = 0;
-
-	/*
-	 * Reset the data buffer to an initialized state.
-	 * XXX - any other buffers?
-	 */
-	ws_buffer_clean(&rec->data);
 }
 
 
@@ -1858,6 +2021,17 @@ wtap_read(wtap *wth, wtap_rec *rec, int *err, char **err_info, int64_t *offset)
 
 	*err = 0;
 	*err_info = NULL;
+
+	/*
+	 * Let the read routine seek back to where it started, even on
+	 * a pipe, as long as it doesn't read more than file_bufsize()
+	 * bytes past that. A read routine that needs to seek back to an
+	 * earlier position (that it could seek back to before this) can
+	 * seek there and set the mark itself before reading further.
+	 */
+	if (wth->fh != NULL)
+		file_set_seek_mark(wth->fh);
+
 	if (!wth->subtype_read(wth, rec, err, err_info, offset)) {
 		/*
 		 * If we didn't get an error indication, we read
@@ -2065,6 +2239,172 @@ wtap_read_bytes_buffer(FILE_T fh, Buffer *buf, unsigned length, int *err,
 }
 
 /*
+ * Read a line from a file into a buffer.
+ *
+ * If we succeed, return true.
+ *
+ * If we get an EOF before reading anything, return false with *err set
+ * to 0, reporting this as an EOF.
+ *
+ * If don't get an EOF before reading anything, but get an EOF later,
+ * return false with *err set to WTAP_ERR_SHORT_READ, reporting this as
+ * a short read error.
+ *
+ * If we get a read error, return false with *err and *err_info set
+ * appropriately.
+ */
+bool
+wtap_read_line_or_eof(FILE_T fh, char *buf, int len, char **line_endp,
+    int *err, char **err_info)
+{
+	int bytes_read;
+
+	bytes_read = file_read_line(buf, len, fh);
+	if (bytes_read == 0) {
+		/* EOF */
+		*err = 0;
+		*err_info = NULL;
+		return false;
+	}
+	if (bytes_read == -1) {
+		/* error, including a short read. */
+		*err = file_error(fh, err_info);
+		return false;
+	}
+
+	/* Success. Set the error to 0 and the error message to NULL,
+	   and return the line end, if requested. */
+	*err = 0;
+	*err_info = NULL;
+	if (line_endp != NULL)
+		*line_endp = buf + bytes_read;
+	return true;
+}
+
+/*
+ * Read a line from a file into a buffer.
+ *
+ * If we succeed, return true.
+ *
+ * If we don't get a full line,  return false with *err set to
+ * WTAP_ERR_SHORT_READ, reporting this as a short read error.
+ *
+ * If we get a read error, return false with *err and *err_info set
+ * appropriately.
+ */
+bool
+wtap_read_line(FILE_T fh, char *buf, int len, char **line_endp,
+    int *err, char **err_info)
+{
+	int bytes_read;
+
+	bytes_read = file_read_line(buf, len, fh);
+	if (bytes_read == 0) {
+		/* EOF, which we treat as a short read */
+		*err = WTAP_ERR_SHORT_READ;
+		*err_info = NULL;
+		return false;
+	}
+	if (bytes_read == -1) {
+		/* error, including a short read. */
+		*err = file_error(fh, err_info);
+		return false;
+	}
+
+	/* Success. Set the error to 0 and the error message to NULL,
+	   and return the line end, if requested. */
+	*err = 0;
+	*err_info = NULL;
+	if (line_endp != NULL)
+		*line_endp = buf + bytes_read;
+	return true;
+}
+
+/* Convert a decimal string to a uint8_t value. */
+bool
+wtap_strtou8(const char *module_name, const char *param_name,
+    const char *str, uint8_t *val, int *err, char **err_info)
+{
+	if (str != NULL) {
+		if (!ws_strtou8(str, NULL, val)) {
+			*err = WTAP_ERR_BAD_FILE;
+			if (errno == ERANGE) {
+				*err_info = ws_strdup_printf("%s: %s value %u is greater than %u",
+				    module_name, param_name, *val, UINT8_MAX);
+			} else
+				*err_info = ws_strdup_printf("%s: %s value \"%s\" is not an unsigned number",
+				    module_name, param_name, str);
+			return false;
+		}
+	}
+
+	return true;
+}
+
+/* Convert a decimal string to a uint16_t value. */
+bool
+wtap_strtou16(const char *module_name, const char *param_name,
+    const char *str, uint16_t *val, int *err, char **err_info)
+{
+	if (str != NULL) {
+		if (!ws_strtou16(str, NULL, val)) {
+			*err = WTAP_ERR_BAD_FILE;
+			if (errno == ERANGE) {
+				*err_info = ws_strdup_printf("%s: %s value %u is greater than %u",
+				    module_name, param_name, *val, UINT16_MAX);
+			} else
+				*err_info = ws_strdup_printf("%s: %s value \"%s\" is not an unsigned number",
+				    module_name, param_name, str);
+			return false;
+		}
+	}
+
+	return true;
+}
+
+/* Convert a decimal string to a uint32_t value. */
+bool
+wtap_strtou32(const char *module_name, const char *param_name,
+    const char *str, uint32_t *val, int *err, char **err_info)
+{
+	if (str != NULL) {
+		if (!ws_strtou32(str, NULL, val)) {
+			*err = WTAP_ERR_BAD_FILE;
+			if (errno == ERANGE) {
+				*err_info = ws_strdup_printf("%s: %s value %u is greater than %u",
+				    module_name, param_name, *val, UINT32_MAX);
+			} else
+				*err_info = ws_strdup_printf("%s: %s value \"%s\" is not an unsigned number",
+				    module_name, param_name, str);
+			return false;
+		}
+	}
+
+	return true;
+}
+
+/* Convert a hexadecimal string to a uint32_t value. */
+bool
+wtap_hexstrtou32(const char *module_name, const char *param_name,
+    const char *str, uint32_t *val, int *err, char **err_info)
+{
+	if (str != NULL) {
+		if (!ws_hexstrtou32(str, NULL, val)) {
+			*err = WTAP_ERR_BAD_FILE;
+			if (errno == ERANGE) {
+				*err_info = ws_strdup_printf("%s: %s value %u is greater than 0x%08u",
+				    module_name, param_name, *val, UINT32_MAX);
+			} else
+				*err_info = ws_strdup_printf("%s: %s value \"%s\" is not an unsigned number",
+				    module_name, param_name, str);
+			return false;
+		}
+	}
+
+	return true;
+}
+
+/*
  * Return an approximation of the amount of data we've read sequentially
  * from the file so far.  (int64_t, in case that's 64 bits.)
  */
@@ -2120,6 +2460,28 @@ wtap_rec_reset(wtap_rec *rec)
 	wtap_block_unref(rec->block);
 	rec->block = NULL;
 	rec->block_was_modified = false;
+
+	/*
+	 * Assume the file has only one section; the module for the
+	 * file type needs to indicate the section number if there's
+	 * more than one section.
+	 */
+	rec->section_number = 0;
+
+	/*
+	 * Reset the data buffer to an initialized state.
+	 */
+	ws_buffer_clean(&rec->data);
+
+	/*
+	 * Reset the options buffer to an initialized state.
+	 * (Nothing in the repo uses this currently, but perhaps third
+	 * party code does.)
+	 */
+	ws_buffer_clean(&rec->options_buf);
+
+	/* XXX - Reset rec_type, presence_flags, etc? All the modules
+	 * explicitly set the values. */
 }
 
 /* clean up record metadata */

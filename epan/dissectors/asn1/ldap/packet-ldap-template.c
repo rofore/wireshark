@@ -1,4 +1,4 @@
-/* packet-ldap-template.c
+/* packet-ldap.c
  * Routines for ldap packet dissection
  *
 * See RFC 3494 (LDAP v2), RFC 4511 (LDAP v3), and RFC 2222 (SASL).
@@ -205,8 +205,8 @@ static dissector_table_t ldap_name_dissector_table;
 static const char *object_identifier_id; /* LDAP OID */
 
 static bool do_protocolop;
+static uint32_t ldap_msg_idx; /* index of the ProtocolOp in the frame */
 static char     *attr_type;
-static bool is_binary_attr_type;
 static bool ldap_found_in_frame;
 
 #define TCP_PORT_RANGE_LDAP             "389,3268" /* 3268 is Windows 2000 Global Catalog */
@@ -222,7 +222,7 @@ static dissector_handle_t gssapi_handle;
 static dissector_handle_t gssapi_wrap_handle;
 static dissector_handle_t ntlmssp_handle;
 static dissector_handle_t spnego_handle;
-static dissector_handle_t tls_handle;
+//static dissector_handle_t tls_handle;
 static dissector_handle_t ldap_handle;
 static dissector_handle_t cldap_handle;
 
@@ -733,11 +733,38 @@ finished:
   return offset;
 }
 
+/* Limit a string that is only used for display */
+static const char *
+ldap_display_trunc(wmem_allocator_t *pool, const char *str)
+{
+  char *trunc;
+
+  if (!str || strnlen(str, ITEM_LABEL_LENGTH + 1) <= ITEM_LABEL_LENGTH)
+    return str;
+  /* Do not cut a UTF-8 character in two. */
+  trunc = wmem_strndup(pool, str, ITEM_LABEL_LENGTH);
+  return ws_utf8_truncate(trunc, strlen(trunc));
+}
+
+/* Append str and suffix to buf, taking at most ITEM_LABEL_LENGTH of str */
+static void
+ldap_substring_append(wmem_strbuf_t *buf, const char *str, const char *suffix)
+{
+  size_t len = strnlen(str, ITEM_LABEL_LENGTH);
+
+  /* Do not cut a UTF-8 character in two. */
+  while (len > 0 && ((unsigned char)str[len] & 0xC0) == 0x80)
+    len--;
+  wmem_strbuf_append_len(buf, str, len);
+  wmem_strbuf_append(buf, suffix);
+}
+
 /* This string contains the last Filter item that was decoded */
 static const char *Filter_string;
 static const char *and_filter_string;
 static const char *or_filter_string;
 static const char *substring_value;
+static wmem_strbuf_t *substring_buf;
 static const char *substring_item_init;
 static const char *substring_item_any;
 static const char *substring_item_final;
@@ -1023,12 +1050,14 @@ ldap_frame_end(void)
   substring_item_final = NULL;
   substring_item_init = NULL;
   substring_value = NULL;
+  substring_buf = NULL;
 
   ldm_tree = NULL;
 
   Filter_elements = 0;
   Filter_length = 0;
   do_protocolop = false;
+  ldap_msg_idx = 0;
 
 /* seems to be ok, but reset just in case */
   matching_rule_string = NULL;
@@ -1105,9 +1134,11 @@ static void
       }
   }
   if (detected_sasl_security) {
-      ldap_info->auth_type=LDAP_AUTH_SASL;
-      ldap_info->first_auth_frame=pinfo->num;
-      ldap_info->auth_mech=wmem_strdup(wmem_file_scope(), "GSS-SPNEGO");
+      if (!pinfo->fd->visited) {
+        ldap_info->auth_type=LDAP_AUTH_SASL;
+        ldap_info->first_auth_frame=pinfo->num;
+        ldap_info->auth_mech=wmem_strdup(wmem_file_scope(), "GSS-SPNEGO");
+      }
       doing_sasl_security=true;
   }
 
@@ -1397,9 +1428,9 @@ static int dissect_NetLogon_PDU(tvbuff_t *tvb, packet_info *pinfo, proto_tree *t
   int old_offset, offset=0;
   char *str;
   uint16_t itype;
-  uint16_t len;
+  unsigned len;
   uint32_t version;
-  int fn_len;
+  unsigned fn_len;
   proto_item *item;
 
   ldm_tree = NULL;
@@ -2268,7 +2299,7 @@ proto_reg_handoff_ldap(void)
 
   ntlmssp_handle = find_dissector_add_dependency("ntlmssp", proto_ldap);
 
-  tls_handle = find_dissector_add_dependency("tls", proto_ldap);
+  /* tls_handle = */ find_dissector_add_dependency("tls", proto_ldap);
 
   prefs_register_ldap();
 

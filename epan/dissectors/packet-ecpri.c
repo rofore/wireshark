@@ -28,6 +28,7 @@
 #include <epan/tfs.h>
 #include <epan/unit_strings.h>
 #include <epan/proto.h>
+#include <epan/conversation.h>
 
 #include <wsutil/ws_roundup.h>
 
@@ -352,24 +353,11 @@ static const range_string event_indication_element_id_coding[] = {
     { 0,         0,         NULL                                             }
 };
 
-static const value_string event_indication_raise_ceased_coding[] = {
-    { 0x00,    "Raise a fault" },
-    { 0x01,    "Cease a fault" },
-    { 0x02,    "Reserved"     },
-    { 0x03,    "Reserved"     },
-    { 0x04,    "Reserved"     },
-    { 0x05,    "Reserved"     },
-    { 0x06,    "Reserved"     },
-    { 0x07,    "Reserved"     },
-    { 0x08,    "Reserved"     },
-    { 0x09,    "Reserved"     },
-    { 0x0A,    "Reserved"     },
-    { 0x0B,    "Reserved"     },
-    { 0x0C,    "Reserved"     },
-    { 0x0D,    "Reserved"     },
-    { 0x0E,    "Reserved"     },
-    { 0x0F,    "Reserved"     },
-    { 0,       NULL           }
+static const range_string event_indication_raise_ceased_coding[] = {
+    { 0x00, 0x00,   "Raise a fault" },
+    { 0x01, 0x01,   "Cease a fault" },
+    { 0x02, 0x0F,   "Reserved"     },
+    { 0,    0,      NULL           }
 };
 
 static const range_string event_indication_fault_notif_coding[] = {
@@ -430,10 +418,8 @@ static const true_false_string tfs_c_bit =
 /* Tracking/remembering One-Way Delay measurements                                                */
 /**************************************************************************************************/
 
-/* Table maintained on first pass from measurement-id (uint32_t) -> meas_state_t* */
-/* N.B. maintaining in a single table, assuming that the same ID will not be reused within */
-/* the same capture. If this is not valid, can move table into conversation object later. */
-static wmem_tree_t *meas_id_table;
+/* Per conversation, a table maintained on first pass from measurement-id */
+/* (uint32_t) -> meas_state_t*, stored as conversation data of proto_ecpri. */
 
 /* Table consulted on subsequent passes: frame_num -> meas_result_t */
 static wmem_tree_t *meas_results_table;
@@ -459,6 +445,10 @@ typedef struct {
 
 /* Cached for calling ORAN FH CUS dissector for message types that it handles */
 static dissector_handle_t oran_fh_handle;
+
+/* Dissector table so vendor-specific dissectors can register by eCPRI message
+ * type for "Reserved or Vendor Specific" message types. */
+static dissector_table_t ecpri_vendorspecific_table;
 
 /**************************************************************************************************/
 /* Main dissection function                                                                       */
@@ -493,6 +483,7 @@ static int dissect_ecpri(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, vo
     proto_item *ti_fault_notif;
 
     unsigned offset;
+    unsigned msg_end;
     uint32_t msg_type;
     uint32_t event_type;
     uint32_t concatenation;
@@ -574,6 +565,11 @@ static int dissect_ecpri(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, vo
         ti_payload_size = proto_tree_add_item(header_tree, hf_common_header_ecpri_payload_size, tvb, offset, 2, ENC_BIG_ENDIAN);
         offset += 2;
 
+        /* The next message starts here, whatever the message dissection consumes */
+        msg_end = offset + payload_size;
+        if (msg_end > reported_length)
+            msg_end = reported_length;
+
         /* Summaries (type and payload length) for protocol and header roots */
         proto_item_append_text(ecpri_item,  "   MessageType: %s (0x%x)  PayloadSize: %u)", try_rval_to_str(msg_type, ecpri_msg_types), msg_type, payload_size);
         proto_item_append_text(header_item, "   MessageType: %s (0x%x)  PayloadSize: %u)", try_rval_to_str(msg_type, ecpri_msg_types), msg_type, payload_size);
@@ -585,7 +581,7 @@ static int dissect_ecpri(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, vo
 
         /* eCPRI payload-subtree */
         /* Length Check */
-        if (reported_length >= ECPRI_HEADER_LENGTH + payload_size)
+        if (offset + payload_size <= reported_length)
         {
             /* OK, add undecoded payload */
             payload_item = proto_tree_add_item(ecpri_tree, hf_payload, tvb, offset, payload_size, ENC_NA);
@@ -595,7 +591,7 @@ static int dissect_ecpri(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, vo
             expert_add_info_format(
                 pinfo, ti_payload_size, &ei_payload_size,
                 "Payload Size %u is too big, maximal %u is possible",
-                payload_size, reported_length - ECPRI_HEADER_LENGTH);
+                payload_size, reported_length - offset);
             payload_item = proto_tree_add_item(ecpri_tree, hf_payload, tvb, offset, -1, ENC_NA);
         }
 
@@ -612,35 +608,31 @@ static int dissect_ecpri(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, vo
             /* - message type 0 (IQ DATA)                                                                  */
             /* - message type 2 (RT CTRL DATA)                                                             */
             /***********************************************************************************************/
-            if (call_dissector_only(oran_fh_handle, fh_tvb, pinfo, tree, &msg_type))
+            call_dissector_only(oran_fh_handle, fh_tvb, pinfo, tree, &msg_type);
+
+            switch (msg_type)
             {
-                /* Assume that it has claimed the entire paylength offered to it */
-                offset += payload_size;
-            }
-            else
-            {
-                /* ORAN FH-CUS dissector didn't handle it */
-                switch (msg_type)
-                {
                 case ECPRI_MESSAGE_TYPE_IQ_DATA: /* Message Type 0: 3.2.4.1. IQ Data */
-                    /* N.B. if ORAN dissector is enabled, it will handle this type instead! */
+                    /* N.B. if ORAN dissector is enabled, it will also dissect this message */
                     if (payload_size < ECPRI_MSG_TYPE_0_PAYLOAD_MIN_LENGTH)
                     {
                         expert_add_info_format(
                             pinfo, ti_payload_size, &ei_payload_size,
                             "Payload Size %u is too small for encoding Message Type %u. Should be min. %d",
                             payload_size, msg_type, ECPRI_MSG_TYPE_0_PAYLOAD_MIN_LENGTH);
-
+                        /* skip the payload, it is not the next message header */
                         offset += payload_size;
                         break;
                     }
 
                     if (remaining_length >= ECPRI_MSG_TYPE_0_PAYLOAD_MIN_LENGTH)
                     {
+                        /* Add these as opaque fields */
                         proto_tree_add_item(ecpri_tree, hf_pc_id, tvb, offset, 2, ENC_BIG_ENDIAN);
                         offset += 2;
                         proto_tree_add_item(ecpri_tree, hf_iq_data_seq_id, tvb, offset, 2, ENC_BIG_ENDIAN);
                         offset += 2;
+
                         remaining_length -= ECPRI_MSG_TYPE_0_PAYLOAD_MIN_LENGTH;
                         if (remaining_length >= payload_size - ECPRI_MSG_TYPE_0_PAYLOAD_MIN_LENGTH)
                         {
@@ -670,6 +662,7 @@ static int dissect_ecpri(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, vo
                         remaining_length -= ECPRI_MSG_TYPE_1_PAYLOAD_MIN_LENGTH;
                         if (remaining_length >= payload_size - ECPRI_MSG_TYPE_1_PAYLOAD_MIN_LENGTH)
                         {
+                            /* Rest of message is opaque */
                             proto_tree_add_item(ecpri_tree, hf_bit_sequence_bit_sequence_of_user_data, tvb, offset, payload_size - ECPRI_MSG_TYPE_1_PAYLOAD_MIN_LENGTH, ENC_NA);
                             offset += payload_size - ECPRI_MSG_TYPE_1_PAYLOAD_MIN_LENGTH;
                         }
@@ -684,20 +677,23 @@ static int dissect_ecpri(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, vo
                             pinfo, ti_payload_size, &ei_payload_size,
                             "Payload Size %u is too small for encoding Message Type %u. Should be min. %d",
                             payload_size, msg_type, ECPRI_MSG_TYPE_2_PAYLOAD_MIN_LENGTH);
-
+                        /* skip the payload, it is not the next message header */
                         offset += payload_size;
                         break;
                     }
 
-                    if (remaining_length >= ECPRI_MSG_TYPE_2_PAYLOAD_MIN_LENGTH)
-                    {
-                        proto_tree_add_item(ecpri_tree, hf_real_time_control_data_rtc_id, tvb, offset, 2, ENC_BIG_ENDIAN);
+                    if (remaining_length >= ECPRI_MSG_TYPE_2_PAYLOAD_MIN_LENGTH) {
+
+                        /* Add these as opaque fields */
+                        proto_tree_add_item(ecpri_tree, hf_pc_id, tvb, offset, 2, ENC_BIG_ENDIAN);
                         offset += 2;
-                        proto_tree_add_item(ecpri_tree, hf_real_time_control_data_seq_id, tvb, offset, 2, ENC_BIG_ENDIAN);
+                        proto_tree_add_item(ecpri_tree, hf_iq_data_seq_id, tvb, offset, 2, ENC_BIG_ENDIAN);
                         offset += 2;
+
                         remaining_length -= ECPRI_MSG_TYPE_2_PAYLOAD_MIN_LENGTH;
                         if (remaining_length >= payload_size - ECPRI_MSG_TYPE_2_PAYLOAD_MIN_LENGTH)
                         {
+                            /* Rest of message is opaque */
                             proto_tree_add_item(ecpri_tree, hf_real_time_control_data_rtc_data, tvb, offset, payload_size - ECPRI_MSG_TYPE_2_PAYLOAD_MIN_LENGTH, ENC_NA);
                             offset += payload_size - ECPRI_MSG_TYPE_2_PAYLOAD_MIN_LENGTH;
                         }
@@ -870,9 +866,15 @@ static int dissect_ecpri(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, vo
                             (action_type == ECPRI_MSG_TYPE_5_FOLLOWUP) ||
                             (action_type == ECPRI_MSG_TYPE_5_RESPONSE)) {
 
-                            meas_state_t* meas = (meas_state_t*)wmem_tree_lookup32(meas_id_table, meas_id);
                             if (!PINFO_FD_VISITED(pinfo)) {
                                 /* First pass, fill in details for this measurement ID */
+                                conversation_t *conv = find_or_create_conversation(pinfo);
+                                wmem_tree_t *meas_id_table = (wmem_tree_t *)conversation_get_proto_data(conv, proto_ecpri);
+                                if (meas_id_table == NULL) {
+                                    meas_id_table = wmem_tree_new(wmem_file_scope());
+                                    conversation_add_proto_data(conv, proto_ecpri, meas_id_table);
+                                }
+                                meas_state_t* meas = (meas_state_t*)wmem_tree_lookup32(meas_id_table, meas_id);
                                 if (meas == NULL) {
                                     /* Allocate new state, and add to table */
                                     meas = wmem_new0(wmem_file_scope(), meas_state_t);
@@ -1165,12 +1167,14 @@ static int dissect_ecpri(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, vo
                     //offset += 2;
                     /* TODO: */
                     proto_tree_add_expert(payload_tree, pinfo, &ei_ecpri_not_dis_yet, tvb, offset, payload_size);
+                    offset += payload_size;
                     break;
                 case ECPRI_MESSAGE_TYPE_IWF_MAPPING: /* Message Type 10: 3.2.4.11. IWF Mapping */
                     //proto_tree_add_item(ecpri_tree, hf_pc_id, tvb, offset, 2, ENC_BIG_ENDIAN);
                     //offset += 2;
                     /* TODO: */
                     proto_tree_add_expert(payload_tree, pinfo, &ei_ecpri_not_dis_yet, tvb, offset, payload_size);
+                    offset += payload_size;
                     break;
                 case ECPRI_MESSAGE_TYPE_IWF_DELAY_CONTROL: /* Message Type 11: 3.2.4.12. IWF Delay Control */
                     if (payload_size != ECPRI_MSG_TYPE_11_PAYLOAD_LENGTH)
@@ -1231,12 +1235,37 @@ static int dissect_ecpri(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, vo
                     }
                     break;
                 default:
-                    /* Reserved or Vendor Specific */
-                    offset += payload_size;
+                    /* Reserved or Vendor Specific.
+                     * Offer the payload to a vendor-specific dissector registered
+                     * in the "ecpri.vendorspecific" dissector table, keyed by the
+                     * eCPRI message type.  The message type is also passed via the
+                     * data argument (pointer to msg_type) for dissectors that want
+                     * it.  If a vendor dissector claims it, account for the bytes
+                     * it consumed; otherwise skip the whole payload as before.
+                     */
+                    {
+                        int dissected = dissector_try_uint_with_data(ecpri_vendorspecific_table,
+                                                                     msg_type, fh_tvb, pinfo,
+                                                                     tree, true, &msg_type);
+                        if (dissected > 0)
+                        {
+                            offset += dissected;
+                            /* Skip any remaining (undissected) payload bytes */
+                            if (payload_size > (unsigned)dissected)
+                            {
+                                offset += payload_size - (unsigned)dissected;
+                            }
+                        }
+                        else
+                        {
+                            offset += payload_size;
+                        }
+                    }
                     break;
                 }
-            }
+            offset = msg_end;
         }
+
         /* If Preference not chosen,  Payload will be not decoded */
         else
         {
@@ -1244,8 +1273,13 @@ static int dissect_ecpri(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, vo
             {
                 offset += payload_size;
             }
+            else
+            {
+                /* the payload runs past the frame: nothing follows it */
+                offset = reported_length;
+            }
         }
-    } while (concatenation_bit != 0 && ((reported_length - offset) >= ECPRI_HEADER_LENGTH));
+    } while (concatenation_bit != 0 && offset < reported_length && ((reported_length - offset) >= ECPRI_HEADER_LENGTH));
 
     /* Expecting last concatenation bit to be false */
     if (concatenation_bit != false)
@@ -1322,7 +1356,7 @@ void proto_register_ecpri(void)
         { &hf_event_indication_number_of_faults_notifications, { "Number of Faults/Notifications", "ecpri.ei.numberfaultnotif", FT_UINT8, BASE_DEC, NULL, 0x0, NULL, HFILL } },
         { &hf_event_indication_element, { "Element", "ecpri.ei.element", FT_BYTES, SEP_COLON, NULL, 0x0, NULL, HFILL } },
         { &hf_event_indication_element_id, { "Element ID", "ecpri.ei.elementid", FT_UINT16, BASE_HEX|BASE_RANGE_STRING, RVALS(event_indication_element_id_coding),  0x0, NULL, HFILL } },
-        { &hf_event_indication_raise_cease, { "Raise/Cease", "ecpri.ei.raisecease", FT_UINT8, BASE_HEX, VALS(event_indication_raise_ceased_coding), 0xF0, NULL, HFILL } },
+        { &hf_event_indication_raise_cease, { "Raise/Cease", "ecpri.ei.raisecease", FT_UINT8, BASE_HEX|BASE_RANGE_STRING, RVALS(event_indication_raise_ceased_coding), 0xF0, NULL, HFILL } },
         { &hf_event_indication_fault_notification, { "Fault/Notification", "ecpri.ei.faultnotif", FT_UINT16, BASE_HEX|BASE_RANGE_STRING, RVALS(event_indication_fault_notif_coding), 0x0FFF, NULL, HFILL } },
         { &hf_event_indication_additional_information, { "Additional Information", "ecpri.ei.addinfo", FT_UINT32, BASE_HEX, NULL, 0x0, NULL, HFILL } },
     /* Message Type 8: IWF Start-Up */
@@ -1372,6 +1406,11 @@ void proto_register_ecpri(void)
     proto_ecpri = proto_register_protocol("evolved Common Public Radio Interface", "eCPRI", "ecpri"); /* name, short name, abbreviation */
     ecpri_handle = register_dissector("ecpri", dissect_ecpri, proto_ecpri);
 
+    /* Dissector table so vendor-specific dissectors can register for the
+     * "Reserved or Vendor Specific" eCPRI message types, keyed by message type. */
+    ecpri_vendorspecific_table = register_dissector_table("ecpri.vendorspecific",
+            "eCPRI Vendor Specific (by message type)",
+            proto_ecpri, FT_UINT8, BASE_DEC);
 
     /* Required function calls to register the header fields and subtrees used */
     proto_register_field_array(proto_ecpri, hf, array_length(hf));
@@ -1388,7 +1427,6 @@ void proto_register_ecpri(void)
             "Decode the Message Types according to eCPRI Specification V2.0",
             &pref_message_type_decoding);
 
-    meas_id_table = wmem_tree_new_autoreset(wmem_epan_scope(), wmem_file_scope());
     meas_results_table = wmem_tree_new_autoreset(wmem_epan_scope(), wmem_file_scope());
 }
 

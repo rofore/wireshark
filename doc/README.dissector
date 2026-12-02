@@ -1647,8 +1647,16 @@ encodings that are currently supported are:
         and the remaining 16 bits indicate the number of 1/65536's of a second
         since that second.
 
-    ENC_TIME_CLASSIC_MAC_OS_SECS - 4-8 bytes, representing a count of seconds
+    ENC_TIME_MP4_FILE_SECS - 4-8 bytes, representing a count of seconds
         since January 1, 1904, 00:00:00 UTC.
+
+    ENC_TIME_ZBEE_ZCL - 4-8 bytes, representing a count of seconds
+        since January 1, 2000, 00:00:00 UTC.
+
+    ENC_TIME_WINDOWS - 8 bytes, representing a count of 100-nanosecond
+        intervals since January 1, 1601, 00:00:00 UTC. (I.e., a Windows
+        FILETIME structure, with the lower 32 bits first and the upper
+        32 bits second, even when big-endian.)
 
 For FT_RELATIVE_TIME fields, the encoding specifies the form in which
 the time stamp is specified, as well as its byte order. The time stamp
@@ -2410,7 +2418,7 @@ section of epan/dissectors/CMakeLists.txt
 
   - VERIFY that your dissector code does not use prohibited or deprecated APIs
     as follows:
-    perl <wireshark_root>/tools/checkAPIs.pl <source-filename(s)>
+    <wireshark_root>/tools/check_apis.py <source-filename(s)>
 
   - VERIFY that your dissector code does not contain any header field related
     problems:
@@ -2560,7 +2568,7 @@ Where:
         this conversation
     conversation_element_t *elements = An array of data types and
         values which identify this conversation. The array MUST be
-        terminated with a CE_ENDPOINT element.
+        terminated with a CE_CONVERSATION_TYPE element.
 
 2.2.1.4 The find_conversation function.
 
@@ -2626,7 +2634,7 @@ Where:
         this conversation
     conversation_element_t *elements = An array of data types and
         values which identify this conversation. The array MUST be
-        terminated with a CE_ENDPOINT element.
+        terminated with a CE_CONVERSATION_TYPE element.
 
 2.2.1.6 The find_conversation_pinfo function.
 
@@ -2651,7 +2659,7 @@ or pinfo->conv_elements if it is set.
 
 This convenience function will find an existing conversation (by calling
 find_conversation()) and, if a conversation does not already exist, create a
-new conversation by calling conversation_new().
+new conversation by calling conversation_new() or conversation_new_full().
 
 The find_or_create_conversation prototype:
 
@@ -2660,14 +2668,15 @@ The find_or_create_conversation prototype:
 Where:
     packet_info *pinfo = the packet_info structure
 
-The frame number and the addresses necessary for find_conversation() and
-conversation_new() are taken from the pinfo structure (as is commonly done)
-and no 'options' are used.
+The frame number and the addresses or conversation elements necessary for
+find_conversation() and conversation_new()/conversation_new_full()  are
+taken from the pinfo structure (as is commonly done) and no 'options' are
+used.
 
 2.2.1.8 The conversation_add_proto_data function.
 
-Once you have created a conversation with conversation_new, you can
-associate data with it using this function.
+Once you have created a conversation with conversation_new() or
+conversation_new_full(), you can associate data with it using this function.
 
 The conversation_add_proto_data prototype:
 
@@ -2769,7 +2778,7 @@ selected in random order once the whole file has been read.
 
 After calculating the conversation timestamps, it is time to put them in
 the appropriate columns with the function 'col_set_time' (described in
-section 1.5.9). The column used for relative timestamps is:
+section 1.4.9). The column used for relative timestamps is:
 
 COL_REL_TIME, /* Delta time to last frame in conversation */
 

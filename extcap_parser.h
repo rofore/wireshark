@@ -50,6 +50,7 @@ typedef enum {
     EXTCAP_ARG_MULTICHECK,    /**< Multi-select checkbox group populated from accompanying value sentences */
     EXTCAP_ARG_TABLE,         /**< Tabular multi-row input populated from accompanying value sentences */
     EXTCAP_ARG_FILESELECT,    /**< File path selector with an optional extension filter and existence check */
+    EXTCAP_ARG_FOLDERSELECT,  /**< Folder path selector with an optional existence check */
     EXTCAP_ARG_TIMESTAMP      /**< Date/time timestamp picker */
 } extcap_arg_type;
 
@@ -70,7 +71,7 @@ typedef enum {
     EXTCAP_PARAM_PLACEHOLDER,     /**< Placeholder text shown in an empty input widget */
     EXTCAP_PARAM_NAME,            /**< Name of the extcap or interface */
     EXTCAP_PARAM_ENABLED,         /**< Whether a value option is selectable in the GUI */
-    EXTCAP_PARAM_FILE_MUSTEXIST,  /**< If set, the selected file must already exist on disk */
+    EXTCAP_PARAM_FILE_MUSTEXIST,  /**< If set, the selected file or folder must already exist on disk */
     EXTCAP_PARAM_FILE_EXTENSION,  /**< Comma-separated list of accepted file extensions for file selectors */
     EXTCAP_PARAM_GROUP,           /**< GUI grouping label used to visually cluster related arguments */
     EXTCAP_PARAM_PARENT,          /**< Parent argument call name for hierarchical value relationships */
@@ -123,7 +124,7 @@ typedef struct _extcap_arg {
     char *placeholder;  /**< Placeholder text shown inside an empty string input widget */
 
     char *fileextension; /**< Accepted file extension(s) for EXTCAP_ARG_FILESELECT arguments */
-    bool  fileexists;    /**< If true, the selected file must already exist on disk */
+    bool  fileexists;    /**< If true, the selected file or folder must already exist on disk */
 
     bool  is_required;  /**< If true, this argument must be set before capture can start */
     bool  is_sufficient; /**< If true, providing this argument alone is sufficient to start capture */
@@ -141,8 +142,16 @@ typedef struct _extcap_arg {
 
     char **pref_valptr;  /**< Pointer to the preference storage location holding the current value */
     char  *device_name;  /**< Name of the capture device this argument is associated with */
+    /* XXX - device_name is not parsed or added by this file, but by the pref
+     * callback in extcap.c, and is simply the same ifname that is given by
+     * callers to extcap_get_if_configuration, the same for each extcap_arg
+     * in a list of extcap_args. It should probably be removed from here. */
     GList *values;       /**< List of extcap_value entries for selector, radio, and multicheck arguments */
 } extcap_arg;
+
+#define EXTCAP_CONTROL_NONE 0
+#define EXTCAP_CONTROL_TOOLBAR 1
+#define EXTCAP_CONTROL_QUIT 2
 
 /**
  * @brief Describes a single capture interface advertised by an extcap binary.
@@ -153,6 +162,9 @@ typedef struct _extcap_interface {
     char *version;     /**< Version string reported by the extcap for this interface */
     char *help;        /**< URL or text pointing to help documentation for this interface */
     char *extcap_path; /**< Absolute path to the extcap binary that provides this interface */
+    unsigned control;  /**< Bitmask of control pipe messages supported (0 == None, 1 == TOOLBAR, 2 == QUIT) */
+    char *bookmark_name; /**< Bookmark name, or NULL if this interface isn't one of our bookmarks */
+    char *parent_call; /**< Interface identifier that a bookmark belongs to, NULL if not a bookmark */
 
     extcap_sentence_type if_type; /**< Sentence type discriminator (EXTCAP_SENTENCE_INTERFACE or EXTCAP_SENTENCE_DLT) */
 } extcap_interface;
@@ -198,14 +210,11 @@ extcap_complex *extcap_parse_complex(extcap_arg_type complex_type,
 /* Free a complex */
 void extcap_free_complex(extcap_complex *comp);
 
-/* Print a complex value out for debug */
+/* Copy a complex */
+extcap_complex *
+extcap_copy_complex(const extcap_complex *comp);
 
-/**
- * @brief Prints a complex type using its string representation.
- *
- * @param comp Pointer to the extcap_complex structure to be printed.
- */
-void extcap_printf_complex(extcap_complex *comp);
+/* Print a complex value out for debug */
 
 /**
  * @brief Get a string representation of a complex type.
@@ -282,6 +291,9 @@ bool extcap_compare_is_default(extcap_arg *element, extcap_complex *test);
  * @param a Pointer to the extcap_arg structure to be freed.
  */
 void extcap_free_arg(extcap_arg *a);
+
+extcap_arg*
+extcap_copy_arg(const extcap_arg *a);
 
 /**
  * @brief Free entire toolbar control structure.

@@ -189,7 +189,7 @@ static const value_string authn_level_vals[] = {
 #define PFC_FIRST_FRAG          0x01    /* First fragment */
 #define PFC_LAST_FRAG           0x02    /* Last fragment */
 #define PFC_PENDING_CANCEL      0x04    /* Cancel was pending at sender */
-#define PFC_HDR_SIGNING         PFC_PENDING_CANCEL /* on bind and alter req */
+#define PFC_HDR_SIGNING         PFC_PENDING_CANCEL /* [MS-RPCE] 2.2.2.3 */
 #define PFC_RESERVED_1          0x08
 #define PFC_CONC_MPX            0x10    /* supports concurrent multiplexing
                                          * of a single connection. */
@@ -367,6 +367,11 @@ static const value_string reject_status_vals[] = {
  * RTS Commands
  */
 
+/* Highest datagram fragment number that is reassembled. The fragment number
+ * is 16 bits wide; limit the cost of the reassembly of one datagram. */
+#define DCERPC_DG_MAX_FRAGMENTS       8192
+
+#define RTS_MAX_CMDS                  8  /* Commands used to classify a PDU */
 #define RTS_CMD_RECEIVEWINDOWSIZE     0x0
 #define RTS_CMD_FLOWCONTROLACK        0x1
 #define RTS_CMD_CONNECTIONTIMEOUT     0x2
@@ -447,6 +452,7 @@ static int hf_dcerpc_cn_flags;
 static int hf_dcerpc_cn_flags_first_frag;
 static int hf_dcerpc_cn_flags_last_frag;
 static int hf_dcerpc_cn_flags_cancel_pending;
+static int hf_dcerpc_cn_flags_support_header_sign;
 static int hf_dcerpc_cn_flags_reserved;
 static int hf_dcerpc_cn_flags_mpx;
 static int hf_dcerpc_cn_flags_dne;
@@ -676,6 +682,8 @@ static int ett_dcerpc_fault_flags;
 static int ett_dcerpc_fault_stub_data;
 
 static expert_field ei_dcerpc_fragment_multiple;
+static expert_field ei_dcerpc_ndr64_count_too_large;
+static expert_field ei_dcerpc_pointers_too_deep;
 static expert_field ei_dcerpc_cn_status;
 static expert_field ei_dcerpc_fragment_reassembled;
 static expert_field ei_dcerpc_fragment;
@@ -689,6 +697,7 @@ static expert_field ei_dcerpc_invalid_pdu_authentication_attempt;
 static expert_field ei_dcerpc_long_frame;
 static expert_field ei_dcerpc_cn_rts_command;
 static expert_field ei_dcerpc_not_implemented;
+static expert_field ei_dcerpc_dg_frag_num_too_large;
 
 static const uint8_t TRAILER_SIGNATURE[] = {0x8a, 0xe3, 0x13, 0x71, 0x02, 0xf4, 0x36, 0x71};
 static tvbuff_t *tvb_trailer_signature;
@@ -1457,6 +1466,7 @@ dissect_dcerpc_guid(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *d
     volatile unsigned     auth_pad_len;
     volatile int          auth_pad_offset;
     const char *volatile  saved_proto;
+    volatile unsigned     saved_depth;
 
     for (proc = dissector_data->sub_proto->procs; proc->name; proc++) {
         if (proc->num == dissector_data->info->call_data->opnum) {
@@ -1585,6 +1595,9 @@ dissect_dcerpc_guid(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *d
         pinfo->current_proto = dissector_data->sub_proto->name;
 
         init_ndr_pointer_list(dissector_data->info);
+        /* An exception thrown from a nested array element skips the
+           matching decrement_dissection_depth(); restore it below. */
+        saved_depth = pinfo->dissection_depth;
 
         TRY {
             proto_tree *stub_tree = NULL;
@@ -1665,6 +1678,7 @@ dissect_dcerpc_guid(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *d
         } FINALLY {
             free_ndr_pointer_list(dissector_data->info);
             pinfo->current_proto = saved_proto;
+            pinfo->dissection_depth = saved_depth;
         } ENDTRY;
     }
 
@@ -2110,6 +2124,11 @@ dcerpcstat_param(register_srt_t* srt, const char* opt_arg, char** err)
         tap_data->uuid.data4[7] = d47;
 
         procs             = dcerpc_get_proto_sub_dissector(&tap_data->uuid, ver);
+        if (procs == NULL) {
+            *err = ws_strdup_printf("dcerpcstat_init() No dissector for this interface and version %u", ver);
+            g_free(tap_data);
+            return pos;
+        }
         tap_data->prog    = dcerpc_get_proto_name(&tap_data->uuid, ver);
         tap_data->ver     = ver;
 
@@ -2245,11 +2264,12 @@ dissect_dcerpc_time_t(tvbuff_t *tvb, unsigned offset, packet_info *pinfo _U_,
 }
 
 unsigned
-dissect_dcerpc_uint64(tvbuff_t *tvb, unsigned offset, packet_info *pinfo _U_,
+dissect_dcerpc_uint64(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
                       proto_tree *tree, dcerpc_info *di, uint8_t *drep,
                       int hfindex, uint64_t *pdata)
 {
     uint64_t data;
+    proto_item *pi;
 
     data = ((drep[0] & DREP_LITTLE_ENDIAN)
             ? tvb_get_letoh64(tvb, offset)
@@ -2274,8 +2294,10 @@ dissect_dcerpc_uint64(tvbuff_t *tvb, unsigned offset, packet_info *pinfo _U_,
         default:
             /* The value is truncated to 32bits.  64bit values have only been
                seen on fuzz-tested files */
-            DISSECTOR_ASSERT((di->call_data->flags & DCERPC_IS_NDR64) || (data <= UINT32_MAX));
-            proto_tree_add_uint(tree, hfindex, tvb, offset, 8, (uint32_t)data);
+            pi = proto_tree_add_uint(tree, hfindex, tvb, offset, 8, (uint32_t)data);
+            if (!(di->call_data->flags & DCERPC_IS_NDR64) && data > UINT32_MAX) {
+                expert_add_info(pinfo, pi, &ei_dcerpc_ndr64_count_too_large);
+            }
         }
     }
     if (pdata)
@@ -2413,6 +2435,23 @@ dcerpc_tvb_get_uuid(tvbuff_t *tvb, unsigned offset, uint8_t *drep, e_guid_t *uui
 
 
 /* NDR arrays */
+/*
+ * An NDR64 array count or offset is 64 bits, but no array or string that
+ * big can be in a packet. Report one that does not fit in 32 bits and
+ * stop, as for any other count beyond the end of the data.
+ */
+static uint32_t
+ndr64_check_count(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
+                  proto_tree *tree, uint64_t val)
+{
+    if (val > UINT32_MAX) {
+        proto_tree_add_expert(tree, pinfo, &ei_dcerpc_ndr64_count_too_large,
+                              tvb, offset - 8, 8);
+        THROW(ReportedBoundsError);
+    }
+    return (uint32_t)val;
+}
+
 /* function to dissect a unidimensional conformant array */
 static unsigned
 dissect_ndr_ucarray_core(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
@@ -2439,7 +2478,7 @@ dissect_ndr_ucarray_core(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
         di->conformant_run = 0;
         offset = dissect_ndr_uint3264(tvb, offset, pinfo, tree, di, drep,
                                        hf_dcerpc_array_max_count, &val);
-        di->array_max_count = (int32_t)val;
+        di->array_max_count = ndr64_check_count(tvb, offset, pinfo, tree, val);
         di->array_max_count_offset = offset-conformance_size;
         di->conformant_run = 1;
         di->conformant_eaten = offset-old_offset;
@@ -2447,7 +2486,9 @@ dissect_ndr_ucarray_core(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
         /* we don't remember where in the bytestream this field was */
         proto_tree_add_uint(tree, hf_dcerpc_array_max_count, tvb, di->array_max_count_offset, conformance_size, di->array_max_count);
 
-        /* real run, dissect the elements */
+        /* real run, dissect the elements; an element can hold an
+           array of the same type, so limit the nesting */
+        increment_dissection_depth(pinfo);
         if (fnct_block) {
                 offset = (*fnct_block)(tvb, offset, di->array_max_count,
                                        pinfo, tree, di, drep);
@@ -2456,6 +2497,7 @@ dissect_ndr_ucarray_core(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
                 offset = (*fnct_bytes)(tvb, offset, pinfo, tree, di, drep);
             }
         }
+        decrement_dissection_depth(pinfo);
     }
 
     return offset;
@@ -2503,18 +2545,15 @@ dissect_ndr_ucvarray_core(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
         di->conformant_run = 0;
         offset = dissect_ndr_uint3264(tvb, offset, pinfo, tree, di, drep,
                                        hf_dcerpc_array_max_count, &val);
-        DISSECTOR_ASSERT(val <= UINT32_MAX);
-        di->array_max_count = (uint32_t)val;
+        di->array_max_count = ndr64_check_count(tvb, offset, pinfo, tree, val);
         di->array_max_count_offset = offset-conformance_size;
         offset = dissect_ndr_uint3264(tvb, offset, pinfo, tree, di, drep,
                                        hf_dcerpc_array_offset, &val);
-        DISSECTOR_ASSERT(val <= UINT32_MAX);
-        di->array_offset = (uint32_t)val;
+        di->array_offset = ndr64_check_count(tvb, offset, pinfo, tree, val);
         di->array_offset_offset = offset-conformance_size;
         offset = dissect_ndr_uint3264(tvb, offset, pinfo, tree, di, drep,
                                        hf_dcerpc_array_actual_count, &val);
-        DISSECTOR_ASSERT(val <= UINT32_MAX);
-        di->array_actual_count = (uint32_t)val;
+        di->array_actual_count = ndr64_check_count(tvb, offset, pinfo, tree, val);
         di->array_actual_count_offset = offset-conformance_size;
         di->conformant_run = 1;
         di->conformant_eaten = offset-old_offset;
@@ -2525,6 +2564,7 @@ dissect_ndr_ucvarray_core(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
         proto_tree_add_uint(tree, hf_dcerpc_array_actual_count, tvb, di->array_actual_count_offset, conformance_size, di->array_actual_count);
 
         /* real run, dissect the elements */
+        increment_dissection_depth(pinfo);
         if (fnct_block) {
                 offset = (*fnct_block)(tvb, offset, di->array_actual_count,
                                        pinfo, tree, di, drep);
@@ -2537,6 +2577,7 @@ dissect_ndr_ucvarray_core(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
                     break;
             }
         }
+        decrement_dissection_depth(pinfo);
     }
 
     return offset;
@@ -2579,13 +2620,11 @@ dissect_ndr_uvarray(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
         di->conformant_run = 0;
         offset = dissect_ndr_uint3264(tvb, offset, pinfo, tree, di, drep,
                                        hf_dcerpc_array_offset, &val);
-        DISSECTOR_ASSERT(val <= UINT32_MAX);
-        di->array_offset = (uint32_t)val;
+        di->array_offset = ndr64_check_count(tvb, offset, pinfo, tree, val);
         di->array_offset_offset = offset-conformance_size;
         offset = dissect_ndr_uint3264(tvb, offset, pinfo, tree, di, drep,
                                        hf_dcerpc_array_actual_count, &val);
-        DISSECTOR_ASSERT(val <= UINT32_MAX);
-        di->array_actual_count = (uint32_t)val;
+        di->array_actual_count = ndr64_check_count(tvb, offset, pinfo, tree, val);
         di->array_actual_count_offset = offset-conformance_size;
         di->conformant_run = 1;
         di->conformant_eaten = offset-old_offset;
@@ -2595,9 +2634,11 @@ dissect_ndr_uvarray(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
         proto_tree_add_uint(tree, hf_dcerpc_array_actual_count, tvb, di->array_actual_count_offset, conformance_size, di->array_actual_count);
 
         /* real run, dissect the elements */
+        increment_dissection_depth(pinfo);
         for (i=0; i<di->array_actual_count; i++) {
             offset = (*fnct)(tvb, offset, pinfo, tree, di, drep);
         }
+        decrement_dissection_depth(pinfo);
     }
 
     return offset;
@@ -2640,7 +2681,7 @@ dissect_ndr_byte_array(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
     offset = dissect_ndr_uint3264(tvb, offset, pinfo, tree, di, drep,
                                   hf_dcerpc_array_actual_count, &len);
 
-    DISSECTOR_ASSERT(len <= UINT32_MAX);
+    ndr64_check_count(tvb, offset, pinfo, tree, len);
     if (len) {
         proto_tree_add_item(tree, di->hf_index, tvb, offset, (uint32_t)len,
                             ENC_NA);
@@ -2699,8 +2740,10 @@ dissect_ndr_cvstring(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
     offset = dissect_ndr_uint3264(tvb, offset, pinfo, string_tree, di, drep,
                                   hf_dcerpc_array_actual_count, &len);
 
-    /* The value is truncated to 32bits.  64bit values have only been
-       seen on fuzztested files */
+    len = ndr64_check_count(tvb, offset, pinfo, string_tree, len);
+    /* A count of wide characters can still overflow the octet length */
+    if ((uint64_t)size_is * len > UINT32_MAX)
+        THROW(ReportedBoundsError);
     buffer_len = size_is * (uint32_t)len;
 
     /* Adjust offset */
@@ -2875,7 +2918,10 @@ dissect_ndr_vstring(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
     offset = dissect_ndr_uint3264(tvb, offset, pinfo, string_tree, di, drep,
                                   hf_dcerpc_array_actual_count, &len);
 
-    DISSECTOR_ASSERT(len <= UINT32_MAX);
+    len = ndr64_check_count(tvb, offset, pinfo, string_tree, len);
+    /* A count of wide characters can still overflow the octet length */
+    if ((uint64_t)size_is * len > UINT32_MAX)
+        THROW(ReportedBoundsError);
     buffer_len = size_is * (uint32_t)len;
 
     /* Adjust offset */
@@ -2968,15 +3014,27 @@ typedef struct ndr_pointer_data {
     void                   *callback_args;
 } ndr_pointer_data_t;
 
+/* One level of deferred pointers: the pointers found while dissecting one
+ * pointed-to object, in the order found. */
+typedef struct ndr_pointer_level {
+    GSList *head;
+    GSList *tail;
+    GSList *resume;     /* the last pointer handled, NULL for none */
+} ndr_pointer_level_t;
+
+static void
+free_ndr_pointer_level(void *data)
+{
+    ndr_pointer_level_t *level = (ndr_pointer_level_t *)data;
+
+    g_slist_free_full(level->head, g_free);
+    g_free(level);
+}
+
 void
 free_ndr_pointer_list(dcerpc_info *di)
 {
-    while (di->pointers.list_list) {
-        GSList *list = (GSList *)g_slist_nth_data(di->pointers.list_list, 0);
-        di->pointers.list_list = g_slist_remove(di->pointers.list_list, list);
-        g_slist_free_full(list, g_free);
-    }
-    g_slist_free_full(di->pointers.list_list, g_free);
+    g_slist_free_full(di->pointers.list_list, free_ndr_pointer_level);
     if (di->pointers.hash) {
         g_hash_table_destroy(di->pointers.hash);
     }
@@ -2995,15 +3053,23 @@ init_ndr_pointer_list(dcerpc_info *di)
     di->pointers.hash = g_hash_table_new(g_int_hash, g_int_equal);
 }
 
+static unsigned
+ndr_tree_depth(proto_tree *tree)
+{
+    unsigned depth = 0;
+
+    for (proto_node *node = tree; node != NULL; node = node->parent) {
+        depth++;
+    }
+    return depth;
+}
+
 unsigned
 dissect_deferred_pointers(packet_info *pinfo, tvbuff_t *tvb, unsigned offset, dcerpc_info *di, uint8_t *drep)
 {
-    int          found_new_pointer;
-    unsigned     old_offset;
-    int          next_pointer;
-    unsigned     original_depth;
-    int          len;
-    GSList      *current_ndr_pointer_list;
+    unsigned             old_offset;
+    ndr_pointer_level_t *base, *level;
+    GSList              *node;
 
     /*
      * pidl has a deficiency of unconditionally emitting calls
@@ -3013,143 +3079,127 @@ dissect_deferred_pointers(packet_info *pinfo, tvbuff_t *tvb, unsigned offset, dc
         return offset;
     }
 
-    /* Probably not necessary, it is supposed to prevent more pointers from
-     * being added to the list. */
+    /* Pointers found from here on start a new level. */
     di->pointers.list = NULL;
 
-    next_pointer = 0;
+    /*
+     * list_list is a stack of levels with the newest first. Handle the
+     * pointers of the current level in order; when a pointed-to object
+     * has pointers of its own, they form a new level that is handled
+     * first, and then the level below goes on after the pointer it
+     * stopped at. Pointers already handled are not visited again.
+     */
+    base = level = (ndr_pointer_level_t *)di->pointers.list_list->data;
+    node = level->resume ? level->resume->next : level->head;
 
-    /* Obtain the current list of pointers at this level. */
-    current_ndr_pointer_list = (GSList *)g_slist_last(di->pointers.list_list)->data;
-    original_depth = g_slist_length(di->pointers.list_list);
+    for (;;) {
+        ndr_pointer_data_t *tnpd;
 
-    len = g_slist_length(current_ndr_pointer_list);
-    do {
-        int i;
-
-        found_new_pointer = 0;
-process_list:
-        for (i=next_pointer; i<len; i++) {
-            ndr_pointer_data_t *tnpd = (ndr_pointer_data_t *)g_slist_nth_data(current_ndr_pointer_list, i);
-
-            if (tnpd->fnct) {
-                GSList *saved_ndr_pointer_list = NULL;
-
-                dcerpc_dissect_fnct_t *fnct;
-
-                next_pointer = i+1;
-                found_new_pointer = 1;
-                fnct = tnpd->fnct;
-                tnpd->fnct = NULL;
-                di->hf_index = tnpd->hf_index;
-                /* first a run to handle any conformant
-                   array headers */
-                di->conformant_run = 1;
-                di->conformant_eaten = 0;
-                old_offset = offset;
-                saved_ndr_pointer_list = current_ndr_pointer_list;
-                di->pointers.list = NULL;
-                offset = (*(fnct))(tvb, offset, pinfo, NULL, di, drep);
-
-                DISSECTOR_ASSERT((offset-old_offset) == di->conformant_eaten);
-                /* This is to check for any bugs in the dissectors.
-                 *
-                 * Basically, the NDR representation will store all
-                 * arrays in two blocks, one block with the dimension
-                 * description, like size, number of elements and such,
-                 * and another block that contains the actual data stored
-                 * in the array.
-                 * If the array is embedded directly inside another,
-                 * encapsulating aggregate type, like a union or struct,
-                 * then these two blocks will be stored at different places
-                 * in the bytestream, with other data between the blocks.
-                 *
-                 * For this reason, all pointers to types (both aggregate
-                 * and scalar, for simplicity no distinction is made)
-                 * will have its dissector called twice.
-                 * The dissector will first be called with conformant_run == 1
-                 * in which mode the dissector MUST NOT consume any data from
-                 * the tvbuff (i.e. may not dissect anything) except the
-                 * initial control block for arrays.
-                 * The second time the dissector is called, with
-                 * conformant_run == 0, all other data for the type will be
-                 * dissected.
-                 *
-                 * All dissect_ndr_<type> dissectors are already prepared
-                 * for this and knows when it should eat data from the tvb
-                 * and when not to, so implementers of dissectors will
-                 * normally not need to worry about this or even know about
-                 * it. However, if a dissector for an aggregate type calls
-                 * a subdissector from outside packet-dcerpc.c, such as
-                 * the dissector in packet-smb.c for NT Security Descriptors
-                 * as an example, then it is VERY important to encapsulate
-                 * this call to an external subdissector with the appropriate
-                 * test for conformant_run, i.e. it will need something like
-                 *
-                 *      dcerpc_info *di (received as function parameter)
-                 *
-                 *      if (di->conformant_run) {
-                 *              return offset;
-                 *      }
-                 *
-                 * to make sure it makes the right thing.
-                 * This assert will signal when someone has forgotten to
-                 * make the dissector aware of this requirement.
-                 */
-
-                /* now we dissect the actual pointer */
-                di->conformant_run = 0;
-                old_offset = offset;
-                offset = (*(fnct))(tvb, offset, pinfo, tnpd->tree, di, drep);
-                if (tnpd->callback)
-                    tnpd->callback(pinfo, tnpd->tree, tnpd->item, di, tvb, old_offset, offset, tnpd->callback_args);
-                proto_item_set_len(tnpd->item, offset - old_offset);
-                if (di->pointers.list) {
-                    /* We found some pointers to dissect, descend into it. */
-                    next_pointer = 0;
-                    len = g_slist_length(di->pointers.list);
-                    current_ndr_pointer_list = di->pointers.list;
-                    di->pointers.list = NULL;
-                    goto process_list;          /* Process the new current_ndr_pointer_list */
-                } else {
-                    current_ndr_pointer_list = saved_ndr_pointer_list;
-                }
+        if (node == NULL) {
+            if (level == base) {
+                break;
             }
-            /* If we found the end of the list, but add_pointer_to_list extended
-             * it, then be sure to handle those extra elements. */
-            if (i == (len - 1) && (di->pointers.must_check_size == true)) {
-                len = g_slist_length(di->pointers.list);
-                di->pointers.must_check_size = false;
-            }
+            /* This level is done: drop it, go back to the one below. */
+            di->pointers.list_list = g_slist_delete_link(di->pointers.list_list,
+                                                         di->pointers.list_list);
+            free_ndr_pointer_level(level);
+            level = (ndr_pointer_level_t *)di->pointers.list_list->data;
+            node = level->resume->next;
+            continue;
         }
 
-        /* We reached the end of one level, go to the level bellow if possible
-         * reset list a level n
-         */
-        if ((i >= (len - 1)) && (g_slist_length(di->pointers.list_list) > original_depth)) {
-            GSList *list;
-            /* Remove existing list */
-            g_slist_free_full(current_ndr_pointer_list, g_free);
-            list = (GSList *)g_slist_last(di->pointers.list_list)->data;
-            di->pointers.list_list = g_slist_remove(di->pointers.list_list, list);
+        level->resume = node;
+        tnpd = (ndr_pointer_data_t *)node->data;
+        if (tnpd->fnct) {
+            dcerpc_dissect_fnct_t *fnct;
 
-            /* Rewind on the lower level, in theory it's not too great because we
-             * will one more time iterate on pointers already done
-             * In practice it shouldn't be that bad !
+            fnct = tnpd->fnct;
+            tnpd->fnct = NULL;
+            di->hf_index = tnpd->hf_index;
+            /* first a run to handle any conformant
+               array headers */
+            di->conformant_run = 1;
+            di->conformant_eaten = 0;
+            old_offset = offset;
+            di->pointers.list = NULL;
+            offset = (*(fnct))(tvb, offset, pinfo, NULL, di, drep);
+
+            DISSECTOR_ASSERT((offset-old_offset) == di->conformant_eaten);
+            /* This is to check for any bugs in the dissectors.
+             *
+             * Basically, the NDR representation will store all
+             * arrays in two blocks, one block with the dimension
+             * description, like size, number of elements and such,
+             * and another block that contains the actual data stored
+             * in the array.
+             * If the array is embedded directly inside another,
+             * encapsulating aggregate type, like a union or struct,
+             * then these two blocks will be stored at different places
+             * in the bytestream, with other data between the blocks.
+             *
+             * For this reason, all pointers to types (both aggregate
+             * and scalar, for simplicity no distinction is made)
+             * will have its dissector called twice.
+             * The dissector will first be called with conformant_run == 1
+             * in which mode the dissector MUST NOT consume any data from
+             * the tvbuff (i.e. may not dissect anything) except the
+             * initial control block for arrays.
+             * The second time the dissector is called, with
+             * conformant_run == 0, all other data for the type will be
+             * dissected.
+             *
+             * All dissect_ndr_<type> dissectors are already prepared
+             * for this and knows when it should eat data from the tvb
+             * and when not to, so implementers of dissectors will
+             * normally not need to worry about this or even know about
+             * it. However, if a dissector for an aggregate type calls
+             * a subdissector from outside packet-dcerpc.c, such as
+             * the dissector in packet-smb.c for NT Security Descriptors
+             * as an example, then it is VERY important to encapsulate
+             * this call to an external subdissector with the appropriate
+             * test for conformant_run, i.e. it will need something like
+             *
+             *      dcerpc_info *di (received as function parameter)
+             *
+             *      if (di->conformant_run) {
+             *              return offset;
+             *      }
+             *
+             * to make sure it makes the right thing.
+             * This assert will signal when someone has forgotten to
+             * make the dissector aware of this requirement.
              */
-            next_pointer = 0;
-            /* Move to the next list of pointers. */
-            current_ndr_pointer_list = (GSList *)g_slist_last(di->pointers.list_list)->data;
-            len = g_slist_length(current_ndr_pointer_list);
-            found_new_pointer = 1;
+
+            /* now we dissect the actual pointer */
+            di->conformant_run = 0;
+            old_offset = offset;
+            offset = (*(fnct))(tvb, offset, pinfo, tnpd->tree, di, drep);
+            if (tnpd->callback)
+                tnpd->callback(pinfo, tnpd->tree, tnpd->item, di, tvb, old_offset, offset, tnpd->callback_args);
+            proto_item_set_len(tnpd->item, offset - old_offset);
+            if (di->pointers.list) {
+                /*
+                 * We found some pointers to dissect, descend into them.
+                 * Each level is a level deeper in the tree, so stop a
+                 * long chain of pointers, such as a linked list, before
+                 * the maximum tree depth.
+                 */
+                if (tnpd->tree &&
+                    ndr_tree_depth(tnpd->tree) + 16 >= (unsigned)prefs.gui_max_tree_depth) {
+                    expert_add_info(pinfo, tnpd->item, &ei_dcerpc_pointers_too_deep);
+                    THROW(ReportedBoundsError);
+                }
+                di->pointers.list = NULL;
+                level = (ndr_pointer_level_t *)di->pointers.list_list->data;
+                node = level->head;
+                continue;
+            }
         }
+        node = node->next;
+    }
 
-    } while (found_new_pointer);
-    DISSECTOR_ASSERT(original_depth == g_slist_length(di->pointers.list_list));
-
-    g_slist_free_full(di->pointers.list, g_free);
-    /* Restore the previous list of pointers. */
-    di->pointers.list = (GSList *)g_slist_last(di->pointers.list_list)->data;
+    /* Pointers found from here on are added to the current level. */
+    di->pointers.list = base->head;
 
     return offset;
 }
@@ -3168,6 +3218,7 @@ add_pointer_to_list(packet_info *pinfo, proto_tree *tree, proto_item *item,
                     dcerpc_callback_fnct_t *callback, void *callback_args)
 {
     ndr_pointer_data_t *npd;
+    ndr_pointer_level_t *level;
     unsigned *p_id;
 
     /* check if this pointer is valid */
@@ -3206,20 +3257,22 @@ add_pointer_to_list(packet_info *pinfo, proto_tree *tree, proto_item *item,
     npd->hf_index = hf_index;
     npd->callback = callback;
     npd->callback_args = callback_args;
-    p_id = wmem_new(wmem_file_scope(), unsigned);
+    p_id = wmem_new(pinfo->pool, unsigned);
     *p_id = id;
 
     /* Update the list of pointers for use by dissect_deferred_pointers. If this
-     * is the first pointer, create a list and add it to the stack. */
+     * is the first pointer, start a new level on top of the stack. */
     if (!di->pointers.list) {
-        di->pointers.list = g_slist_append(NULL, npd);
-        di->pointers.list_list = g_slist_append(di->pointers.list_list,
-                                                di->pointers.list);
+        level = g_new(ndr_pointer_level_t, 1);
+        level->head = level->tail = g_slist_prepend(NULL, npd);
+        level->resume = NULL;
+        di->pointers.list_list = g_slist_prepend(di->pointers.list_list, level);
+        di->pointers.list = level->head;
     } else {
-        di->pointers.list = g_slist_append(di->pointers.list, npd);
+        level = (ndr_pointer_level_t *)di->pointers.list_list->data;
+        level->tail = g_slist_append(level->tail, npd)->next;
     }
     g_hash_table_insert(di->pointers.hash, p_id, p_id);
-    di->pointers.must_check_size = true;
 }
 
 
@@ -3796,6 +3849,25 @@ dcerpc_try_handoff(packet_info *pinfo, proto_tree *tree,
 
     tap_queue_packet(dcerpc_tap, pinfo, info);
     return 0;
+}
+
+/* Call dcerpc_try_handoff() and restore pinfo->fragmented even if the
+ * sub-dissector throws, so that later PDUs in the same frame do not see
+ * the value set for this one. */
+static void
+dcerpc_try_handoff_restore(packet_info *pinfo, proto_tree *tree,
+                           proto_tree *dcerpc_tree, tvbuff_t *tvb,
+                           bool decrypted, uint8_t *drep, dcerpc_info *info,
+                           dcerpc_auth_info *auth_info)
+{
+    bool save_fragmented = pinfo->fragmented;
+
+    TRY {
+        dcerpc_try_handoff(pinfo, tree, dcerpc_tree, tvb, decrypted, drep,
+                           info, auth_info);
+    } FINALLY {
+        pinfo->fragmented = save_fragmented;
+    } ENDTRY;
 }
 
 static void
@@ -4467,7 +4539,7 @@ dissect_dcerpc_cn_stub(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
     if (PFC_NOT_FRAGMENTED(hdr)) {
         pinfo->fragmented = false;
 
-        dcerpc_try_handoff(pinfo, tree, dcerpc_tree,
+        dcerpc_try_handoff_restore(pinfo, tree, dcerpc_tree,
             ((decrypted_tvb != NULL) ? decrypted_tvb : payload_tvb),
             ((decrypted_tvb != NULL) ? true : false),
             hdr->drep, di, auth_info);
@@ -4491,7 +4563,7 @@ dissect_dcerpc_cn_stub(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
     */
     if ( (!dcerpc_reassemble) && (hdr->flags & PFC_FIRST_FRAG) ) {
 
-        dcerpc_try_handoff(pinfo, tree, dcerpc_tree,
+        dcerpc_try_handoff_restore(pinfo, tree, dcerpc_tree,
             ((decrypted_tvb != NULL) ? decrypted_tvb : payload_tvb),
             ((decrypted_tvb != NULL) ? true : false),
             hdr->drep, di, auth_info);
@@ -4578,7 +4650,7 @@ end_cn_stub:
 
             expert_add_info_format(pinfo, frag_tree_item, &ei_dcerpc_fragment_reassembled, "%s fragment, reassembled", fragment_type(hdr->flags));
 
-            dcerpc_try_handoff(pinfo, tree, dcerpc_tree, next_tvb, true, hdr->drep, di, auth_info);
+            dcerpc_try_handoff_restore(pinfo, tree, dcerpc_tree, next_tvb, true, hdr->drep, di, auth_info);
 
         } else {
             if (decrypted_tvb) {
@@ -5128,7 +5200,7 @@ dissect_dcerpc_cn_fault(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
                                                         stub_tvb, 0,
                                                         pinfo, value->rep_frame, NULL,
                                                         stub_length,
-                                                        true);
+                                                        false);
 
                         if (fd_head) {
                             /* We completed reassembly */
@@ -5211,13 +5283,16 @@ dissect_dcerpc_cn_rts(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
     /* Create the RTS PDU tree - we do not yet know its name */
     cn_rts_pdu_tree = proto_tree_add_subtree_format(dcerpc_tree, tvb, offset, -1, ett_dcerpc_cn_rts_pdu, &tf, "RTS PDU: %u commands", commands_nb);
 
-    cmd = (uint32_t *)wmem_alloc(pinfo->pool, sizeof (uint32_t) * (commands_nb + 1));
+    /* Only the first RTS_MAX_CMDS commands are used to identify the PDU
+       type; do not size the array from the packet's command count. */
+    cmd = wmem_alloc0_array(pinfo->pool, uint32_t, RTS_MAX_CMDS);
 
     /* Dissect commands */
     for (i = 0; i < commands_nb; ++i) {
         proto_tree *cn_rts_command_tree = NULL;
         const uint32_t command = dcerpc_tvb_get_ntohl(tvb, offset, hdr->drep);
-        cmd[i] = command;
+        if (i < RTS_MAX_CMDS)
+            cmd[i] = command;
         tf = proto_tree_add_uint(cn_rts_pdu_tree, hf_dcerpc_cn_rts_command, tvb, offset, 4, command);
         cn_rts_command_tree = proto_item_add_subtree(tf, ett_dcerpc_cn_rts_command);
         offset += 4;
@@ -5560,6 +5635,17 @@ dissect_dcerpc_cn(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
         &hf_dcerpc_cn_flags_first_frag,
         NULL
     };
+    static int * const hdr_signing_flags[] = {
+        &hf_dcerpc_cn_flags_object,
+        &hf_dcerpc_cn_flags_maybe,
+        &hf_dcerpc_cn_flags_dne,
+        &hf_dcerpc_cn_flags_mpx,
+        &hf_dcerpc_cn_flags_reserved,
+        &hf_dcerpc_cn_flags_support_header_sign,
+        &hf_dcerpc_cn_flags_last_frag,
+        &hf_dcerpc_cn_flags_first_frag,
+        NULL
+    };
 
     /*
      * when done over nbt, dcerpc requests are padded with 4 bytes of null
@@ -5654,8 +5740,17 @@ dissect_dcerpc_cn(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
                                fragment_type(hdr.flags));
     }
 
+    /* [MS-RPCE] 2.2.2.3 reuses bit 0x04 for header-signing support on
+     * bind, bind_ack, alter_context, alter_context_resp, and rpc_auth_3.
+     * On all other connection-oriented PDU types, it means cancel pending.
+     * Select the displayed field by PDU type, not by the authentication type.
+     */
     proto_tree_add_bitmask_value_with_flags(dcerpc_tree, tvb, offset, hf_dcerpc_cn_flags,
-                                ett_dcerpc_cn_flags, hdr_flags, hdr.flags, BMT_NO_APPEND);
+                                ett_dcerpc_cn_flags,
+                                (hdr.ptype == PDU_BIND || hdr.ptype == PDU_BIND_ACK ||
+                                 hdr.ptype == PDU_ALTER || hdr.ptype == PDU_ALTER_ACK ||
+                                 hdr.ptype == PDU_AUTH3) ? hdr_signing_flags : hdr_flags,
+                                hdr.flags, BMT_NO_APPEND);
     offset++;
 
     col_append_fstr(pinfo->cinfo, COL_INFO, ", Fragment: %s", fragment_type(hdr.flags));
@@ -6189,7 +6284,14 @@ dissect_dcerpc_dg_stub(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
        the data in the fragment, just call the handoff directly if
        this is the first fragment or the PDU isn't fragmented. */
     if ( (!dcerpc_reassemble) || !(hdr->flags1 & PFCL1_FRAG) ||
-        !tvb_bytes_exist(tvb, offset, stub_length) ) {
+        !tvb_bytes_exist(tvb, offset, stub_length) ||
+        hdr->frag_num > DCERPC_DG_MAX_FRAGMENTS) {
+        if ((hdr->flags1 & PFCL1_FRAG) && hdr->frag_num > DCERPC_DG_MAX_FRAGMENTS) {
+            proto_tree_add_expert_format(dcerpc_tree, pinfo, &ei_dcerpc_dg_frag_num_too_large,
+                                         tvb, offset, 0,
+                                         "Fragment number %u is above the limit of %u",
+                                         hdr->frag_num, DCERPC_DG_MAX_FRAGMENTS);
+        }
         if (hdr->frag_num == 0) {
 
 
@@ -6200,7 +6302,7 @@ dissect_dcerpc_dg_stub(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
              */
             pinfo->fragmented = (hdr->flags1 & PFCL1_FRAG);
             next_tvb = tvb_new_subset_length(tvb, offset, reported_length);
-            dcerpc_try_handoff(pinfo, tree, dcerpc_tree, next_tvb, true, hdr->drep, di, NULL);
+            dcerpc_try_handoff_restore(pinfo, tree, dcerpc_tree, next_tvb, true, hdr->drep, di, NULL);
         } else {
             /* PDU is fragmented and this isn't the first fragment */
             if (length > 0) {
@@ -6234,7 +6336,7 @@ dissect_dcerpc_dg_stub(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
                  * XXX - authentication info?
                  */
                 pinfo->fragmented = false;
-                dcerpc_try_handoff(pinfo, tree, dcerpc_tree, next_tvb, true, hdr->drep, di, NULL);
+                dcerpc_try_handoff_restore(pinfo, tree, dcerpc_tree, next_tvb, true, hdr->drep, di, NULL);
             } else {
                 /* ...and this isn't the reassembled RPC PDU */
                 pi = proto_tree_add_uint(dcerpc_tree, hf_dcerpc_reassembled_in,
@@ -6299,7 +6401,7 @@ dissect_dcerpc_dg_rqst(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
     matched_key.call_id = hdr->seqnum;
     value = (dcerpc_call_value *)wmem_map_lookup(dcerpc_matched, &matched_key);
     if (!value) {
-        value = wmem_new(pinfo->pool, dcerpc_call_value);
+        value = wmem_new0(pinfo->pool, dcerpc_call_value);
         value->uuid = hdr->if_id;
         value->ver = hdr->if_ver;
         value->object_uuid = hdr->obj_id;
@@ -6796,6 +6898,8 @@ proto_register_dcerpc(void)
           { "Last Frag", "dcerpc.cn_flags.last_frag", FT_BOOLEAN, 8, TFS(&tfs_set_notset), PFC_LAST_FRAG, NULL, HFILL }},
         { &hf_dcerpc_cn_flags_cancel_pending,
           { "Cancel Pending", "dcerpc.cn_flags.cancel_pending", FT_BOOLEAN, 8, TFS(&tfs_set_notset), PFC_PENDING_CANCEL, NULL, HFILL }},
+        { &hf_dcerpc_cn_flags_support_header_sign,
+          { "Support Header Sign", "dcerpc.cn_flags.support_header_sign", FT_BOOLEAN, 8, TFS(&tfs_set_notset), PFC_HDR_SIGNING, NULL, HFILL }},
         { &hf_dcerpc_cn_flags_reserved,
           { "Reserved", "dcerpc.cn_flags.reserved", FT_BOOLEAN, 8, TFS(&tfs_set_notset), PFC_RESERVED_1, NULL, HFILL }},
         { &hf_dcerpc_cn_flags_mpx,
@@ -7188,6 +7292,8 @@ proto_register_dcerpc(void)
 
     static ei_register_info ei[] = {
         { &ei_dcerpc_fragment, { "dcerpc.fragment.reassemble", PI_REASSEMBLE, PI_CHAT, "Fragment", EXPFILL }},
+        { &ei_dcerpc_ndr64_count_too_large, { "dcerpc.ndr64_count_too_large", PI_MALFORMED, PI_ERROR, "Value does not fit in 32 bits", EXPFILL }},
+        { &ei_dcerpc_pointers_too_deep, { "dcerpc.pointers_too_deep", PI_UNDECODED, PI_WARN, "Too many nested pointers to dissect", EXPFILL }},
         { &ei_dcerpc_fragment_reassembled, { "dcerpc.fragment_reassembled", PI_REASSEMBLE, PI_CHAT, "Fragment, reassembled", EXPFILL }},
         { &ei_dcerpc_cn_ctx_id_no_bind, { "dcerpc.cn_ctx_id.no_bind", PI_UNDECODED, PI_NOTE, "No bind info for interface Context ID", EXPFILL }},
         { &ei_dcerpc_no_request_found, { "dcerpc.no_request_found", PI_SEQUENCE, PI_NOTE, "No request to this DCE/RPC call found", EXPFILL }},
@@ -7202,6 +7308,7 @@ proto_register_dcerpc(void)
         /* Generated from convert_proto_tree_add_text.pl */
         { &ei_dcerpc_long_frame, { "dcerpc.long_frame", PI_PROTOCOL, PI_WARN, "Long frame", EXPFILL }},
         { &ei_dcerpc_cn_rts_command, { "dcerpc.cn_rts_command.unknown", PI_PROTOCOL, PI_WARN, "unknown RTS command number", EXPFILL }},
+        { &ei_dcerpc_dg_frag_num_too_large, { "dcerpc.dg_frag_num.too_large", PI_PROTOCOL, PI_WARN, "Fragment number too large, fragment not reassembled", EXPFILL }},
         { &ei_dcerpc_not_implemented, { "dcerpc.not_implemented", PI_UNDECODED, PI_WARN, "dissection not implemented", EXPFILL }},
     };
 

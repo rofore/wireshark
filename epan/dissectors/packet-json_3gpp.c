@@ -34,6 +34,7 @@
 #include <epan/packet.h>
 #include <epan/tvbparse.h>
 #include <epan/proto_data.h>
+#include <wsutil/strtoi.h>
 
 #include "packet-e212.h"
 #include "packet-gtpv2.h"
@@ -84,6 +85,7 @@ static int hf_json_3gpp_callbackReference;
 static int hf_json_3gpp_pcscfRestorationCallbackUri;
 static int hf_json_3gpp_deregCallbackUri;
 static int hf_json_3gpp_staleCheckCallbackUri;
+static int hf_json_3gpp_gtpTeid;
 
 
 static int hf_json_3gpp_suppfeat;
@@ -329,6 +331,7 @@ static int hf_json_3gpp_suppfeat_nudm_pp_3_membersdata;
 #define NLMF_LOC "/lmf-loc/v1/"
 #define NPCF_AM_POLICY_CONTROL "/npcf-am-policy-control/v1/policies"
 #define NPCF_SM_POLICY_CONTROL "/npcf-smpolicycontrol/v1/sm-policies" /* inconsistency naming from 3gpp */
+#define NPCF_SM_POLICY_CONTROL_UPDATE "/notifications/pcf/policycontrol-update/v1"
 #define NPCF_UE_POLICY_CONTROL "/npcf-ue-policy-control/v1/policies"
 #define NSMF_PDU_SESSION "/nsmf-pdusession/v1/"
 #define NUDM_EE "/nudm-ee/v1/"
@@ -338,6 +341,24 @@ static int hf_json_3gpp_suppfeat_nudm_pp_3_membersdata;
 
 
 /* Functions to sub dissect json content */
+
+/* So that GTP-U with the TEID gets the IMSI of the HTTP2 stream (needs
+ * gtp.track_gtp_session)
+ */
+static void
+json_3gpp_add_teid_imsi(packet_info* pinfo, uint32_t teid, const address* addr)
+{
+	const char *imsi;
+
+	if (PINFO_FD_VISITED(pinfo) || teid == 0 || !proto_is_frame_protocol(pinfo->layers, "http2")) {
+		return;
+	}
+	imsi = http2_get_stream_imsi(pinfo);
+	if (imsi) {
+		gtp_add_fteid_imsi(teid, addr, imsi);
+	}
+}
+
 static void
 dissect_base64decoded_eps_ie(tvbuff_t* tvb, proto_tree* tree, packet_info* pinfo, int offset, int len, const char* key_str _U_)
 {
@@ -347,12 +368,25 @@ dissect_base64decoded_eps_ie(tvbuff_t* tvb, proto_tree* tree, packet_info* pinfo
 
 	proto_item* ti;
 	proto_tree* sub_tree;
+	session_args_t args = { 0 };
 	tvbuff_t* bin_tvb = base64_tvb_to_new_tvb(tvb, offset, len);
 	int bin_tvb_length = tvb_reported_length(bin_tvb);
 	add_new_data_source(pinfo, bin_tvb, "Base64 decoded");
 	ti = proto_tree_add_item(tree, hf_json_3gpp_binary_data, bin_tvb, 0, bin_tvb_length, ENC_NA);
 	sub_tree = proto_item_add_subtree(ti, ett_json_base64decoded_eps_ie);
-	dissect_gtpv2_ie_common(bin_tvb, pinfo, sub_tree, 0, 0/* Message type 0, Reserved */, NULL, 0);
+
+	/* With session arguments the F-TEIDs of the IE are kept */
+	args.last_cause = 16;
+	args.teid_list = wmem_list_new(pinfo->pool);
+	args.ip_list = wmem_list_new(pinfo->pool);
+	args.replaced_list = wmem_list_new(pinfo->pool);
+	args.fteid_list = wmem_list_new(pinfo->pool);
+	dissect_gtpv2_ie_common(bin_tvb, pinfo, sub_tree, 0, 0/* Message type 0, Reserved */, &args, 0);
+
+	for (wmem_list_frame_t *elem = wmem_list_head(args.fteid_list); elem; elem = wmem_list_frame_next(elem)) {
+		const gtp_fteid_t *fteid = (const gtp_fteid_t *)wmem_list_frame_data(elem);
+		json_3gpp_add_teid_imsi(pinfo, fteid->teid, &fteid->addr);
+	}
 
 	return;
 }
@@ -508,7 +542,7 @@ dissect_3gpp_supportfeatures_naf_eventexposure(tvbuff_t* suppfeat_tvb, proto_tre
 	}
 
 	if (offset_reverse > -1) {
-		proto_tree_add_format_text(sub_tree, suppfeat_tvb, 0, (offset_reverse - len));
+		proto_tree_add_format_text(sub_tree, suppfeat_tvb, 0, (offset_reverse + 1));
 	}
 }
 
@@ -544,7 +578,7 @@ dissect_3gpp_supportfeatures_nlmf_broadcast(tvbuff_t* suppfeat_tvb, proto_tree* 
 	}
 
 	if (offset_reverse > -1) {
-		proto_tree_add_format_text(sub_tree, suppfeat_tvb, 0, (offset_reverse - len));
+		proto_tree_add_format_text(sub_tree, suppfeat_tvb, 0, (offset_reverse + 1));
 	}
 }
 
@@ -583,7 +617,7 @@ dissect_3gpp_supportfeatures_nlmf_loc(tvbuff_t* suppfeat_tvb, proto_tree* sub_tr
 	}
 
 	if (offset_reverse > -1) {
-		proto_tree_add_format_text(sub_tree, suppfeat_tvb, 0, (offset_reverse - len));
+		proto_tree_add_format_text(sub_tree, suppfeat_tvb, 0, (offset_reverse + 1));
 	}
 }
 
@@ -648,7 +682,7 @@ dissect_3gpp_supportfeatures_npcf_am_policy_control(tvbuff_t* suppfeat_tvb, prot
 	}
 
 	if (offset_reverse > -1) {
-		proto_tree_add_format_text(sub_tree, suppfeat_tvb, 0, (offset_reverse - len));
+		proto_tree_add_format_text(sub_tree, suppfeat_tvb, 0, (offset_reverse + 1));
 	}
 }
 
@@ -910,7 +944,7 @@ dissect_3gpp_supportfeatures_npcf_sm_policy_control(tvbuff_t* suppfeat_tvb, prot
 	}
 
 	if (offset_reverse > -1) {
-		proto_tree_add_format_text(sub_tree, suppfeat_tvb, 0, (offset_reverse - len));
+		proto_tree_add_format_text(sub_tree, suppfeat_tvb, 0, (offset_reverse + 1));
 	}
 }
 
@@ -961,7 +995,7 @@ dissect_3gpp_supportfeatures_npcf_ue_policy_control(tvbuff_t* suppfeat_tvb, prot
 	}
 
 	if (offset_reverse > -1) {
-		proto_tree_add_format_text(sub_tree, suppfeat_tvb, 0, (offset_reverse - len));
+		proto_tree_add_format_text(sub_tree, suppfeat_tvb, 0, (offset_reverse + 1));
 	}
 
 }
@@ -1055,7 +1089,7 @@ dissect_3gpp_supportfeatures_nsmf_pdu_session(tvbuff_t* suppfeat_tvb, proto_tree
 	}
 
 	if (offset_reverse > -1) {
-		proto_tree_add_format_text(sub_tree, suppfeat_tvb, 0, (offset_reverse - len));
+		proto_tree_add_format_text(sub_tree, suppfeat_tvb, 0, (offset_reverse + 1));
 	}
 }
 
@@ -1137,7 +1171,7 @@ dissect_3gpp_supportfeatures_nudm_sdm(tvbuff_t* suppfeat_tvb, proto_tree* sub_tr
 	}
 
 	if (offset_reverse > -1) {
-		proto_tree_add_format_text(sub_tree, suppfeat_tvb, 0, (offset_reverse - len));
+		proto_tree_add_format_text(sub_tree, suppfeat_tvb, 0, (offset_reverse + 1));
 	}
 }
 
@@ -1174,7 +1208,7 @@ dissect_3gpp_supportfeatures_nudm_uecm(tvbuff_t* suppfeat_tvb, proto_tree* sub_t
 	}
 
 	if (offset_reverse > -1) {
-		proto_tree_add_format_text(sub_tree, suppfeat_tvb, 0, (offset_reverse - len));
+		proto_tree_add_format_text(sub_tree, suppfeat_tvb, 0, (offset_reverse + 1));
 	}
 }
 
@@ -1211,7 +1245,7 @@ dissect_3gpp_supportfeatures_nudm_ee(tvbuff_t* suppfeat_tvb, proto_tree* sub_tre
 	}
 
 	if (offset_reverse > -1) {
-		proto_tree_add_format_text(sub_tree, suppfeat_tvb, 0, (offset_reverse - len));
+		proto_tree_add_format_text(sub_tree, suppfeat_tvb, 0, (offset_reverse + 1));
 	}
 }
 
@@ -1236,7 +1270,7 @@ dissect_3gpp_supportfeatures_nudm_pp(tvbuff_t* suppfeat_tvb, proto_tree* sub_tre
 	}
 
 	if (offset_reverse > -1) {
-		proto_tree_add_format_text(sub_tree, suppfeat_tvb, 0, (offset_reverse - len));
+		proto_tree_add_format_text(sub_tree, suppfeat_tvb, 0, (offset_reverse + 1));
 	}
 }
 
@@ -1314,7 +1348,7 @@ dissect_3gpp_supportfeatures(tvbuff_t* tvb, proto_tree* tree, packet_info* pinfo
 		/* TS 29.507 ch5.8 Feature negotiation */
 		dissect_3gpp_supportfeatures_npcf_am_policy_control(suppfeat_tvb, sub_tree, pinfo, offset, len, hex_ascii);
 
-	} else if (strcmp(path, NPCF_SM_POLICY_CONTROL) == 0) {
+	} else if ((strcmp(path, NPCF_SM_POLICY_CONTROL) == 0) || (strncmp (path, NPCF_SM_POLICY_CONTROL_UPDATE, 42) == 0)) {
 		/* TS 29.512 ch5.8 Feature negotiation */
 		dissect_3gpp_supportfeatures_npcf_sm_policy_control(suppfeat_tvb, sub_tree, pinfo, offset, len, hex_ascii);
 
@@ -1350,6 +1384,31 @@ dissect_3gpp_supportfeatures(tvbuff_t* tvb, proto_tree* tree, packet_info* pinfo
 }
 
 static void
+dissect_3gpp_gtp_teid(tvbuff_t* tvb, proto_tree* tree _U_, packet_info* pinfo, int offset, int len, const char* key_str _U_)
+{
+	/* 3GPP TS 29.571 Teid: the 4 octet TEID of a GTP-U tunnel (in ex the
+	 * TunnelInfo of 3GPP TS 29.502) in 8 hexadecimal characters,
+	 *   Pattern: '^[A-Fa-f0-9]{8}$'
+	 */
+	const char *teid_str;
+	uint32_t teid;
+
+	if (len != 8) {
+		return;
+	}
+	teid_str = (const char *)tvb_get_string_enc(pinfo->pool, tvb, offset, len, ENC_ASCII);
+	for (int i = 0; i < len; i++) {
+		if (!g_ascii_isxdigit(teid_str[i])) {
+			return;
+		}
+	}
+	/* The address of the TunnelInfo is in another member */
+	if (ws_hexstrtou32(teid_str, NULL, &teid)) {
+		json_3gpp_add_teid_imsi(pinfo, teid, NULL);
+	}
+}
+
+static void
 dissect_3gpp_supi(tvbuff_t* tvb, proto_tree* tree, packet_info* pinfo, int offset, int len, const char* key_str _U_)
 {
 	tvbuff_t   *supi_tvb;
@@ -1382,9 +1441,9 @@ dissect_3gpp_supi(tvbuff_t* tvb, proto_tree* tree, packet_info* pinfo, int offse
 	if (g_match_info_matches(match_info)) {
 		matched_imsi = g_match_info_fetch(match_info, 1); //will be empty string if imsi is not in supi
 		if (matched_imsi && (strcmp(matched_imsi, "") != 0)) {
-			add_assoc_imsi_item(supi_tvb, tree, matched_imsi);
+			add_assoc_imsi_item(supi_tvb, pinfo, tree, matched_imsi);
 			/* Add Associate IMSI to HTTP2 stream */
-			if (proto_is_frame_protocol(pinfo->layers, "http2")) {
+			if (!PINFO_FD_VISITED(pinfo) && proto_is_frame_protocol(pinfo->layers, "http2")) {
 				http2_set_stream_imsi(pinfo, matched_imsi);
 			}
 		}
@@ -1423,7 +1482,7 @@ dissect_3gpp_notifyuri(tvbuff_t* tvb, proto_tree* tree _U_, packet_info* pinfo, 
 	if (g_match_info_matches(match_info)) {
 		matched_notifyuri = g_match_info_fetch(match_info, 1); //will be empty string if notify uri does not contain http or https
 		if (matched_notifyuri && (strcmp(matched_notifyuri, "") != 0)) {
-			if (proto_is_frame_protocol(pinfo->layers, "http2")) {
+			if (!PINFO_FD_VISITED(pinfo) && proto_is_frame_protocol(pinfo->layers, "http2")) {
 				imsi = http2_get_stream_imsi(pinfo);
 				if(imsi) {
 					http2_add_notifyuri_imsi(matched_notifyuri, imsi);
@@ -1606,6 +1665,12 @@ register_static_headers(void) {
 			{"staleCheckCallbackUri", "json.3gpp.staleCheckCallbackUri",
 				FT_STRING, BASE_NONE, NULL, 0x0,
 				NULL, HFILL}
+		},
+		{
+			&hf_json_3gpp_gtpTeid,
+			{"gtpTeid", "json.3gpp.gtpTeid",
+				FT_STRING, BASE_NONE, NULL, 0x0,
+				NULL, HFILL}
 		}
 	};
 
@@ -1642,6 +1707,8 @@ register_static_headers(void) {
 		dissect_3gpp_notifyuri,		/* pcscfRestorationCallbackUri */
 		dissect_3gpp_notifyuri,		/* deregCallbackUri */
 		dissect_3gpp_notifyuri,		/* staleCheckCallbackUri */
+
+		dissect_3gpp_gtp_teid,		/* gtpTeid */
 
 		NULL,   /* NONE */
 	};

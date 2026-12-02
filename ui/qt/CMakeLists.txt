@@ -40,6 +40,7 @@ set(WIRESHARK_WIDGET_HEADERS
 	widgets/filter_expression_toolbar.h
 	widgets/find_line_edit.h
 	widgets/follow_stream_text.h
+	widgets/font_selection_widget.h
 	widgets/hex_data_source_view.h
 	widgets/interface_toolbar_lineedit.h
 	widgets/json_data_source_view.h
@@ -49,8 +50,15 @@ set(WIRESHARK_WIDGET_HEADERS
 	widgets/overlay_scroll_bar.h
 	widgets/adaptive_header_view.h
 	widgets/packet_list_header.h
+	widgets/packet_list_pane.h
+	widgets/pinned_column_header.h
+	widgets/pinned_column_view.h
+	widgets/pinned_overlay_view.h
+	widgets/pinned_row_view.h
 	widgets/path_selection_edit.h
 	widgets/pref_module_view.h
+	widgets/list_edit_buttons.h
+	widgets/include_parent_check_box.h
 	widgets/profile_tree_view.h
 	widgets/qcp_axis_ticker_elided.h
 	widgets/qcp_axis_ticker_si.h
@@ -61,11 +69,15 @@ set(WIRESHARK_WIDGET_HEADERS
 	widgets/resolved_addresses_view.h
 	widgets/rowmove_tree_view.h
 	widgets/rtp_audio_graph.h
+	widgets/shark_swim_widget.h
 	widgets/splash_overlay.h
-	widgets/stock_icon_tool_button.h
 	widgets/syntax_line_edit.h
 	widgets/tabnav_tree_view.h
+	widgets/theme_code_view.h
+	widgets/theme_color_editor.h
+	widgets/theme_preview_pick.h
 	widgets/theme_preview_widget.h
+	widgets/theme_welcome_preview.h
 	widgets/traffic_tab.h
 	widgets/traffic_tree.h
 	widgets/traffic_types_list.h
@@ -88,12 +100,16 @@ set(WIRESHARK_MANAGER_HEADERS
 )
 
 set(WIRESHARK_UTILS_HEADERS
+	utils/byte_view_text_cells.h
 	utils/color_utils.h
+	utils/coloring_rule_utils.h
 	utils/data_printer.h
 	utils/field_information.h
 	utils/font_manager.h
 	utils/frame_information.h
 	utils/idata_printable.h
+	utils/jsonc_document.h
+	utils/plot_theme.h
 	utils/profile_switcher.h
 	utils/proto_node.h
 	utils/qt_ui_utils.h
@@ -102,18 +118,28 @@ set(WIRESHARK_UTILS_HEADERS
 	utils/rtp_audio_routing.h
 	utils/rtp_audio_silence_generator.h
 	utils/software_update.h
-	utils/stock_icon.h
-	utils/tango_colors.h
+	utils/software_update_backend.h
+	utils/stat_table_exporter.h
 	utils/theme_manager.h
+	utils/zoom_scaling.h
 	utils/theme_styler.h
 	utils/themes/color_math.h
 	utils/themes/legacy_color_prefs_migration.h
+	utils/themes/native_title_bar.h
+	utils/themes/native_push_button.h
 	utils/themes/system_theme_detector.h
+	utils/themes/theme_format.h
 	utils/themes/theme_palette_builder.h
 	utils/themes/theme_parser.h
 	utils/themes/theme_stylesheet_loader.h
 	utils/themes/theme_token_handler.h
+	utils/themes/theme_writer.h
 	utils/themes/themed_icon.h
+	utils/themes/token_palette.h
+	utils/themes/contrast_adapt_icon.h
+	utils/themes/themed_shape_icon.h
+	utils/themes/icon_engine_utils.h
+	utils/unique_name.h
 	utils/variant_pointer.h
 	utils/wireshark_mime_data.h
 	utils/wireshark_zip_helper.h
@@ -135,11 +161,15 @@ set(WIRESHARK_MODEL_HEADERS
 	models/display_filter_validator.h
 	models/coloring_rules_delegate.h
 	models/coloring_rules_model.h
+	models/tag_column_delegate.h
+	models/tagging_rules_delegate.h
+	models/tagging_rules_model.h
 	models/column_list_model.h
 	models/credentials_model.h
 	models/decode_as_delegate.h
 	models/decode_as_model.h
 	models/dissector_tables_model.h
+	models/distribution_model.h
 	models/enabled_protocols_model.h
 	models/expert_info_model.h
 	models/expert_info_proxy_model.h
@@ -150,13 +180,16 @@ set(WIRESHARK_MODEL_HEADERS
 	models/filter_list_model.h
 	models/filter_validator.h
 	models/info_proxy_model.h
+	models/inherited_rules_model.h
 	models/interface_sort_filter_model.h
 	models/interface_tree_cache_model.h
 	models/interface_tree_model.h
 	models/manuf_table_model.h
 	models/numeric_value_chooser_delegate.h
 	models/packet_list_model.h
+	models/packet_list_proxy_model.h
 	models/packet_list_record.h
+	models/pinned_rows_model.h
 	models/path_selection_delegate.h
 	models/percent_bar_delegate.h
 	models/pref_delegate.h
@@ -190,10 +223,10 @@ set(WIRESHARK_QT_HEADERS
 	capture_file_dialog.h
 	capture_file_properties_dialog.h
 	capture_file.h
-	capture_filter_syntax_worker.h
 	capture_options_dialog.h
 	capture_preferences_frame.h
 	coloring_rules_dialog.h
+	tagging_rules_dialog.h
 	column_editor_frame.h
 	column_preferences_frame.h
 	compiled_filter_output.h
@@ -228,17 +261,20 @@ set(WIRESHARK_QT_HEADERS
 	follow_stream_action.h
 	follow_stream_dialog.h
 	font_color_preferences_frame.h
+	font_preferences_frame.h
+	font_selection_dialog.h
 	funnel_statistics.h
 	funnel_string_dialog.h
 	funnel_text_dialog.h
 	geometry_state_dialog.h
 	glib_mainloop_on_qeventloop.h
 	graph.h
+	graph_dialog.h
 	gsm_map_summary_dialog.h
 	iax2_analysis_dialog.h
+	imsi_list_dialog.h
 	import_text_dialog.h
 	interface_frame.h
-	interface_toolbar_reader.h
 	interface_toolbar.h
 	keyboard_shortcuts_dialog.h
 	io_console_dialog.h
@@ -260,6 +296,7 @@ set(WIRESHARK_QT_HEADERS
 	manuf_dialog.h
 	module_preferences_scroll_area.h
 	mtp3_summary_dialog.h
+	mka_ca_dialog.h
 	multicast_statistics_dialog.h
 	packet_comment_dialog.h
 	packet_diagram.h
@@ -274,6 +311,7 @@ set(WIRESHARK_QT_HEADERS
 	marker_dialog.h
 	preference_editor_frame.h
 	preferences_dialog.h
+	preferences_page_buttons.h
 	print_dialog.h
 	profile_dialog.h
 	progress_frame.h
@@ -310,6 +348,7 @@ set(WIRESHARK_QT_HEADERS
 	tcp_dedup_dialog.h
 	tcp_stream_dialog.h
 	theme_debug_dialog.h
+	theme_designer_dialog.h
 	time_shift_dialog.h
 	traffic_table_dialog.h
 	uat_dialog.h
@@ -339,7 +378,10 @@ endif()
 
 if(LUA_FOUND)
 	include(${CMAKE_CURRENT_SOURCE_DIR}/lua_debugger/CMakeLists.txt)
-	list(APPEND WIRESHARK_QT_HEADERS ${WIRESHARK_LUA_DEBUGGER_HEADERS})
+	list(APPEND WIRESHARK_QT_HEADERS
+		${WIRESHARK_LUA_DEBUGGER_HEADERS}
+		widgets/theme_lua_code_preview.h
+	)
 endif()
 
 set(WIRESHARK_WIDGET_SRCS
@@ -370,6 +412,7 @@ set(WIRESHARK_WIDGET_SRCS
 	widgets/filter_expression_toolbar.cpp
 	widgets/find_line_edit.cpp
 	widgets/follow_stream_text.cpp
+	widgets/font_selection_widget.cpp
 	widgets/hex_data_source_view.cpp
 	widgets/interface_toolbar_lineedit.cpp
 	widgets/json_data_source_view.cpp
@@ -379,8 +422,14 @@ set(WIRESHARK_WIDGET_SRCS
 	widgets/overlay_scroll_bar.cpp
 	widgets/adaptive_header_view.cpp
 	widgets/packet_list_header.cpp
+	widgets/packet_list_pane.cpp
+	widgets/pinned_column_header.cpp
+	widgets/pinned_column_view.cpp
+	widgets/pinned_row_view.cpp
 	widgets/path_selection_edit.cpp
 	widgets/pref_module_view.cpp
+	widgets/list_edit_buttons.cpp
+	widgets/include_parent_check_box.cpp
 	widgets/profile_tree_view.cpp
 	widgets/qcp_axis_ticker_elided.cpp
 	widgets/qcp_axis_ticker_si.cpp
@@ -391,11 +440,15 @@ set(WIRESHARK_WIDGET_SRCS
 	widgets/resolved_addresses_view.cpp
 	widgets/rowmove_tree_view.cpp
 	widgets/rtp_audio_graph.cpp
+	widgets/shark_swim_widget.cpp
 	widgets/splash_overlay.cpp
-	widgets/stock_icon_tool_button.cpp
 	widgets/syntax_line_edit.cpp
 	widgets/tabnav_tree_view.cpp
+	widgets/theme_code_view.cpp
+	widgets/theme_color_editor.cpp
+	widgets/theme_preview_pick.cpp
 	widgets/theme_preview_widget.cpp
+	widgets/theme_welcome_preview.cpp
 	widgets/traffic_tab.cpp
 	widgets/traffic_tree.cpp
 	widgets/traffic_types_list.cpp
@@ -418,21 +471,48 @@ set(WIRESHARK_MANAGER_SRCS
 )
 
 if(APPLE)
-	set(WIRESHARK_THEMES_PLATFORM_SRC utils/themes/system_theme_detector_mac.mm)
+	set(WIRESHARK_THEMES_PLATFORM_SRC
+		utils/themes/system_theme_detector_mac.mm
+		utils/themes/native_title_bar_mac.mm
+		utils/themes/native_push_button_mac.mm
+	)
 elseif(WIN32)
-	set(WIRESHARK_THEMES_PLATFORM_SRC utils/themes/system_theme_detector_win.cpp)
+	set(WIRESHARK_THEMES_PLATFORM_SRC
+		utils/themes/system_theme_detector_win.cpp
+		utils/themes/native_title_bar_win.cpp
+	)
 elseif(UNIX)
-	set(WIRESHARK_THEMES_PLATFORM_SRC utils/themes/system_theme_detector_unix.cpp)
+	set(WIRESHARK_THEMES_PLATFORM_SRC
+		utils/themes/system_theme_detector_unix.cpp
+		utils/themes/native_title_bar_stub.cpp
+	)
 else()
-	set(WIRESHARK_THEMES_PLATFORM_SRC utils/themes/system_theme_detector_stub.cpp)
+	set(WIRESHARK_THEMES_PLATFORM_SRC
+		utils/themes/system_theme_detector_stub.cpp
+		utils/themes/native_title_bar_stub.cpp
+	)
+endif()
+
+if(HAVE_SOFTWARE_UPDATE AND WIN32)
+	set(WIRESHARK_SOFTWARE_UPDATE_PLATFORM_SRC utils/software_update_backend_win.cpp)
+elseif(HAVE_SOFTWARE_UPDATE AND APPLE)
+	set(WIRESHARK_SOFTWARE_UPDATE_PLATFORM_SRC utils/software_update_backend_mac.cpp)
+elseif(HAVE_SOFTWARE_UPDATE)
+	set(WIRESHARK_SOFTWARE_UPDATE_PLATFORM_SRC utils/software_update_backend_linux.cpp)
+else()
+	set(WIRESHARK_SOFTWARE_UPDATE_PLATFORM_SRC utils/software_update_backend_stub.cpp)
 endif()
 
 set(WIRESHARK_UTILS_SRCS
+	utils/byte_view_text_cells.cpp
 	utils/color_utils.cpp
+	utils/coloring_rule_utils.cpp
 	utils/data_printer.cpp
 	utils/field_information.cpp
 	utils/font_manager.cpp
 	utils/frame_information.cpp
+	utils/jsonc_document.cpp
+	utils/plot_theme.cpp
 	utils/profile_switcher.cpp
 	utils/proto_node.cpp
 	utils/qt_ui_utils.cpp
@@ -441,8 +521,11 @@ set(WIRESHARK_UTILS_SRCS
 	utils/rtp_audio_routing.cpp
 	utils/rtp_audio_silence_generator.cpp
 	utils/software_update.cpp
-	utils/stock_icon.cpp
+	${WIRESHARK_SOFTWARE_UPDATE_PLATFORM_SRC}
+	utils/stat_table_exporter.cpp
 	utils/theme_manager.cpp
+	utils/zoom_scaling.cpp
+	utils/zoom_scaling_widgets.cpp
 	utils/theme_styler.cpp
 	utils/themes/color_math.cpp
 	utils/themes/legacy_color_prefs_migration.cpp
@@ -450,8 +533,12 @@ set(WIRESHARK_UTILS_SRCS
 	utils/themes/theme_parser.cpp
 	utils/themes/theme_stylesheet_loader.cpp
 	utils/themes/theme_token_handler.cpp
+	utils/themes/theme_writer.cpp
 	utils/themes/themed_icon.cpp
+	utils/themes/contrast_adapt_icon.cpp
+	utils/themes/themed_shape_icon.cpp
 	utils/themes/system_theme_detector_common.cpp
+	utils/themes/native_title_bar_common.cpp
 	${WIRESHARK_THEMES_PLATFORM_SRC}
 	utils/wireshark_mime_data.cpp
 	utils/wireshark_zip_helper.cpp
@@ -473,11 +560,15 @@ set(WIRESHARK_MODEL_SRCS
 	models/display_filter_validator.cpp
 	models/coloring_rules_delegate.cpp
 	models/coloring_rules_model.cpp
+	models/tag_column_delegate.cpp
+	models/tagging_rules_delegate.cpp
+	models/tagging_rules_model.cpp
 	models/column_list_model.cpp
 	models/credentials_model.cpp
 	models/decode_as_delegate.cpp
 	models/decode_as_model.cpp
 	models/dissector_tables_model.cpp
+	models/distribution_model.cpp
 	models/enabled_protocols_model.cpp
 	models/expert_info_model.cpp
 	models/expert_info_proxy_model.cpp
@@ -495,7 +586,9 @@ set(WIRESHARK_MODEL_SRCS
 	models/manuf_table_model.cpp
 	models/numeric_value_chooser_delegate.cpp
 	models/packet_list_model.cpp
+	models/packet_list_proxy_model.cpp
 	models/packet_list_record.cpp
+	models/pinned_rows_model.cpp
 	models/path_selection_delegate.cpp
 	models/percent_bar_delegate.cpp
 	models/pref_delegate.cpp
@@ -527,10 +620,10 @@ set(WIRESHARK_QT_SRC
 	capture_file_dialog.cpp
 	capture_file_properties_dialog.cpp
 	capture_file.cpp
-	capture_filter_syntax_worker.cpp
 	capture_options_dialog.cpp
 	capture_preferences_frame.cpp
 	coloring_rules_dialog.cpp
+	tagging_rules_dialog.cpp
 	column_editor_frame.cpp
 	column_preferences_frame.cpp
 	compiled_filter_output.cpp
@@ -563,16 +656,19 @@ set(WIRESHARK_QT_SRC
 	follow_stream_action.cpp
 	follow_stream_dialog.cpp
 	font_color_preferences_frame.cpp
+	font_preferences_frame.cpp
+	font_selection_dialog.cpp
 	funnel_string_dialog.cpp
 	funnel_text_dialog.cpp
 	geometry_state_dialog.cpp
 	glib_mainloop_on_qeventloop.cpp
+	graph_dialog.cpp
 	iax2_analysis_dialog.cpp
+	imsi_list_dialog.cpp
 	import_text_dialog.cpp
 	in_packet_find_bar.cpp
 	in_packet_search.cpp
 	interface_frame.cpp
-	interface_toolbar_reader.cpp
 	interface_toolbar.cpp
 	keyboard_shortcuts_dialog.cpp
 	io_console_dialog.cpp
@@ -640,6 +736,7 @@ set(WIRESHARK_QT_SRC
 	tcp_dedup_dialog.cpp
 	tcp_stream_dialog.cpp
 	theme_debug_dialog.cpp
+	theme_designer_dialog.cpp
 	time_shift_dialog.cpp
 	traffic_table_dialog.cpp
 	uat_dialog.cpp
@@ -668,7 +765,10 @@ if(ENABLE_PCAP)
 endif()
 
 if(LUA_FOUND)
-	list(APPEND WIRESHARK_QT_SRC ${WIRESHARK_LUA_DEBUGGER_SRCS})
+	list(APPEND WIRESHARK_QT_SRC
+		${WIRESHARK_LUA_DEBUGGER_SRCS}
+		widgets/theme_lua_code_preview.cpp
+	)
 endif()
 
 set(WIRESHARK_QT_TAP_SRC
@@ -682,6 +782,7 @@ set(WIRESHARK_QT_TAP_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/lte_mac_statistics_dialog.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/lte_rlc_statistics_dialog.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/mtp3_summary_dialog.cpp
+	${CMAKE_CURRENT_SOURCE_DIR}/mka_ca_dialog.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/multicast_statistics_dialog.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/plot.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/plot_dialog.cpp
@@ -717,6 +818,7 @@ set(WIRESHARK_QT_UI
 	capture_options_dialog.ui
 	capture_preferences_frame.ui
 	coloring_rules_dialog.ui
+	tagging_rules_dialog.ui
 	column_editor_frame.ui
 	column_preferences_frame.ui
 	compiled_filter_output.ui
@@ -725,6 +827,7 @@ set(WIRESHARK_QT_UI
 	decode_as_dialog.ui
 	display_filter_expression_dialog.ui
 	dissector_tables_dialog.ui
+	distribution_dialog.ui
 	enabled_protocols_dialog.ui
 	expert_info_dialog.ui
 	export_object_dialog.ui
@@ -736,10 +839,13 @@ set(WIRESHARK_QT_UI
 	firewall_rules_dialog.ui
 	follow_stream_dialog.ui
 	font_color_preferences_frame.ui
+	font_preferences_frame.ui
+	font_selection_dialog.ui
 	funnel_string_dialog.ui
 	funnel_text_dialog.ui
 	gsm_map_summary_dialog.ui
 	iax2_analysis_dialog.ui
+	imsi_list_dialog.ui
 	import_text_dialog.ui
 	interface_frame.ui
 	interface_toolbar.ui
@@ -759,6 +865,8 @@ set(WIRESHARK_QT_UI
 	packet_comment_dialog.ui
 	packet_dialog.ui
 	packet_format_group_box.ui
+	packet_format_carrays_group_box.ui
+	packet_format_csv_group_box.ui
 	packet_format_json_group_box.ui
 	packet_range_group_box.ui
 	plot_dialog.ui
@@ -788,6 +896,9 @@ set(WIRESHARK_QT_UI
 	supported_protocols_dialog.ui
 	tap_parameter_dialog.ui
 	tcp_stream_dialog.ui
+	theme_designer_dialog.ui
+	theme_import_error_dialog.ui
+	theme_name_dialog.ui
 	time_shift_dialog.ui
 	traffic_table_dialog.ui
 	uat_dialog.ui
@@ -801,7 +912,10 @@ set(WIRESHARK_QT_UI
 
 set(WIRESHARK_QT_WIDGETS_UI
 	widgets/capture_card_widget.ui
+	widgets/font_selection_widget.ui
 	widgets/learn_card_widget.ui
+	widgets/theme_color_editor.ui
+	widgets/theme_welcome_preview.ui
 	widgets/welcome_header_widget.ui
 )
 
@@ -886,7 +1000,6 @@ qrc_add_files(
 	${CMAKE_SOURCE_DIR}/ui/stylesheets/application.qss
 	${CMAKE_SOURCE_DIR}/ui/stylesheets/welcome-page.qss
 	${CMAKE_SOURCE_DIR}/ui/stylesheets/widgets/accordion-frame.qss
-	${CMAKE_SOURCE_DIR}/ui/stylesheets/widgets/bluetooth-table.qss
 	${CMAKE_SOURCE_DIR}/ui/stylesheets/widgets/capture-card.qss
 	${CMAKE_SOURCE_DIR}/ui/stylesheets/widgets/interface-toolbar-lineedit.qss
 	${CMAKE_SOURCE_DIR}/ui/stylesheets/widgets/learn-card.qss
@@ -906,10 +1019,7 @@ qrc_finalize(NAME json_resource OUTPUT_VAR JSON_QRC)
 
 # Theme resources
 qrc_register(NAME themes PREFIX "/themes")
-add_theme(NAME "wireshark")
-add_theme(NAME "stratoshark")
-add_theme(NAME "inverted")
-add_theme(NAME "midnight-blue")
+add_bundled_themes()
 qrc_finalize(NAME themes OUTPUT_VAR THEMES_QRC)
 
 # Drop the file modification time of source files from generated files
@@ -931,8 +1041,6 @@ endif()
 qt_add_resources(WIRESHARK_QT_QRC
 	../../resources/about.qrc
 	../../resources/languages/languages.qrc
-	../../resources/layout.qrc
-	../../resources/stock_icons.qrc
 	../../resources/theme_icons.qrc
 	${WSICON_QRC}
 	${I18N_QRC}
@@ -997,7 +1105,6 @@ add_library(qtui OBJECT
 
 target_link_libraries(qtui PUBLIC
 	Qt6::Concurrent
-	Qt6::Core5Compat
 	Qt6::Network
 	Qt6::PrintSupport
 	Qt6::Svg
@@ -1010,16 +1117,20 @@ if(Qt6DBus_FOUND)
 	target_link_libraries(qtui PUBLIC Qt6::DBus)
 endif()
 
+target_link_libraries(qtui
+	PRIVATE
+		GCrypt::GCrypt
+		$<TARGET_NAME_IF_EXISTS:Minizipng::Minizipng>
+		$<TARGET_NAME_IF_EXISTS:ZLIB::ZLIB>
+		$<TARGET_NAME_IF_EXISTS:ZLIBNG::ZLIBNG>
+)
+
 target_include_directories(qtui
 	SYSTEM PRIVATE
-		${GCRYPT_INCLUDE_DIRS}
 		${MINIZIP_INCLUDE_DIRS}
-		${MINIZIPNG_INCLUDE_DIRS}
 		${PCAP_INCLUDE_DIRS}
 		${SPEEXDSP_INCLUDE_DIRS}
 		${WINSPARKLE_INCLUDE_DIRS}
-		$<$<CXX_COMPILER_ID:MSVC>:${ZLIB_INCLUDE_DIRS}>
-		$<$<CXX_COMPILER_ID:MSVC>:${ZLIBNG_INCLUDE_DIRS}>
 	PRIVATE
 		${CMAKE_CURRENT_BINARY_DIR}
 		${CMAKE_CURRENT_SOURCE_DIR}
@@ -1032,6 +1143,30 @@ set_target_properties(qtui PROPERTIES
 	AUTOUIC ON
 	# AUTORCC not needed with qt_add_resources
 	#AUTORCC ON
+)
+
+# Regression test for the stylesheet length scaling; Qt Core and Widgets
+# headers only, no QApplication. Run by test/suite_unittests.py.
+add_executable(qt_zoom_scaling_test EXCLUDE_FROM_ALL
+	utils/zoom_scaling.cpp
+	utils/zoom_scaling_test.cpp
+)
+
+target_include_directories(qt_zoom_scaling_test
+	PRIVATE
+		${CMAKE_SOURCE_DIR}
+		${CMAKE_BINARY_DIR}
+)
+
+target_link_libraries(qt_zoom_scaling_test Qt${qtver}::Core Qt${qtver}::Widgets)
+
+set_target_properties(qt_zoom_scaling_test PROPERTIES
+	FOLDER "Tests"
+	EXCLUDE_FROM_DEFAULT_BUILD True
+	AUTOMOC OFF
+	AUTOUIC OFF
+	AUTORCC OFF
+	COMPILE_FLAGS "${WERROR_COMMON_FLAGS}"
 )
 
 # Qt also provides translation catalogs for strings used in Qt modules

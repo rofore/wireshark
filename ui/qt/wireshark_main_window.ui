@@ -177,20 +177,6 @@
        <string>Main View</string>
       </property>
       <widget class="WelcomePage" name="welcomePage"/>
-      <widget class="QSplitter" name="splitterMaster">
-       <property name="accessibleName">
-        <string>Main View Splitter</string>
-       </property>
-       <property name="accessibleDescription">
-        <string>Contains the packet list, protocol tree, and packet bytes.</string>
-       </property>
-       <property name="focusPolicy">
-        <enum>Qt::FocusPolicy::NoFocus</enum>
-       </property>
-       <property name="childrenCollapsible">
-        <bool>false</bool>
-       </property>
-      </widget>
      </widget>
     </item>
    </layout>
@@ -309,15 +295,15 @@
     <addaction name="separator"/>
     <addaction name="actionHelpWebsite"/>
     <addaction name="actionHelpFAQ"/>
-    <addaction name="actionHelpAsk"/>
+    <addaction name="actionHelpDiscord"/>
     <addaction name="actionHelpDownloads"/>
     <addaction name="actionHelpWiki"/>
     <addaction name="actionHelpSampleCaptures"/>
     <addaction name="actionHelpReleaseNotes"/>
     <addaction name="separator"/>
-    <addaction name="actionHelpAbout"/>
-    <addaction name="separator"/>
     <addaction name="actionHelpCheckUpdates"/>
+    <addaction name="separator"/>
+    <addaction name="actionHelpAbout"/>
    </widget>
    <widget class="QMenu" name="menuGo">
     <property name="title">
@@ -338,7 +324,6 @@
     <addaction name="actionGoPreviousHistoryPacket"/>
     <addaction name="separator"/>
     <addaction name="actionGoAutoScroll"/>
-    <addaction name="actionAggregationView"/>
    </widget>
    <widget class="QMenu" name="menuView">
     <property name="title">
@@ -424,6 +409,7 @@
      <addaction name="actionViewInternalsSupportedProtocols"/>
      <addaction name="actionViewInternalsKeyboardShortcuts"/>
      <addaction name="actionViewInternalsThemeDebug"/>
+     <addaction name="actionViewInternalsThemeDesigner"/>
     </widget>
     <widget class="QMenu" name="menuAdditionalToolbars">
      <property name="title">
@@ -457,6 +443,10 @@
     <addaction name="actionViewColorizePacketList"/>
     <addaction name="actionViewColoringRules"/>
     <addaction name="menuColorizeConversation"/>
+    <addaction name="actionViewTaggingRules"/>
+    <addaction name="actionAggregationView"/>
+    <addaction name="actionViewPinSelectedRows"/>
+    <addaction name="actionViewUnpinAllRows"/>
     <addaction name="separator"/>
     <addaction name="actionViewResetLayout"/>
     <addaction name="actionViewResizeColumns"/>
@@ -866,9 +856,9 @@
    <addaction name="actionGoFirstPacket"/>
    <addaction name="actionGoLastPacket"/>
    <addaction name="actionGoAutoScroll"/>
-   <addaction name="actionAggregationView"/>
    <addaction name="separator"/>
    <addaction name="actionViewColorizePacketList"/>
+   <addaction name="actionAggregationView"/>
    <addaction name="separator"/>
    <addaction name="actionViewZoomIn"/>
    <addaction name="actionViewZoomOut"/>
@@ -1057,10 +1047,6 @@
    </property>
   </action>
   <action name="actionHelpWebsite">
-   <property name="icon">
-    <iconset resource="../../resources/stock_icons.qrc">
-     <normaloff>:/menu/help/wsicon16.png</normaloff>:/menu/help/wsicon16.png</iconset>
-   </property>
    <property name="text">
     <string>Website</string>
    </property>
@@ -1076,10 +1062,6 @@
    </property>
   </action>
   <action name="actionHelpWiki">
-   <property name="icon">
-    <iconset resource="../../resources/stock_icons.qrc">
-     <normaloff>:/menu/help/wsicon16.png</normaloff>:/menu/help/wsicon16.png</iconset>
-   </property>
    <property name="text">
     <string>Wiki</string>
    </property>
@@ -1100,16 +1082,9 @@
     <enum>QAction::MenuRole::AboutRole</enum>
    </property>
   </action>
-  <action name="actionHelpAsk">
-   <property name="icon">
-    <iconset resource="../../resources/stock_icons.qrc">
-     <normaloff>:/menu/help/wsicon-ask.png</normaloff>:/menu/help/wsicon-ask.png</iconset>
-   </property>
+  <action name="actionHelpDiscord">
    <property name="text">
-    <string>Ask (Q&amp;&amp;A)</string>
-   </property>
-   <property name="iconVisibleInMenu">
-    <bool>true</bool>
+    <string>Discord</string>
    </property>
   </action>
   <action name="actionGoNextPacket">
@@ -2369,6 +2344,22 @@
     <string notr="true">Ctrl+0</string>
    </property>
   </action>
+  <action name="actionViewPinSelectedRows">
+   <property name="text">
+    <string>Pin Selected Rows</string>
+   </property>
+   <property name="toolTip">
+    <string>Keep the selected packets at the top of the packet list, or unpin them if they are all pinned</string>
+   </property>
+  </action>
+  <action name="actionViewUnpinAllRows">
+   <property name="text">
+    <string>Unpin All Rows</string>
+   </property>
+   <property name="toolTip">
+    <string>Unpin all of the packets pinned to the top of the packet list</string>
+   </property>
+  </action>
   <action name="actionViewResetLayout">
    <property name="text">
     <string>Reset Layout</string>
@@ -2792,6 +2783,14 @@
     <string>Show the active theme, main window geometry, and live widget info</string>
    </property>
   </action>
+  <action name="actionViewInternalsThemeDesigner">
+   <property name="text">
+    <string>Theme D&amp;esigner…</string>
+   </property>
+   <property name="toolTip">
+    <string>Create, copy, edit, import and export personal themes</string>
+   </property>
+  </action>
   <action name="actionTelephonyGsmMapSummary">
    <property name="text">
     <string>MAP Summary</string>
@@ -2861,6 +2860,14 @@
     <string>Edit the packet list coloring rules.</string>
    </property>
   </action>
+  <action name="actionViewTaggingRules">
+   <property name="text">
+    <string>&amp;Tagging Rules…</string>
+   </property>
+   <property name="toolTip">
+    <string>Edit the packet tagging rules.</string>
+   </property>
+  </action>
   <action name="actionBluetoothATT_Server_Attributes">
    <property name="text">
     <string>Bluetooth ATT Server Attributes</string>
@@ -2908,7 +2915,7 @@
     <bool>true</bool>
    </property>
    <property name="text">
-    <string>Aggregation in Live Capture</string>
+    <string>Aggregate Packets</string>
    </property>
   </action>
   <action name="actionAnalyzeExpertInfo">
@@ -3236,6 +3243,14 @@
     <string>&amp;Full Screen</string>
    </property>
   </action>
+  <action name="actionViewAppearanceMode">
+   <property name="text">
+    <string>Appearance Mode</string>
+   </property>
+   <property name="toolTip">
+    <string>Switch between the System, Light and Dark appearance modes</string>
+   </property>
+  </action>
   <action name="actionToolsCredentials">
    <property name="text">
     <string>Credentials</string>
@@ -3320,9 +3335,7 @@
    <container>1</container>
   </customwidget>
  </customwidgets>
- <resources>
-  <include location="../../resources/stock_icons.qrc"/>
- </resources>
+ <resources/>
  <connections>
   <connection>
    <sender>actionFileQuit</sender>

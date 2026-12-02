@@ -16,6 +16,8 @@
 
 #include "config.h"
 #include <epan/packet.h>
+#include <epan/expert.h>
+#include <epan/proto_data.h>
 #include <epan/tfs.h>
 #include <wsutil/array.h>
 
@@ -185,7 +187,20 @@ static int hf_mqttsn_wireless_node_id;
 /* Initialize subtree pointers. */
 static int ett_mqttsn_hdr;
 static int ett_mqttsn_msg;
+
+static expert_field ei_mqttsn_nesting_too_deep;
+static expert_field ei_mqttsn_bad_msg_len;
+
+/* How deeply encapsulated messages may be nested. */
+#define MQTTSN_MAX_NESTING 16
 static int ett_mqttsn_flags;
+
+/* Length left in the message at offset, never negative (a negative length
+ * of -1 would mean "to the end of the tvb"). */
+static int mqttsn_remaining_len(int msg_end, int offset)
+{
+    return (msg_end > offset) ? (msg_end - offset) : 0;
+}
 
 /* Dissect a single MQTT-SN packet. */
 // NOLINTNEXTLINE(misc-no-recursion)
@@ -194,7 +209,7 @@ static void dissect_mqttsn_packet(tvbuff_t *tvb, packet_info *pinfo, proto_tree 
     /* Various variables. */
     int long_hdr_len = 0;
     uint8_t mqttsn_msg_type_id;
-    uint16_t mqttsn_msg_len;
+    int mqttsn_msg_len;
     int8_t mqttsn_topic_id_type = MQTTSN_TOPIC_NORMAL_ID;
 
     /* Get the message length. */
@@ -205,6 +220,13 @@ static void dissect_mqttsn_packet(tvbuff_t *tvb, packet_info *pinfo, proto_tree 
     {
         long_hdr_len = 1;
         mqttsn_msg_len = tvb_get_ntohs(tvb, offset + 1);
+    }
+
+    /* The length covers the length field(s) and the message type. */
+    if (mqttsn_msg_len < (long_hdr_len ? 4 : 2))
+    {
+        proto_tree_add_expert_remaining(tree, pinfo, &ei_mqttsn_bad_msg_len, tvb, offset);
+        return;
     }
 
     /* If this is an encapsulated message, we need to add the offset of the previous packet. */
@@ -366,7 +388,7 @@ static void dissect_mqttsn_packet(tvbuff_t *tvb, packet_info *pinfo, proto_tree 
                 /* Gateway Address is only present if message is sent by client. */
                 if (offset < mqttsn_msg_len)
                 {
-                    proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_gw_addr, tvb, offset, (mqttsn_msg_len - offset), ENC_ASCII);
+                    proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_gw_addr, tvb, offset, mqttsn_remaining_len(mqttsn_msg_len, offset), ENC_ASCII);
                 }
                 break;
 
@@ -377,7 +399,7 @@ static void dissect_mqttsn_packet(tvbuff_t *tvb, packet_info *pinfo, proto_tree 
                 offset += 1;
                 proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_keep_alive, tvb, offset, 2, ENC_BIG_ENDIAN);
                 offset += 2;
-                proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_client_id, tvb, offset, (mqttsn_msg_len - offset), ENC_ASCII);
+                proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_client_id, tvb, offset, mqttsn_remaining_len(mqttsn_msg_len, offset), ENC_ASCII);
                 break;
 
             /* Connection Acknowledgement */
@@ -396,14 +418,14 @@ static void dissect_mqttsn_packet(tvbuff_t *tvb, packet_info *pinfo, proto_tree 
             case MQTTSN_WILLTOPIC:
                 /* | 1:n - Will topic | */
                 if (mqttsn_msg_len > 2) {
-                    proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_will_topic, tvb, offset, (mqttsn_msg_len - offset), ENC_ASCII);
+                    proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_will_topic, tvb, offset, mqttsn_remaining_len(mqttsn_msg_len, offset), ENC_ASCII);
                 }
                 break;
 
             /* Will Message */
             case MQTTSN_WILLMSG:
                 /* | 1:n - Will message | */
-                proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_will_msg, tvb, offset, (mqttsn_msg_len - offset), ENC_ASCII);
+                proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_will_msg, tvb, offset, mqttsn_remaining_len(mqttsn_msg_len, offset), ENC_ASCII);
                 break;
 
             /* Register */
@@ -413,7 +435,7 @@ static void dissect_mqttsn_packet(tvbuff_t *tvb, packet_info *pinfo, proto_tree 
                 offset += 2;
                 proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_msg_id, tvb, offset, 2, ENC_BIG_ENDIAN);
                 offset += 2;
-                proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_topic, tvb, offset, (mqttsn_msg_len - offset), ENC_ASCII);
+                proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_topic, tvb, offset, mqttsn_remaining_len(mqttsn_msg_len, offset), ENC_ASCII);
                 break;
 
             /* Register Acknowledgement */
@@ -437,7 +459,7 @@ static void dissect_mqttsn_packet(tvbuff_t *tvb, packet_info *pinfo, proto_tree 
                 offset += 2;
                 proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_msg_id, tvb, offset, 2, ENC_BIG_ENDIAN);
                 offset += 2;
-                proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_pub_msg, tvb, offset, (mqttsn_msg_len - offset), ENC_ASCII);
+                proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_pub_msg, tvb, offset, mqttsn_remaining_len(mqttsn_msg_len, offset), ENC_ASCII);
                 break;
 
             /* Publish Acknowledgement */
@@ -469,7 +491,7 @@ static void dissect_mqttsn_packet(tvbuff_t *tvb, packet_info *pinfo, proto_tree 
                 } else if (mqttsn_topic_id_type == MQTTSN_TOPIC_SHORT_NAME) {
                     proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_topic, tvb, offset, 2, ENC_ASCII);
                 } else {
-                    proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_topic, tvb, offset, (mqttsn_msg_len - offset), ENC_ASCII);
+                    proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_topic, tvb, offset, mqttsn_remaining_len(mqttsn_msg_len, offset), ENC_ASCII);
                 }
                 break;
 
@@ -494,7 +516,7 @@ static void dissect_mqttsn_packet(tvbuff_t *tvb, packet_info *pinfo, proto_tree 
                 /* | 1:n - Client ID (optional) | */
                 if (offset < mqttsn_msg_len)
                 {
-                    proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_client_id, tvb, offset, (mqttsn_msg_len - offset), ENC_ASCII);
+                    proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_client_id, tvb, offset, mqttsn_remaining_len(mqttsn_msg_len, offset), ENC_ASCII);
                 }
                 break;
 
@@ -516,14 +538,14 @@ static void dissect_mqttsn_packet(tvbuff_t *tvb, packet_info *pinfo, proto_tree 
             case MQTTSN_WILLTOPICUPD:
                 /* | 1:n - Will topic | */
                 if (mqttsn_msg_len > 2) {
-                    proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_will_topic, tvb, offset, (mqttsn_msg_len - offset), ENC_ASCII);
+                    proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_will_topic, tvb, offset, mqttsn_remaining_len(mqttsn_msg_len, offset), ENC_ASCII);
                 }
                 break;
 
             /* Will Message Update */
             case MQTTSN_WILLMSGUPD:
                 /* | 1:n - Will message | */
-                proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_will_msg, tvb, offset, (mqttsn_msg_len - offset), ENC_ASCII);
+                proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_will_msg, tvb, offset, mqttsn_remaining_len(mqttsn_msg_len, offset), ENC_ASCII);
                 break;
 
             /* Will Topic Response + Will Message Response */
@@ -537,15 +559,23 @@ static void dissect_mqttsn_packet(tvbuff_t *tvb, packet_info *pinfo, proto_tree 
                 /* | 1 - Control information | 2:n - Wireless Node ID | n+1:m - MQTT-SN message | */
                 proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_control_info, tvb, offset, 1, ENC_BIG_ENDIAN);
                 offset += 1;
-                proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_wireless_node_id, tvb, offset, (mqttsn_msg_len - offset), ENC_BIG_ENDIAN);
-                offset += (mqttsn_msg_len - offset);
+                proto_tree_add_item(mqttsn_msg_tree, hf_mqttsn_wireless_node_id, tvb, offset, mqttsn_remaining_len(mqttsn_msg_len, offset), ENC_NA);
+                offset += mqttsn_remaining_len(mqttsn_msg_len, offset);
 
                 /* Dissect encapsulated message (if present). */
                 if (tvb_reported_length_remaining(tvb, offset) > 0)
                 {
+                    unsigned depth = p_get_proto_depth(pinfo, proto_mqttsn);
+
+                    if (depth >= MQTTSN_MAX_NESTING) {
+                        proto_tree_add_expert_remaining(mqttsn_msg_tree, pinfo, &ei_mqttsn_nesting_too_deep, tvb, offset);
+                        break;
+                    }
+                    p_set_proto_depth(pinfo, proto_mqttsn, depth + 1);
                     increment_dissection_depth(pinfo);
                     dissect_mqttsn_packet(tvb, pinfo, mqttsn_msg_tree, offset);
                     decrement_dissection_depth(pinfo);
+                    p_set_proto_depth(pinfo, proto_mqttsn, depth);
                 }
 
             /* Default Case */
@@ -727,7 +757,7 @@ void proto_register_mqttsn(void)
         },
         { &hf_mqttsn_wireless_node_id,
             { "Wireless Node ID", "mqttsn.wireless.node.id",
-                FT_UINT16, BASE_DEC, NULL, 0x0,
+                FT_BYTES, BASE_NONE, NULL, 0x0,
                 NULL, HFILL }
         }
     };
@@ -748,6 +778,13 @@ void proto_register_mqttsn(void)
     /* Register fields and subtrees. */
     proto_register_field_array(proto_mqttsn, hf_mqttsn, array_length(hf_mqttsn));
     proto_register_subtree_array(ett_mqttsn, array_length(ett_mqttsn));
+
+    static ei_register_info ei[] = {
+        { &ei_mqttsn_bad_msg_len, { "mqttsn.bad_msg_len", PI_MALFORMED, PI_ERROR, "Message length too short", EXPFILL }},
+        { &ei_mqttsn_nesting_too_deep, { "mqttsn.nesting_too_deep", PI_MALFORMED, PI_ERROR, "Encapsulated messages nested too deeply", EXPFILL }},
+    };
+    expert_module_t *expert_mqttsn = expert_register_protocol(proto_mqttsn);
+    expert_register_field_array(expert_mqttsn, ei, array_length(ei));
 }
 
 /* Dissector Handoff */

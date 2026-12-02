@@ -262,13 +262,13 @@ dissect_brdwlk(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _
                     p_add_proto_data(wmem_file_scope(), pinfo, proto_brdwlk, 0, &packet_count);
                 }
             }
+            packet_count = pkt_cnt;
+            first_pkt = false;
         }
 
         hidden_item = proto_tree_add_boolean(brdwlk_tree, hf_brdwlk_drop,
                 tvb, offset, 0, dropped_packets);
         proto_item_set_hidden(hidden_item);
-
-        packet_count = pkt_cnt;
 
         error=tvb_get_uint8(tvb, offset+2);
         dissect_brdwlk_err(brdwlk_tree, tvb, offset+2);
@@ -276,15 +276,15 @@ dissect_brdwlk(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _
         eof = tvb_get_uint8(tvb, offset+3);
         if (eof != FCM_DELIM_EOFN) {
             fc_data.sof_eof |= FC_DATA_EOF_LAST_FRAME;
-        }
-        else if (eof != FCM_DELIM_EOFT) {
-            fc_data.sof_eof |= FC_DATA_EOF_INVALID;
+            if (eof != FCM_DELIM_EOFT) {
+                fc_data.sof_eof |= FC_DATA_EOF_INVALID;
+            }
         }
 
         proto_tree_add_item(brdwlk_tree, hf_brdwlk_eof, tvb, offset+3,
                 1, ENC_BIG_ENDIAN);
 
-        if ((error & BRDWLK_HAS_PLEN) && tree) {
+        if ((error & BRDWLK_HAS_PLEN) && reported_len >= 4) {
             /* In newer Boardwalks, if this bit is set, the actual frame length
              * is also provided. This length is the size between SOF & EOF
              * including FC CRC, measured in words.

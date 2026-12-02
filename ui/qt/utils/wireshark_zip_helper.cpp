@@ -65,7 +65,7 @@
 #define _MZDOSDATE dosDate
 #endif
 
-bool WiresharkZipHelper::unzip(QString zipFile, QString directory, bool (*fileCheck)(QString, int), QString (*cleanName)(QString))
+bool WiresharkZipHelper::unzip(QString zipFile, QString directory, bool (*fileCheck)(QString, uint64_t), QString (*cleanName)(QString))
 {
     unzFile uf = Q_NULLPTR;
     QFileInfo fi(zipFile);
@@ -86,7 +86,14 @@ bool WiresharkZipHelper::unzip(QString zipFile, QString directory, bool (*fileCh
         return false;
 
     QMap<QString, QString> cleanPaths;
-    QString canonicalDir = QFileInfo(di.path()).canonicalFilePath();
+    QString canonicalDir = di.canonicalPath();
+    if (canonicalDir.isEmpty()) {
+        // Effectively re-checks !di.exists()
+        return false;
+    }
+    if (!canonicalDir.endsWith('/')) {
+        canonicalDir += '/';
+    }
 
     for (unsigned int cnt = 0; cnt < nmbr; cnt++)
     {
@@ -97,7 +104,7 @@ bool WiresharkZipHelper::unzip(QString zipFile, QString directory, bool (*fileCh
         if (err == UNZ_OK)
         {
             QString fileInZip(filename_inzip);
-            int fileSize = static_cast<int>(file_info.uncompressed_size);
+            uint64_t fileSize = file_info.uncompressed_size;
 
             /* Sanity check for the file */
             if (fileInZip.length() == 0 || (fileCheck && ! fileCheck(fileInZip, fileSize)) )
@@ -113,31 +120,53 @@ bool WiresharkZipHelper::unzip(QString zipFile, QString directory, bool (*fileCh
                 continue;
             }
 
-#ifndef _WIN32
-            /* Reject paths outside the extraction root, to prevent directory traversal attacks on Posix systems */
-            if (!QFileInfo(fileInZip).absoluteFilePath().startsWith(canonicalDir + "/")) {
-                continue;
-            }
-#endif
-
-            if (di.exists())
-            {
+            /* ZIP archives created by Wireshark *should* have paths relative
+             * to the profiles directory. This was not the case prior to 3.2.5
+             * (issue #16608) on Windows, probably due to directory separators
+             * or case-insensitivity or similar.
+             */
+            if (QDir::isAbsolutePath(fileInZip)) {
 #ifdef _WIN32
-                /* This is an additional fix for bug 16608, in which exports did contain the full path they
-                 * where exported from, leading to imports not possible if the path does not exist on that
-                 * machine */
-
-                if (fileInZip.contains(":/") || fileInZip.contains(":\\"))
-                {
-                    QFileInfo fileName(fileInZip);
-                    QFileInfo path(fileName.dir(), "");
-                    QString newFile = QStringLiteral("%1/%2").arg(path.baseName(), fileName.baseName());
-                    fileInZip = newFile;
+                /* We use the last directory as the profile name (there should
+                 * not be multiple levels) to workaround the issue and allow
+                 * importing the profile even if the higher level directory
+                 * structure doesn't match.
+                 * XXX - Remove this, since bad profile ZIP files haven't been
+                 * produced since 3.2.4? */
+                QFileInfo fileName(fileInZip);
+                if (fileName.fileName().isEmpty()) {
+                    // ZIP file entries that are just directories must end in
+                    // a directory separator. ("All slashes MUST be forward
+                    // slashes" according to APPNOTE.TXT but sometimes there
+                    // are broken archives.) Those have empty fileName(); skip.
+                    continue;
                 }
+                QString fileNameDir = fileName.dir().dirName();
+                // Note that QDir::dirName never includes a drive letter
+                // but is empty at a drive root. We should always have a
+                // profile name here in an archive created by Wireshark.
+                if (fileNameDir.isEmpty()) {
+                    continue;
+                }
+                fileInZip = QStringLiteral("%1/%2").arg(fileNameDir, fileName.fileName());
+#else
+                continue;
 #endif
-
-                QString fullPath = QStringLiteral("%1/%2").arg(di.path(), fileInZip);
-                QFileInfo fi(fullPath);
+            }
+            if (di.exists()) // XXX - Do we need to test this yet again?
+            {
+                // Reject paths outside the extraction root, to prevent directory
+                // traversal attacks. The full path shouldn't exist yet, so no
+                // using canonical* functions, and the absolute* functions don't
+                // guarantee removing "..", etc., so use QDir::cleanPath.
+                // Note we ensured canonicalDir ends with '/'.
+                QString fullPath = QDir::cleanPath(QStringLiteral("%1%2").arg(canonicalDir, fileInZip));
+                if (!fullPath.startsWith(canonicalDir)) {
+                    continue;
+                }
+                // A directory entry ends with a separator, and is an empty profile
+                bool isDir = fileInZip.endsWith("/");
+                QFileInfo fi(isDir ? fullPath + "/" : fullPath);
                 QString dirPath = fi.absolutePath();
 
                 /* clean up name from import. e.g. illegal characters in name */
@@ -147,7 +176,9 @@ bool WiresharkZipHelper::unzip(QString zipFile, QString directory, bool (*fileCh
                     {
                         QString tempPath = cleanName(dirPath);
                         int cnt = 1;
-                        while (QFile::exists(tempPath))
+                        // Only rename to avoid clashes with other cleaned names, as
+                        // parent directories may already exist for nested files
+                        while (tempPath != dirPath && QFile::exists(tempPath))
                         {
                             tempPath = QStringLiteral("%1%2").arg(cleanName(dirPath)).arg(cnt);
                             cnt++;
@@ -169,7 +200,7 @@ bool WiresharkZipHelper::unzip(QString zipFile, QString directory, bool (*fileCh
                 if (! tP.exists())
                     di.mkpath(fi.absolutePath());
 
-                if (fileInZip.contains("/"))
+                if (!isDir && fileInZip.contains("/"))
                 {
                     QString filePath = fi.absoluteFilePath();
                     QFile file(filePath);
@@ -282,9 +313,8 @@ void WiresharkZipHelper::addFileToZip(zipFile zf, QString filepath, QString file
     zipCloseFileInZip(zf);
 }
 
-bool WiresharkZipHelper::zip(QString fileName, QStringList files, QString relativeTo)
+bool WiresharkZipHelper::zip(QString fileName, const QList<QPair<QString, QString>> &files)
 {
-
     QFileInfo fi(fileName);
     if (fi.exists())
         QFile::remove(fileName);
@@ -293,18 +323,17 @@ bool WiresharkZipHelper::zip(QString fileName, QStringList files, QString relati
     if (zf == Q_NULLPTR)
         return false;
 
-    for (int cnt = 0; cnt < files.count(); cnt++)
+    for (const auto &file : files)
     {
-        QFileInfo sf(files.at(cnt));
-        QString fileInZip = sf.absoluteFilePath();
-        QFileInfo relat(relativeTo);
-        fileInZip.replace(relat.absoluteFilePath(), "");
-        /* Windows cannot open zip files, if the filenames starts with a separator */
+        QFileInfo sf(file.first);
+        QString fileInZip = file.second;
+        /* Windows cannot open zip files if the filenames starts with a separator */
         while (fileInZip.length() > 0 && fileInZip.startsWith("/"))
             fileInZip = fileInZip.right(fileInZip.length() - 1);
+        if (sf.isDir())
+            fileInZip += "/";
 
         WiresharkZipHelper::addFileToZip(zf, sf.absoluteFilePath(), fileInZip);
-
     }
 
     if (zipClose(zf, Q_NULLPTR))

@@ -28,6 +28,7 @@
 #include <ui/qt/models/sparkline_delegate.h>
 
 #include <ui/qt/utils/color_utils.h>
+#include <ui/qt/utils/font_manager.h>
 
 
 #include "extcap.h"
@@ -54,6 +55,8 @@
 #include <QEvent>
 #include <QHeaderView>
 #include <QResizeEvent>
+#include <QStyle>
+#include <QStyledItemDelegate>
 
 #include <epan/prefs.h>
 #include <epan/wmem_scopes.h>
@@ -62,6 +65,28 @@
 #define BTN_IFTYPE_PROPERTY "ifType"
 
 static constexpr const char *no_capture_link = "#no_capture";
+
+namespace {
+
+// The hover style sheet paints a hovered row the same whether selected or
+// not, so draw the extcap icon as on a row that is not selected.
+class ExtcapIconDelegate : public QStyledItemDelegate
+{
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+
+protected:
+    void initStyleOption(QStyleOptionViewItem *option, const QModelIndex &index) const override
+    {
+        QStyledItemDelegate::initStyleOption(option, index);
+#if !defined(Q_OS_WIN)
+        if (option->state & QStyle::State_MouseOver)
+            option->state &= ~QStyle::State_Selected;
+#endif
+    }
+};
+
+} // namespace
 
 InterfaceFrame::InterfaceFrame(QWidget * parent)
 : QFrame(parent),
@@ -83,7 +108,7 @@ InterfaceFrame::InterfaceFrame(QWidget * parent)
 
     ui->warningLabel->hide();
 
-#ifdef Q_OS_MAC
+#ifdef Q_OS_MACOS
     ui->interfaceTree->setAttribute(Qt::WA_MacShowFocusRect, false);
 #endif
 
@@ -110,6 +135,17 @@ InterfaceFrame::InterfaceFrame(QWidget * parent)
     proxy_model_.setSortByActivity(true);
     proxy_model_.setSourceModel(&source_model_);
 
+    connect(&source_model_, &QAbstractItemModel::modelReset, this, [this]() {
+        // InterfaceListManager signals interfaceListChanged when these prefs
+        // change, so we don't need to watch preferencesChanged separately.
+        info_model_.clearInfos();
+        if (prefs.capture_no_extcap)
+            info_model_.appendInfo(tr("External capture interfaces disabled."));
+        resetInterfaceTreeDisplay();
+        // Ensure that device selection is consistent with the displayed selection.
+        updateSelectedInterfaces();
+    });
+
     info_model_.setSourceModel(&proxy_model_);
     info_model_.setColumn(static_cast<int>(columns.indexOf(IFTREE_COL_STATS)));
 
@@ -127,33 +163,39 @@ InterfaceFrame::InterfaceFrame(QWidget * parent)
     ui->interfaceTree->header()->setStretchLastSection(true);
 
     ui->interfaceTree->setItemDelegateForColumn(proxy_model_.mapSourceToColumn(IFTREE_COL_STATS), new SparkLineDelegate(this));
+    ui->interfaceTree->setItemDelegateForColumn(proxy_model_.mapSourceToColumn(IFTREE_COL_EXTCAP), new ExtcapIconDelegate(this));
 
     ui->interfaceTree->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(ui->interfaceTree, &QTreeView::customContextMenuRequested, this, &InterfaceFrame::showContextMenu);
 
-    connect(mainApp, &MainApplication::appInitialized, this, &InterfaceFrame::interfaceListChanged);
+    // This is a temporary hack to ensure that the warning message is displayed
+    // if the interface list is never loaded at the beginning. Note the weird
+    // timing - WiresharkMainWindow::openCaptureFile calls showRunOnFile() when
+    // opening a capture file, and that has to happen after this in order for
+    // the warning message to be correct for that case. It might make more
+    // sense for main.cpp to explicitly set the appropriate warning and display
+    // it when not loading the interfaces synchronously.
+    connect(mainApp, &MainApplication::appInitialized, this, &InterfaceFrame::resetInterfaceTreeDisplay);
 
-    // Interface-list change notifications come from the window's
-    // InterfaceListManager. It may not exist yet when the welcome frame is
-    // built; whenInitialized() connects now if the app is up, or defers to
-    // appInitialized otherwise.
-    mainApp->whenInitialized(this, [this]() { connectInterfaceListManager(); });
+    connect(mainApp, &MainApplication::interfaceListChanged, this, &InterfaceFrame::interfaceListChanged);
 
     connect(ui->interfaceTree->selectionModel(), &QItemSelectionModel::selectionChanged,
             this, &InterfaceFrame::interfaceTreeSelectionChanged);
+
+    // The extcap-config decoration is a ContrastAdaptIcon; as the consuming view
+    // the tree scales its icons with the application zoom level.
+    auto applyIconSize = [this]() {
+        // The style's icon metric already follows the zoom.
+        const int s = style()->pixelMetric(QStyle::PM_SmallIconSize);
+        ui->interfaceTree->setIconSize(QSize(s, s));
+    };
+    applyIconSize();
+    connect(FontManager::instance(), &FontManager::zoomChanged, this, applyIconSize);
 }
 
 InterfaceFrame::~InterfaceFrame()
 {
     delete ui;
-}
-
-void InterfaceFrame::connectInterfaceListManager()
-{
-    MainWindow *mainWindow = mainApp->mainWindow();
-    if (mainWindow && mainWindow->interfaceListManager())
-        connect(mainWindow->interfaceListManager(), &InterfaceListManager::interfaceListChanged,
-                this, &InterfaceFrame::interfaceListChanged, Qt::UniqueConnection);
 }
 
 void InterfaceFrame::saveHiddenInterfaces()
@@ -266,14 +308,6 @@ void InterfaceFrame::triggeredIfTypeButton()
 
 void InterfaceFrame::interfaceListChanged()
 {
-    info_model_.clearInfos();
-    if (prefs.capture_no_extcap)
-        info_model_.appendInfo(tr("External capture interfaces disabled."));
-
-    resetInterfaceTreeDisplay();
-    // Ensure that device selection is consistent with the displayed selection.
-    updateSelectedInterfaces();
-
 #ifdef HAVE_LIBPCAP
     // Read live sparkline/activity data from the window's InterfaceStatistics
     // (owned by its InterfaceListManager) and ensure sampling is running. Both
@@ -292,6 +326,11 @@ void InterfaceFrame::toggleHiddenInterfaces()
     source_model_.interfaceListChanged();
     proxy_model_.toggleFilterHidden();
 
+    // Let subscribers such as InterfaceToolbar re-read the interface list.
+    MainWindow *mainWindow = mainApp->mainWindow();
+    if (mainWindow && mainWindow->interfaceListManager())
+        mainWindow->interfaceListManager()->notifyListChanged();
+
     emit typeSelectionChanged();
 }
 
@@ -308,6 +347,7 @@ void InterfaceFrame::resetInterfaceTreeDisplay()
     ui->warningLabel->hide();
     ui->warningLabel->clear();
 
+    // Same as capture_preferences_frame.cpp
     ui->warningLabel->setStyleSheet(QStringLiteral(
                 "QLabel {"
                 "  border-radius: 0.5em;"
@@ -353,7 +393,7 @@ void InterfaceFrame::resetInterfaceTreeDisplay()
 
     if (!haveLocalCapturePermissions())
     {
-#ifdef Q_OS_MAC
+#ifdef Q_OS_MACOS
         //
         // NOTE: if you change this text, you must also change the
         // definition of PLATFORM_PERMISSIONS_SUGGESTION that is
@@ -462,7 +502,7 @@ void InterfaceFrame::resizeEvent(QResizeEvent *evt)
 // XXX Should this be in capture/capture-pcap-util.[ch]?
 bool InterfaceFrame::haveLocalCapturePermissions() const
 {
-#ifdef Q_OS_MAC
+#ifdef Q_OS_MACOS
     if (application_flavor_is_wireshark()) {
         QFileInfo bpf0_fi = QFileInfo("/dev/bpf0");
         return bpf0_fi.isReadable() && bpf0_fi.isWritable();

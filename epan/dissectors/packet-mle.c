@@ -164,6 +164,7 @@ static int hf_mle_tlv_link_forward_series_flags;
 
 static int ett_mle;
 static int ett_mle_tlv;
+static int ett_mle_sub_tlv;
 static int ett_mle_neighbor;
 static int ett_mle_router;
 static int ett_mle_addr_reg;
@@ -172,6 +173,20 @@ static int ett_mle_thread_nwd;
 static int ett_mle_auxiliary_security;
 static int ett_mle_aux_sec_control;
 static int ett_mle_aux_sec_key_id;
+
+static int hf_mle_aux_security_header;
+static int hf_mle_aux_sec_security_control;
+static int hf_mle_aux_sec_security_level;
+static int hf_mle_aux_sec_key_id_mode;
+static int hf_mle_aux_sec_frame_counter_suppression;
+static int hf_mle_aux_sec_asn_in_nonce;
+static int hf_mle_aux_sec_reserved;
+static int hf_mle_aux_sec_frame_counter;
+static int hf_mle_aux_sec_key_source;
+static int hf_mle_aux_sec_key_source_bytes;
+static int hf_mle_aux_sec_key_index;
+
+static ieee802154_aux_sec_hf_t mle_aux_sec_hf;
 
 static expert_field ei_mle_cbc_mac_failed;
 static expert_field ei_mle_packet_too_small;
@@ -597,18 +612,26 @@ dissect_mle_decrypt(tvbuff_t * tvb,
         unsigned char           dec_mic[16];
         unsigned                l_m = captured_len;
         unsigned                l_a;
-        uint8_t                 d_a[256];
+        uint8_t                *d_a;
 
-        DISSECTOR_ASSERT(pinfo->src.len == 16);
-        DISSECTOR_ASSERT(pinfo->dst.len == 16);
-        memcpy(d_a, pinfo->src.data, pinfo->src.len);
-        memcpy(d_a+16, pinfo->dst.data, pinfo->dst.len);
+        /* The authenticated addresses are the IPv6 source and destination. */
+        if (pinfo->src.type != AT_IPv6 || pinfo->dst.type != AT_IPv6 ||
+            pinfo->src.len != 16 || pinfo->dst.len != 16) {
+            *decrypt_info->status = DECRYPT_PACKET_MIC_CHECK_FAILED;
+            *decrypt_info->rx_mic_length = M;
+            return ptext_tvb;
+        }
+        d_a = (uint8_t *)wmem_alloc(pinfo->pool, 32 + (size_t)decrypt_info->aux_length + l_m);
+        memcpy(d_a, pinfo->src.data, 16);
+        memcpy(d_a+16, pinfo->dst.data, 16);
 
         tvb_memcpy(tvb, d_a+32, decrypt_info->aux_offset, decrypt_info->aux_length);
         l_a = 32 + decrypt_info->aux_length;
 
         /* Adjust the lengths of the plantext and additional data if unencrypted. */
         if (!IEEE802154_IS_ENCRYPTED(packet->security_level)) {
+            /* The payload is part of the additional authenticated data. */
+            tvb_memcpy(tvb, d_a + l_a, offset, l_m);
             l_a += l_m;
             l_m = 0;
         }
@@ -700,7 +723,11 @@ dissect_mle(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
         /* For now, MLE only supported with IEEE802.15.4 as an underlying layer */
         return 0;
     }
-    original_packet = (ieee802154_packet *)ieee_hints->packet;
+    /* The packet is kept in per-packet data; it does not exist before the 802.15.4 header is dissected in this pass */
+    original_packet = (ieee802154_packet *)p_get_proto_data(pinfo->pool, pinfo, proto_ieee802154, 1);
+    if (original_packet == NULL) {
+        return 0;
+    }
 
     packet = wmem_new0(pinfo->pool, ieee802154_packet);
 
@@ -731,7 +758,7 @@ dissect_mle(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 
     /* Security material present if security suite = 0 */
     if (security_suite == 0) {
-        dissect_ieee802154_aux_sec_header_and_key(tvb, pinfo, mle_tree, packet, &offset);
+        dissect_ieee802154_aux_sec_header_and_key_with_hf(tvb, pinfo, mle_tree, packet, &offset, &mle_aux_sec_hf);
         aux_length = offset-aux_header_offset;
     } else {
         packet->security_level = SECURITY_LEVEL_NONE;
@@ -756,7 +783,7 @@ dissect_mle(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 
         /* MIC */
         if (rx_mic_len) {
-            mic_item = proto_tree_add_bytes(header_tree, hf_mle_mic, tvb, 0, rx_mic_len, rx_mic);
+            mic_item = proto_tree_add_bytes(mle_tree, hf_mle_mic, tvb, 0, rx_mic_len, rx_mic);
             proto_item_set_generated(mic_item);
         }
     } else {
@@ -818,9 +845,8 @@ dissect_mle(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
     offset = 0;
 
     /* MLE Command */
-    proto_tree_add_item(mle_tree, hf_mle_command, payload_tvb, offset, 1, ENC_BIG_ENDIAN);
+    proto_tree_add_item_ret_uint8(mle_tree, hf_mle_command, payload_tvb, offset, 1, ENC_BIG_ENDIAN, &cmd);
 
-    cmd = tvb_get_uint8(payload_tvb, offset);
     col_add_str(pinfo->cinfo, COL_INFO, val_to_str(pinfo->pool, cmd, mle_command_vals, "Unknown (%x)"));
 
     offset++;
@@ -876,7 +902,9 @@ dissect_mle(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
                         }
                         if ((original_packet->src_addr_mode == IEEE802154_FCF_ADDR_EXT) && haveShortTLV) {
                             /* Source TLV: use this to update src/long mapping */
-                            ieee802154_addr_update(&ieee802154_map, shortAddr, original_packet->src_pan, original_packet->src64, pinfo->current_proto, pinfo->fd->num);
+                            if (!PINFO_FD_VISITED(pinfo)) {
+                                ieee802154_addr_update(&ieee802154_map, shortAddr, original_packet->src_pan, original_packet->src64, pinfo->current_proto, pinfo->fd->num);
+                            }
                         }
                     }
                     proto_item_append_text(ti, ")");
@@ -955,6 +983,12 @@ dissect_mle(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
                 break;
 
             case MLE_TLV_LINK_QUALITY:
+                if (tlv_len == 0) {
+                    /* Needs at least the flags byte */
+                    proto_item_append_text(ti, ")");
+                    expert_add_info(pinfo, proto_root, &ei_mle_tlv_length_failed);
+                    break;
+                }
                 {
                     unsigned numNeighbors;
                     uint8_t size = tvb_get_uint8(payload_tvb, offset) & LQI_FLAGS_SIZE;
@@ -965,7 +999,10 @@ dissect_mle(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 
                     if ((tlv_len - 1) % (size + 3)) {
                         expert_add_info(pinfo, proto_root, &ei_mle_len_size_mismatch);
-                        proto_tree_add_item(tlv_tree, hf_mle_tlv_unknown, payload_tvb, offset, tlv_len, ENC_NA);
+                        if (tlv_len > 1) {
+                            proto_tree_add_item(tlv_tree, hf_mle_tlv_unknown, payload_tvb, offset, tlv_len - 1, ENC_NA);
+                            offset += tlv_len - 1;
+                        }
                         numNeighbors = 0;
                     } else {
                         numNeighbors = (tlv_len - 1) / (size + 3);
@@ -1005,6 +1042,14 @@ dissect_mle(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
                 break;
 
             case MLE_TLV_NETWORK_PARAMETER:
+                if (tlv_len < 5) {
+                    /* Needs the parameter ID and the 4 byte delay */
+                    proto_item_append_text(ti, ")");
+                    expert_add_info(pinfo, proto_root, &ei_mle_tlv_length_failed);
+                    proto_tree_add_item(tlv_tree, hf_mle_tlv_unknown, payload_tvb, offset, tlv_len, ENC_NA);
+                    offset += tlv_len;
+                    break;
+                }
                 {
                     uint8_t param_id = tvb_get_uint8(payload_tvb, offset);
 
@@ -1029,18 +1074,30 @@ dissect_mle(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
                         offset++;
                         break;
                     case NETWORK_PARAM_ID_BCN_PAYLOAD:
-                        proto_tree_add_item(tlv_tree, hf_mle_tlv_network_bcn_payload, payload_tvb, offset, tlv_len-5, ENC_NA);
-                        offset += tlv_len-5;
+                        if (tlv_len > 5) {
+                            proto_tree_add_item(tlv_tree, hf_mle_tlv_network_bcn_payload, payload_tvb, offset, tlv_len-5, ENC_NA);
+                            offset += tlv_len-5;
+                        }
                         break;
                     default:
-                        proto_tree_add_item(tlv_tree, hf_mle_tlv_network_unknown, payload_tvb, offset, tlv_len-5, ENC_NA);
-                        offset += tlv_len-5;
+                        if (tlv_len > 5) {
+                            proto_tree_add_item(tlv_tree, hf_mle_tlv_network_unknown, payload_tvb, offset, tlv_len-5, ENC_NA);
+                            offset += tlv_len-5;
+                        }
                         break;
                     }
                 }
                 break;
 
             case MLE_TLV_ROUTE64:
+                if (tlv_len < 9) {
+                    /* Needs the ID sequence number and the 8 byte ID mask */
+                    proto_item_append_text(ti, ")");
+                    expert_add_info(pinfo, proto_root, &ei_mle_tlv_length_failed);
+                    proto_tree_add_item(tlv_tree, hf_mle_tlv_unknown, payload_tvb, offset, tlv_len, ENC_NA);
+                    offset += tlv_len;
+                    break;
+                }
                 {
                     proto_tree *rtr_tree;
                     unsigned i, j;
@@ -1081,7 +1138,7 @@ dissect_mle(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
                     if (count != (tlv_len - 9))
                     {
                         expert_add_info(pinfo, proto_root, &ei_mle_tlv_length_failed);
-                        proto_tree_add_item(tlv_tree, hf_mle_tlv_unknown, payload_tvb, offset, tlv_len, ENC_NA);
+                        proto_tree_add_item(tlv_tree, hf_mle_tlv_unknown, payload_tvb, offset, tlv_len - 9, ENC_NA);
                         offset += (tlv_len - 9);
                     } else {
                         /* Add subtrees */
@@ -1131,7 +1188,9 @@ dissect_mle(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
                     proto_tree_add_item(tlv_tree, hf_mle_tlv_addr16, payload_tvb, offset, 2, ENC_NA);
                     if (original_packet->dst_addr_mode == IEEE802154_FCF_ADDR_EXT) {
                         /* Allocated Address16 TLV: use this to update dst/long mapping */
-                        ieee802154_addr_update(&ieee802154_map, addr16, original_packet->dst_pan, original_packet->dst64, pinfo->current_proto, pinfo->fd->num);
+                        if (!PINFO_FD_VISITED(pinfo)) {
+                            ieee802154_addr_update(&ieee802154_map, addr16, original_packet->dst_pan, original_packet->dst64, pinfo->current_proto, pinfo->fd->num);
+                        }
                     }
                 }
                 proto_item_append_text(ti, ")");
@@ -1446,6 +1505,7 @@ dissect_mle(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
                   /* TLV Length must be 2 */
                   expert_add_info(pinfo, proto_root, &ei_mle_tlv_length_failed);
                   proto_tree_add_item(tlv_tree, hf_mle_tlv_unknown, payload_tvb, offset, tlv_len, ENC_NA);
+                  offset += tlv_len;
               } else {
                   proto_tree_add_item(tlv_tree, hf_mle_tlv_csl_clock_accuracy, payload_tvb, offset, 1, ENC_BIG_ENDIAN);
                   offset++;
@@ -1461,10 +1521,11 @@ dissect_mle(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
                 proto_item *sub_item;
                 proto_tree *sub_tree;
                 uint8_t metrics_tlv;
-                while (tvb_offset_exists(payload_tvb, offset)) {
+                unsigned tlv_end = offset + tlv_len;
+                while (offset < tlv_end && tvb_offset_exists(payload_tvb, offset)) {
                     uint8_t sub_tlv = tvb_get_uint8(payload_tvb, offset);
 
-                    sub_tree = proto_tree_add_subtree(tlv_tree, payload_tvb, offset, -1, 1, &sub_item, "Sub TLV");
+                    sub_tree = proto_tree_add_subtree(tlv_tree, payload_tvb, offset, -1, ett_mle_sub_tlv, &sub_item, "Sub TLV");
                     sub_item = proto_tree_add_item(sub_tree, hf_mle_tlv_link_sub_tlv, payload_tvb, offset, 1, ENC_BIG_ENDIAN);
                     offset++;
                     /* Length */
@@ -1522,7 +1583,11 @@ dissect_mle(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
                         offset++;
                         break;
                     case ENHANCED_ACK_LINK_METRICS_CONFIGURATION_SUB_TLV:
-                        if(length_sub_tlv == 1)
+                        if(length_sub_tlv == 0)
+                        {
+                           /* Nothing to decode */
+                        }
+                        else if(length_sub_tlv == 1)
                         {
                            sub_item = proto_tree_add_item(sub_tree, hf_mle_tlv_link_enh_ack_flags, payload_tvb, offset, 1, ENC_NA);
                         }
@@ -1533,6 +1598,9 @@ dissect_mle(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
                         }
                         offset+= length_sub_tlv;
                         break;
+                    default:
+                        offset += length_sub_tlv;
+                        break;
                     }
                 }
             }
@@ -1540,8 +1608,12 @@ dissect_mle(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
             case MLE_TLV_LINK_PROBE:
             {
                 proto_item_append_text(ti, ")");
-                proto_tree_add_item(tlv_tree, hf_mle_tlv_link_status, payload_tvb, offset, 1, ENC_BIG_ENDIAN);
-                offset++;
+                if (tlv_len < 1) {
+                    expert_add_info(pinfo, proto_root, &ei_mle_tlv_length_failed);
+                } else {
+                    proto_tree_add_item(tlv_tree, hf_mle_tlv_link_status, payload_tvb, offset, 1, ENC_BIG_ENDIAN);
+                    offset += tlv_len;
+                }
             }
             break;
             case MLE_TLV_SUPERVISION_INTERVAL:
@@ -2401,6 +2473,53 @@ proto_register_mle(void)
         "Thread Query ID",
         HFILL
       }
+    },
+    { &hf_mle_aux_security_header,
+      { "Auxiliary Security Header", "mle.aux_sec.hdr", FT_NONE, BASE_NONE, NULL,
+        0x0, "The Auxiliary Security Header of the message", HFILL }
+    },
+    { &hf_mle_aux_sec_security_level,
+      { "Security Level", "mle.aux_sec.sec_level", FT_UINT8, BASE_HEX, VALS(ieee802154_sec_level_names),
+        IEEE802154_AUX_SEC_LEVEL_MASK, "The Security Level of the message", HFILL }
+    },
+    { &hf_mle_aux_sec_security_control,
+      { "Security Control Field", "mle.aux_sec.security_control_field", FT_UINT8, BASE_HEX, NULL,
+        0x0, NULL, HFILL }
+    },
+    { &hf_mle_aux_sec_key_id_mode,
+      { "Key Identifier Mode", "mle.aux_sec.key_id_mode", FT_UINT8, BASE_HEX, VALS(ieee802154_key_id_mode_names),
+        IEEE802154_AUX_KEY_ID_MODE_MASK,
+        "The scheme to use by the recipient to lookup the key in its key table", HFILL }
+    },
+    { &hf_mle_aux_sec_frame_counter_suppression,
+      { "Frame Counter Suppression", "mle.aux_sec.frame_counter_suppression", FT_BOOLEAN, 8, NULL,
+        IEEE802154_AUX_FRAME_COUNTER_SUPPRESSION_MASK,
+        "Whether the frame counter is omitted from the Auxiliary Security Header", HFILL }
+    },
+    { &hf_mle_aux_sec_asn_in_nonce,
+      { "ASN in Nonce", "mle.aux_sec.asn_in_nonce", FT_BOOLEAN, 8, NULL,
+        IEEE802154_AUX_ASN_IN_NONCE_MASK,
+        "Whether the ASN is used to generate the nonce instead of the frame counter", HFILL }
+    },
+    { &hf_mle_aux_sec_reserved,
+      { "Reserved", "mle.aux_sec.reserved", FT_UINT8, BASE_HEX, NULL, IEEE802154_AUX_CTRL_RESERVED_MASK,
+        NULL, HFILL }
+    },
+    { &hf_mle_aux_sec_frame_counter,
+      { "Frame Counter", "mle.aux_sec.frame_counter", FT_UINT32, BASE_DEC, NULL, 0x0,
+        "Frame counter of the originator of the protected message", HFILL }
+    },
+    { &hf_mle_aux_sec_key_source,
+      { "Key Source", "mle.aux_sec.key_source", FT_UINT64, BASE_HEX, NULL, 0x0,
+        "Key Source for processing of the protected message", HFILL }
+    },
+    { &hf_mle_aux_sec_key_source_bytes,
+      { "Key Source", "mle.aux_sec.key_source.bytes", FT_BYTES, BASE_NONE, NULL, 0x0,
+        "Key Source for processing of the protected message", HFILL }
+    },
+    { &hf_mle_aux_sec_key_index,
+      { "Key Index", "mle.aux_sec.key_index", FT_UINT8, BASE_HEX, NULL, 0x0,
+        "Key Index for processing of the protected message", HFILL }
     }
 
   };
@@ -2411,6 +2530,7 @@ proto_register_mle(void)
     &ett_mle_aux_sec_control,
     &ett_mle_aux_sec_key_id,
     &ett_mle_tlv,
+    &ett_mle_sub_tlv,
     &ett_mle_neighbor,
     &ett_mle_router,
     &ett_mle_addr_reg,
@@ -2436,6 +2556,21 @@ proto_register_mle(void)
   proto_register_subtree_array(ett, array_length(ett));
   expert_mle = expert_register_protocol(proto_mle);
   expert_register_field_array(expert_mle, ei, array_length(ei));
+
+  mle_aux_sec_hf.hf_aux_security_header = hf_mle_aux_security_header;
+  mle_aux_sec_hf.hf_aux_sec_security_control = hf_mle_aux_sec_security_control;
+  mle_aux_sec_hf.hf_aux_sec_security_level = hf_mle_aux_sec_security_level;
+  mle_aux_sec_hf.hf_aux_sec_key_id_mode = hf_mle_aux_sec_key_id_mode;
+  mle_aux_sec_hf.hf_aux_sec_frame_counter_suppression = hf_mle_aux_sec_frame_counter_suppression;
+  mle_aux_sec_hf.hf_aux_sec_asn_in_nonce = hf_mle_aux_sec_asn_in_nonce;
+  mle_aux_sec_hf.hf_aux_sec_reserved = hf_mle_aux_sec_reserved;
+  mle_aux_sec_hf.hf_aux_sec_frame_counter = hf_mle_aux_sec_frame_counter;
+  mle_aux_sec_hf.hf_aux_sec_key_source = hf_mle_aux_sec_key_source;
+  mle_aux_sec_hf.hf_aux_sec_key_source_bytes = hf_mle_aux_sec_key_source_bytes;
+  mle_aux_sec_hf.hf_aux_sec_key_index = hf_mle_aux_sec_key_index;
+  mle_aux_sec_hf.ett_auxiliary_security = ett_mle_auxiliary_security;
+  mle_aux_sec_hf.ett_aux_sec_control = ett_mle_aux_sec_control;
+  mle_aux_sec_hf.ett_aux_sec_key_id = ett_mle_aux_sec_key_id;
 
   mle_handle = register_dissector("mle", dissect_mle, proto_mle);
 

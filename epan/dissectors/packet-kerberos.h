@@ -1,7 +1,7 @@
 /* Do not modify this file. Changes will be overwritten.                      */
 /* Generated automatically by the ASN.1 to Wireshark dissector compiler       */
 /* packet-kerberos.h                                                          */
-/* asn2wrs.py -b -q -L -p kerberos -c ./kerberos.cnf -s ./packet-kerberos-template -D . -O ../.. KerberosV5Spec2.asn k5.asn RFC3244.asn RFC6113.asn SPAKE.asn */
+/* asn2wrs.py -b -q -L -p kerberos -c ./kerberos.cnf -s ./packet-kerberos-template -D . -O ../.. KerberosV5Spec2.asn k5.asn RFC3244.asn RFC6113.asn RFC8636.asn SPAKE.asn */
 
 /* packet-kerberos.h
  * Routines for kerberos packet dissection
@@ -132,6 +132,10 @@ extern bool krb_decrypt;
 
 WS_DLL_PUBLIC
 void read_keytab_file_from_preferences(void);
+
+/* True when the decrypt preference is on, or a pcapng Kerberos key log was loaded. */
+WS_DLL_PUBLIC
+bool kerberos_decrypt_requested(void);
 
 #endif /* HAVE_KERBEROS */
 

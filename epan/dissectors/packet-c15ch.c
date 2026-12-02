@@ -12,6 +12,7 @@
 #include "config.h"
 
 #include <epan/packet.h>
+#include <epan/expert.h>
 #include <epan/etypes.h>
 #include <epan/strutil.h>
 #include <epan/wmem_scopes.h>
@@ -77,6 +78,8 @@ static int hf_c15ch_hbeat_interface;
 
 /* C15 base Protocol */
 static int proto_c15ch;
+
+static expert_field ei_c15ch_too_many_digits;
 
 /* Dissector Table */
 static dissector_table_t c15ch_dissector_table;
@@ -4038,6 +4041,9 @@ static void add_digits_string(int hf, tvbuff_t *tvb, packet_info* pinfo, proto_t
     const char ZERO_C = '0';
     if (max_num_digits < num_digits)
     {
+        proto_tree_add_expert_format(tree, pinfo, &ei_c15ch_too_many_digits,
+                    tvb, tvb_offset_exists(tvb, first_offset) ? first_offset : 0, 0,
+                    "Digit count %u is more than the maximum of %u", num_digits, max_num_digits);
         return;
     }
 
@@ -4080,7 +4086,7 @@ static void add_digits_string(int hf, tvbuff_t *tvb, packet_info* pinfo, proto_t
     /* we are consuming all data from (first_offset - offset_from_start_to_consume) to (first_offset + max_num_digits) */
 
     proto_tree_add_string(tree, hf,
-                tvb, first_offset - offset_from_digits_to_consume, max_num_digits + 1, ch_buff);
+                tvb, first_offset - offset_from_digits_to_consume, max_num_digits + offset_from_digits_to_consume, ch_buff);
 }
 
 
@@ -4611,7 +4617,7 @@ static int dissect_c15ch_echo_cancel(tvbuff_t *tvb, packet_info *pinfo, proto_tr
         loop_val = tvb_get_ntohl( tvb, 23 );
         slot_val = tvb_get_ntohl( tvb, 27 );
         loc_string = wmem_strdup_printf(pinfo->pool, "%d  %d  %d  %d", pm_val, pc_val, loop_val, slot_val );
-        ti = proto_tree_add_string(c15ch_echo_cancel_tree, hf_c15ch_echo_cancel_location, tvb, 15, (27 + 4 - 15) + 1, loc_string);
+        ti = proto_tree_add_string(c15ch_echo_cancel_tree, hf_c15ch_echo_cancel_location, tvb, 15, 27 + 4 - 15, loc_string);
         loc_tree = proto_item_add_subtree (ti, ett_c15ch_second_level_sub4);
 
         proto_tree_add_item(loc_tree, hf_c15ch_echo_cancel_pm, tvb, 15, 4, ENC_BIG_ENDIAN);
@@ -5423,7 +5429,7 @@ static int dissect_c15ch_q931(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tre
 
         proto_tree_add_item(c15ch_q931_tree, hf_c15ch_q931_msglength,
                             tvb, 9, 4, ENC_BIG_ENDIAN);
-        if (q931_msg_len && bytes_to_skip)
+        if (bytes_to_skip && q931_msg_len > bytes_to_skip)
         {
             next_tvb = tvb_new_subset_length(tvb, 13 + bytes_to_skip, q931_msg_len - bytes_to_skip);
             call_dissector(general_q931_handle, next_tvb, pinfo, tree);
@@ -12871,12 +12877,22 @@ void proto_register_c15ch(void)
         &ett_c15ch_third_level_out_gwe_sub1,
         &ett_c15ch_third_level_out_gwe_sub2
     };
+
+    static ei_register_info ei[] = {
+        { &ei_c15ch_too_many_digits,
+            { "c15.too_many_digits", PI_MALFORMED, PI_ERROR,
+            "More digits than the field can hold", EXPFILL }
+        }
+    };
+    expert_module_t *expert_c15ch;
     /* protocols */
 
     /* first level: Call History Common Header */
     proto_c15ch = proto_register_protocol("C15 Call History Common Header Protocol", "C15.ch", "c15.ch");
     proto_register_field_array(proto_c15ch, hf, array_length(hf));
     proto_register_subtree_array(ett, array_length(ett));
+    expert_c15ch = expert_register_protocol(proto_c15ch);
+    expert_register_field_array(expert_c15ch, ei, array_length(ei));
 
     c15ch_handle = register_dissector("c15.ch", dissect_c15ch, proto_c15ch);
 

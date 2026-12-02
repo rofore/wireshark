@@ -17,6 +17,7 @@
 #include <epan/packet.h>
 
 #include <wsutil/array.h>
+#include <epan/tap.h>
 
 #include "packet-e212.h"
 #include "expert.h"
@@ -3937,6 +3938,7 @@ static const value_string mcc_mnc_3digits_codes[] = {
 value_string_ext mcc_mnc_3digits_codes_ext = VALUE_STRING_EXT_INIT(mcc_mnc_3digits_codes);
 
 static int proto_e212;
+static int imsi_tap;
 static int hf_E212_imsi;
 static int hf_e212_assoc_imsi;
 static int hf_E212_mcc;
@@ -4165,6 +4167,30 @@ dissect_e212_mcc_mnc(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int of
     return offset +3;
 }
 
+const char *
+e212_get_mcc_mnc_digits(tvbuff_t *tvb, wmem_allocator_t *scope, int offset)
+{
+    static const char digits[] = "0123456789??????";
+    uint8_t octet1 = tvb_get_uint8(tvb, offset);
+    uint8_t octet2 = tvb_get_uint8(tvb, offset + 1);
+    uint8_t octet3 = tvb_get_uint8(tvb, offset + 2);
+    uint8_t mnc3 = octet2 >> 4;
+    char *str = (char *)wmem_alloc(scope, 7);
+    unsigned i = 0;
+
+    str[i++] = digits[octet1 & 0x0f];   /* MCC digit 1 */
+    str[i++] = digits[octet1 >> 4];     /* MCC digit 2 */
+    str[i++] = digits[octet2 & 0x0f];   /* MCC digit 3 */
+    str[i++] = digits[octet3 & 0x0f];   /* MNC digit 1 */
+    str[i++] = digits[octet3 >> 4];     /* MNC digit 2 */
+    if (mnc3 != 0x0f) {
+        str[i++] = digits[mnc3];        /* MNC digit 3 */
+    }
+    str[i] = '\0';
+
+    return str;
+}
+
 /*
  * When we want to decode the MCC/MNC pair in an address that is encoded according to E.212
  * the main problem is that we do not know whether we are dealing with a length 2 or length 3
@@ -4331,9 +4357,13 @@ dissect_e212_mcc_mnc_high_nibble(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tr
     mnc2  = octet >> 4;
     offset++;
 
-    /* MNC digits 3 */
-    octet = tvb_get_uint8(tvb,offset);
-    mnc3  = octet & 0x0f;
+    /* MNC digits 3, if the number has it */
+    if (tvb_bytes_exist(tvb, offset, 1)) {
+        octet = tvb_get_uint8(tvb,offset);
+        mnc3  = octet & 0x0f;
+    } else {
+        mnc3  = 0xf;
+    }
 
     mcc   = 100 * mcc1 + 10 * mcc2 + mcc3;
     mnc   = 10 * mnc1 + mnc2;
@@ -4449,11 +4479,47 @@ is_imsi_string_valid(const char *imsi_str)
     return true;
 }
 
+/* Strict check: valid length AND all digits 0-9. Used to guard the tap. */
+static bool
+is_imsi(const char *imsi_str)
+{
+    size_t len;
+
+    if (imsi_str == NULL)
+        return false;
+    len = strlen(imsi_str);
+    if (len < 5 || len > 15)
+        return false;
+    for (size_t i = 0; i < len; i++) {
+        if (imsi_str[i] < '0' || imsi_str[i] > '9')
+            return false;
+    }
+    return true;
+}
+
+/* Fire the "imsi" tap if imsi_str is a valid numeric IMSI */
+static void
+queue_imsi_tap(packet_info *pinfo, const char *imsi_str)
+{
+    if (is_imsi(imsi_str)) {
+        tap_imsi_info_t *tap_info = wmem_new0(pinfo->pool, tap_imsi_info_t);
+        tap_info->frame_number = pinfo->num;
+        tap_info->imsi = wmem_strdup(pinfo->pool, imsi_str);
+        copy_address_shallow(&tap_info->src_addr, &pinfo->src);
+        copy_address_shallow(&tap_info->dst_addr, &pinfo->dst);
+        tap_info->protocol = pinfo->current_proto;
+        tap_queue_packet(imsi_tap, pinfo, tap_info);
+    }
+}
+
 void
-add_assoc_imsi_item(tvbuff_t *tvb _U_, proto_tree *tree, const char* imsi_str) {
+add_assoc_imsi_item(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, const char* imsi_str) {
     proto_item *item;
+
     item = proto_tree_add_string(tree, hf_e212_assoc_imsi, tvb, 0, 0, imsi_str);
     proto_item_set_generated(item);
+
+    queue_imsi_tap(pinfo, imsi_str);
 }
 
 
@@ -4464,6 +4530,7 @@ dissect_e212_imsi(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offse
     proto_tree *subtree;
     const char *imsi_str;
     uint8_t   oct;
+    tvbuff_t   *mcc_mnc_tvb;
 
     /* Fetch the BCD encoded digits from tvb indicated half byte, formating the digits according to
      * a default digit set of 0-9 returning "?" for overdecadic digits a pointer to the wmem
@@ -4494,10 +4561,21 @@ dissect_e212_imsi(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offse
     proto_item_set_generated(item);
     subtree = proto_item_add_subtree(item, ett_e212_imsi);
 
-    if(skip_first) {
-        dissect_e212_mcc_mnc_high_nibble(tvb, pinfo, subtree, offset);
-    } else {
-        dissect_e212_mcc_mnc_in_address(tvb, pinfo, subtree, offset);
+    queue_imsi_tap(pinfo, imsi_str);
+
+    /* Do not let the MCC/MNC parsers read past the IMSI. An IMSI too
+     * short to hold an MCC and a 2-digit MNC (3 octets) is already
+     * reported above.
+     */
+    if (length < 0)
+        length = (int)tvb_reported_length_remaining(tvb, offset);
+    if (length >= 3) {
+        mcc_mnc_tvb = tvb_new_subset_length(tvb, offset, length);
+        if(skip_first) {
+            dissect_e212_mcc_mnc_high_nibble(mcc_mnc_tvb, pinfo, subtree, 0);
+        } else {
+            dissect_e212_mcc_mnc_in_address(mcc_mnc_tvb, pinfo, subtree, 0);
+        }
     }
 
     return imsi_str;
@@ -4519,9 +4597,18 @@ dissect_e212_utf8_imsi(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int 
     item = proto_tree_add_string(tree, hf_e212_assoc_imsi, tvb, offset, length, imsi_str);
     proto_item_set_generated(item);
 
+    queue_imsi_tap(pinfo, imsi_str);
+
     subtree = proto_item_add_subtree(item, ett_e212_imsi);
 
-    dissect_e212_mcc_mnc_in_utf8_address(tvb, pinfo, subtree, offset);
+    /* Do not let the MCC/MNC parser read past the IMSI. An IMSI too
+     * short to hold an MCC and a 2-digit MNC is already reported above.
+     */
+    if (length < 0)
+        length = (int)tvb_reported_length_remaining(tvb, offset);
+    if (length >= 5) {
+        dissect_e212_mcc_mnc_in_utf8_address(tvb_new_subset_length(tvb, offset, length), pinfo, subtree, 0);
+    }
 
     return imsi_str;
 }
@@ -4706,6 +4793,7 @@ proto_register_e212(void)
     expert_e212 = expert_register_protocol(proto_e212);
     expert_register_field_array(expert_e212, ei, array_length(ei));
 
+    imsi_tap = register_tap("imsi");
 }
 
 /*

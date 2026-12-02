@@ -18,6 +18,7 @@
 #include <epan/packet.h>
 #include <epan/expert.h>
 #include <epan/reassemble.h>
+#include "packet-midi.h"
 #include "packet-usb.h"
 
 /* XXX - we use the same macro for mpeg sections,
@@ -1012,9 +1013,12 @@ dissect_usb_midi_event(tvbuff_t *tvb, packet_info *pinfo,
         padding_size = 3 - event_size;
         if (event_size > 0)
         {
-            /* TODO: Create MIDI dissector and pass the event data to it */
-            const uint8_t *event_data = tvb_get_ptr(tvb, offset+1, event_size);
-            proto_tree_add_bytes(tree, hf_midi_event, tvb, offset+1, event_size, event_data);
+            if (is_sysex_code(code)) {
+                proto_tree_add_item(tree, hf_midi_event, tvb, offset+1, event_size, ENC_NA);
+            } else {
+                tvbuff_t* midi_tvb = tvb_new_subset_length(tvb, offset+1, event_size);
+                dissect_midi1_message(midi_tvb, pinfo, tree, 0, NULL, true);
+            }
         }
         if (padding_size > 0)
         {
@@ -1138,8 +1142,6 @@ dissect_ac_if_hdr_body(tvbuff_t *tvb, int offset, packet_info *pinfo _U_,
 {
     int      offset_start;
     uint16_t bcdADC;
-    uint8_t  ver_major;
-    double   ver;
     uint8_t  if_in_collection, i;
 
     static int * const bm_controls[] = {
@@ -1151,11 +1153,11 @@ dissect_ac_if_hdr_body(tvbuff_t *tvb, int offset, packet_info *pinfo _U_,
     offset_start = offset;
 
     bcdADC = tvb_get_letohs(tvb, offset);
-    ver_major = USB_AUDIO_BCD44_TO_DEC(bcdADC>>8);
-    ver = ver_major + USB_AUDIO_BCD44_TO_DEC(bcdADC&0xFF) / 100.0;
 
-    proto_tree_add_double_format_value(tree, hf_ac_if_hdr_ver,
-            tvb, offset, 2, ver, "%2.2f", ver);
+    proto_tree_add_uint_format_value(tree, hf_ac_if_hdr_ver, tvb, offset, 2,
+            bcdADC, "%d.%02d",
+            USB_AUDIO_BCD44_TO_DEC(bcdADC>>8),
+            USB_AUDIO_BCD44_TO_DEC(bcdADC&0xFF));
     offset += 2;
 
     /* version 1 refers to the Basic Audio Device specification,
@@ -1357,6 +1359,7 @@ dissect_ac_if_feature_unit(tvbuff_t *tvb, int offset, packet_info *pinfo _U_,
         proto_tree *tree, urb_info_t *urb, uint8_t desc_len)
 {
     int offset_start;
+    int rest;
     int i;
     int ch;
     uint8_t controlsize;
@@ -1423,8 +1426,10 @@ dissect_ac_if_feature_unit(tvbuff_t *tvb, int offset, packet_info *pinfo _U_,
         ch = (controlsize > 0) ? (((desc_len - 7) / (controlsize)) - 1) : 0;
         if (((7 + ((ch + 1) * controlsize)) != desc_len) || (ch < 0) || (controlsize == 0)){
             /* Report malformed packet, do not attempt further dissection */
-            proto_tree_add_expert(tree, pinfo, &ei_usb_audio_invalid_feature_unit_length, tvb, offset, desc_len-offset);
-            offset += desc_len-offset;
+            /* tvb holds exactly this descriptor, so offset is descriptor-relative */
+            rest = (desc_len > offset) ? desc_len - offset : 0;
+            proto_tree_add_expert(tree, pinfo, &ei_usb_audio_invalid_feature_unit_length, tvb, offset, rest);
+            offset += rest;
             return offset-offset_start;
         }
 
@@ -1437,7 +1442,7 @@ dissect_ac_if_feature_unit(tvbuff_t *tvb, int offset, packet_info *pinfo _U_,
             proto_item_prepend_text(ti, "%s channel %d ", (i == 0) ? "Master" : "Logical", i);
             if (controlsize > 1) {
                 ti = proto_tree_add_bitmask(bitmap_tree, tvb, offset + 1, hf_ac_if_fu_control, ett_ac_if_fu_controls1, fu_controls1, ENC_LITTLE_ENDIAN);
-                proto_item_prepend_text(ti, "%s channel %d", (i == 0) ? "Master" : "Logical", i);
+                proto_item_prepend_text(ti, "%s channel %d ", (i == 0) ? "Master" : "Logical", i);
             }
             offset += controlsize;
         }
@@ -1447,8 +1452,10 @@ dissect_ac_if_feature_unit(tvbuff_t *tvb, int offset, packet_info *pinfo _U_,
         ch = (desc_len - 6) / 4 - 1;
         if (((6 + (ch + 1) * 4) != desc_len) || (ch < 0)) {
             /* Report malformed packet, do not attempt further dissection */
-            proto_tree_add_expert(tree, pinfo, &ei_usb_audio_invalid_feature_unit_length, tvb, offset, desc_len-offset);
-            offset += desc_len-offset;
+            /* tvb holds exactly this descriptor, so offset is descriptor-relative */
+            rest = (desc_len > offset) ? desc_len - offset : 0;
+            proto_tree_add_expert(tree, pinfo, &ei_usb_audio_invalid_feature_unit_length, tvb, offset, rest);
+            offset += rest;
             return offset-offset_start;
         }
 
@@ -1634,8 +1641,7 @@ dissect_ac_if_clock_selector(tvbuff_t *tvb, int offset, packet_info *pinfo _U_,
     proto_tree_add_item(tree, hf_ac_if_clksel_id, tvb, offset, 1, ENC_LITTLE_ENDIAN);
     offset += 1;
 
-    proto_tree_add_item(tree, hf_ac_if_clksel_nrpins, tvb, offset, 1, ENC_LITTLE_ENDIAN);
-    nrinpins = tvb_get_uint8(tvb, offset);
+    proto_tree_add_item_ret_uint8(tree, hf_ac_if_clksel_nrpins, tvb, offset, 1, ENC_LITTLE_ENDIAN, &nrinpins);
     offset += 1;
 
     while (nrinpins) {
@@ -1709,8 +1715,7 @@ dissect_ac_if_extension_unit(tvbuff_t *tvb, int offset, packet_info *pinfo _U_,
     proto_tree_add_item(tree, hf_ac_if_extunit_code, tvb, offset, 2, ENC_LITTLE_ENDIAN);
     offset += 2;
 
-    proto_tree_add_item(tree, hf_ac_if_extunit_nrpins, tvb, offset, 1, ENC_LITTLE_ENDIAN);
-    nrinpins = tvb_get_uint8(tvb, offset);
+    proto_tree_add_item_ret_uint8(tree, hf_ac_if_extunit_nrpins, tvb, offset, 1, ENC_LITTLE_ENDIAN, &nrinpins);
     offset += 1;
 
     while (nrinpins) {
@@ -1874,8 +1879,7 @@ dissect_as_if_general_body(tvbuff_t *tvb, int offset, packet_info *pinfo _U_,
         offset++;
         proto_tree_add_bitmask(tree, tvb, offset, hf_as_if_gen_controls, ett_as_if_gen_controls, v2_controls, ENC_LITTLE_ENDIAN);
         offset++;
-        proto_tree_add_item(tree, hf_as_if_gen_formattype, tvb, offset, 1, ENC_LITTLE_ENDIAN);
-        format_type = tvb_get_uint8(tvb, offset);
+        proto_tree_add_item_ret_uint8(tree, hf_as_if_gen_formattype, tvb, offset, 1, ENC_LITTLE_ENDIAN, &format_type);
         offset++;
         switch(format_type)
         {
@@ -1926,8 +1930,7 @@ dissect_as_if_format_type_ver1_body(tvbuff_t *tvb, int offset, packet_info *pinf
 
     offset_start = offset;
 
-    proto_tree_add_item(tree, hf_as_if_ft_formattype, tvb, offset, 1, ENC_LITTLE_ENDIAN);
-    format_type = tvb_get_uint8(tvb, offset);
+    proto_tree_add_item_ret_uint8(tree, hf_as_if_ft_formattype, tvb, offset, 1, ENC_LITTLE_ENDIAN, &format_type);
     offset++;
 
 
@@ -2038,8 +2041,7 @@ dissect_as_if_format_type_ver2_body(tvbuff_t *tvb, int offset, packet_info *pinf
 
     offset_start = offset;
 
-    proto_tree_add_item(tree, hf_as_if_ft_formattype, tvb, offset, 1, ENC_LITTLE_ENDIAN);
-    format_type = tvb_get_uint8(tvb, offset);
+    proto_tree_add_item_ret_uint8(tree, hf_as_if_ft_formattype, tvb, offset, 1, ENC_LITTLE_ENDIAN, &format_type);
     offset++;
 
     if (format_type==1) {
@@ -2120,17 +2122,15 @@ dissect_ms_if_hdr_body(tvbuff_t *tvb, int offset, packet_info *pinfo _U_,
 {
     int      offset_start;
     uint16_t bcdADC;
-    uint8_t  ver_major;
-    double   ver;
 
     offset_start = offset;
 
     bcdADC = tvb_get_letohs(tvb, offset);
-    ver_major = USB_AUDIO_BCD44_TO_DEC(bcdADC>>8);
-    ver = ver_major + USB_AUDIO_BCD44_TO_DEC(bcdADC&0xFF) / 100.0;
 
-    proto_tree_add_double_format_value(tree, hf_ms_if_hdr_ver,
-            tvb, offset, 2, ver, "%2.2f", ver);
+    proto_tree_add_uint_format_value(tree, hf_ms_if_hdr_ver, tvb, offset, 2,
+            bcdADC, "%d.%02d",
+            USB_AUDIO_BCD44_TO_DEC(bcdADC>>8),
+            USB_AUDIO_BCD44_TO_DEC(bcdADC&0xFF));
     offset += 2;
 
     proto_tree_add_item(tree, hf_ms_if_hdr_total_len,
@@ -2191,7 +2191,7 @@ dissect_ms_if_midi_element_body(tvbuff_t *tvb, int offset, packet_info *pinfo _U
 {
     int         offset_start = offset;
     proto_tree *bitmap_tree;
-    proto_item *ti;
+    proto_item *ti = NULL;
     uint8_t     nrinputpins;
     unsigned    elcapssize;
 
@@ -2510,7 +2510,7 @@ get_addressed_entity_type(urb_info_t *urb)
     usb_audio_entity_t  entity = USB_AUDIO_ENTITY_UNKNOWN;
 
     if (USB_RECIPIENT(urb->usb_trans_info->setup.requesttype) == RQT_SETUP_RECIPIENT_INTERFACE) {
-        int8_t id = (urb->usb_trans_info->setup.wIndex & 0xFF00) >> 8;
+        uint8_t id = (urb->usb_trans_info->setup.wIndex & 0xFF00) >> 8;
         entity = get_entity_type(urb, id);
     }
 
@@ -2631,10 +2631,12 @@ dissect_v1_control(tvbuff_t *tvb, int offset, packet_info *pinfo,
     }
 
     if (has_data_stage(urb)) {
-        proto_tree  *subtree;
+        proto_tree  *subtree, *data_tree;
         proto_item  *subtree_item;
 
-        subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_parameter_block, &subtree_item, title);
+        /* always put the data stage after the setup stage (if any), not inside it */
+        data_tree = urb->is_request ? proto_tree_get_parent_tree(tree) : tree;
+        subtree = proto_tree_add_subtree(data_tree, tvb, offset, -1, ett_parameter_block, &subtree_item, title);
 
         if (parameter_hf) {
             proto_tree_add_item(subtree, *parameter_hf, tvb, offset, attribute_size, ENC_LITTLE_ENDIAN);
@@ -2736,7 +2738,7 @@ dissect_v2_control_cur_range(tvbuff_t *tvb, int offset, packet_info *pinfo,
     }
 
     if (has_data_stage(urb)) {
-        proto_tree  *subtree;
+        proto_tree  *subtree, *data_tree;
         proto_item  *subtree_item;
         const char *title;
         uint32_t     n;
@@ -2781,7 +2783,9 @@ dissect_v2_control_cur_range(tvbuff_t *tvb, int offset, packet_info *pinfo,
                 break;
         }
 
-        subtree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_parameter_block, &subtree_item, title);
+        /* always put the data stage after the setup stage (if any), not inside it */
+        data_tree = urb->is_request ? proto_tree_get_parent_tree(tree) : tree;
+        subtree = proto_tree_add_subtree(data_tree, tvb, offset, -1, ett_parameter_block, &subtree_item, title);
         if (parameter_str) {
             proto_item_append_text(subtree_item, ": %s", parameter_str);
         }
@@ -2794,7 +2798,7 @@ dissect_v2_control_cur_range(tvbuff_t *tvb, int offset, packet_info *pinfo,
 
             if (attribute_size == 0) {
                 max_n = 0;
-            } else if (urb->usb_trans_info->setup.wLength >= 2 + n * attribute_size) {
+            } else if (urb->usb_trans_info->setup.wLength >= 2 + n * 3 * attribute_size) {
                 /* Host requested enough bytes to contain all data */
                 max_n = n;
             } else if (urb->usb_trans_info->setup.wLength > 2) {
@@ -2930,7 +2934,7 @@ dissect_usb_audio_bulk(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tre
     switch (urb->conv->interfaceSubclass)
     {
         case AUDIO_IF_SUBCLASS_MIDISTREAMING:
-            col_set_str(pinfo->cinfo, COL_INFO, "USB-MIDI Event Packets");
+            col_set_str(pinfo->cinfo, COL_INFO, "USB-MIDI Event Packets: ");
 
             for (i = 0; i < length / 4; i++)
             {
@@ -2967,7 +2971,7 @@ proto_register_usb_audio(void)
                 &ac_subtype_vals_ext, 0x0, "bDescriptorSubtype", HFILL }},
         { &hf_ac_if_hdr_ver,
             { "Version", "usbaudio.ac_if_hdr.bcdADC",
-                FT_DOUBLE, BASE_NONE, NULL, 0, "bcdADC", HFILL }},
+                FT_UINT16, BASE_HEX, NULL, 0x0, "bcdADC", HFILL }},
         { &hf_ac_if_hdr_total_len,
             { "Total length", "usbaudio.ac_if_hdr.wTotalLength",
               FT_UINT16, BASE_DEC, NULL, 0x0, "wTotalLength", HFILL }},
@@ -3853,7 +3857,7 @@ proto_register_usb_audio(void)
               &ms_if_subtype_vals_ext, 0x0, "bDescriptorSubtype", HFILL }},
         { &hf_ms_if_hdr_ver,
             { "Version", "usbaudio.ms_if_hdr.bcdADC",
-              FT_DOUBLE, BASE_NONE, NULL, 0, "bcdADC", HFILL }},
+              FT_UINT16, BASE_HEX, NULL, 0x0, "bcdADC", HFILL }},
         { &hf_ms_if_hdr_total_len,
             { "Total length", "usbaudio.ms_if_hdr.wTotalLength",
               FT_UINT16, BASE_DEC, NULL, 0x00, "wTotalLength", HFILL }},

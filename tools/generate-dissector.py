@@ -17,9 +17,13 @@
 #
 
 import argparse
-from datetime import datetime
 import os
 
+
+class DissectorGenerationError(Exception):
+    pass
+
+from datetime import datetime
 
 parser = argparse.ArgumentParser(description='The Wireshark Dissector Generator')
 parser.add_argument("--name", help="The author of the dissector", required=True)
@@ -86,7 +90,7 @@ def replace_fields(buffer, args):
 def write_dissector(buffer, args):
     ofile = output_file(args)
     if os.path.isfile(ofile) and not args.force:
-        raise Exception("The file " + ofile + " already exists. You're likely overwriting an existing dissector.")
+        raise DissectorGenerationError("The file " + ofile + " already exists. You're likely overwriting an existing dissector.")
     print("Writing output file: " + ofile)
     return open(ofile, "w").write(buffer)
 
@@ -104,18 +108,20 @@ def patch_makefile(args):
     output = ""
     in_group = False
     patched = False
-    for line in open(cmakefile):
-        line_strip = line.strip()
-        if in_group and line_strip == ")":
-            in_group = False
-        if in_group and not patched and line_strip > patchline:
-            output += patchline + "\n"
-            patched = True
-        if line_strip == groupstart:
-            in_group = True
-        if line_strip != patchline:
-            output += line
-    open(cmakefile, "w").write(output)
+    with open(cmakefile) as f:
+        for line in f:
+            line_strip = line.strip()
+            if in_group and line_strip == ")":
+                in_group = False
+            if in_group and not patched and line_strip > patchline:
+                output += patchline + "\n"
+                patched = True
+            if line_strip == groupstart:
+                in_group = True
+            if line_strip != patchline:
+                output += line
+    with open(cmakefile, "w") as f:
+        f.write(output)
 
 
 def write_plugin_makefile(args):
@@ -128,7 +134,7 @@ def write_plugin_makefile(args):
 
 
 def print_header():
-    print("")
+    print()
     print("**************************************************")
     print("*   Wireshark skeleton dissector generator       *")
     print("*                                                *")
@@ -138,14 +144,14 @@ def print_header():
     print("*                                                *")
     print("*   Copyright 2019 Dario Lombardo                *")
     print("**************************************************")
-    print("")
+    print()
 
 
 def print_trailer(args):
-    print("")
+    print()
     print("The skeleton for the dissector of the " + args.protoshortname + " protocol has been generated.")
     print("Please review/extend it to match your specific criteria.")
-    print("")
+    print()
 
 
 if __name__ == '__main__':

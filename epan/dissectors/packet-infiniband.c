@@ -1735,6 +1735,8 @@ typedef struct {
     uint32_t req_qp,
             resp_qp;            /* QP number of requester/responder, respectively */
     uint64_t service_id;         /* service id for this connection */
+    address_type addr_type;      /* type of the GIDs/addresses (from the REQ) */
+    int addr_len;                /* number of valid bytes in req_gid/resp_gid */
 } connection_context;
 
 /* holds a table of connection contexts being negotiated by CM. the key is a obtained
@@ -1787,14 +1789,26 @@ static int
 dissect_roce(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
 {
     /* this is a RoCE packet, so signal the IB dissector not to look for LRH */
+    port_type saved_ptype = pinfo->ptype;
+    uint32_t saved_srcport = pinfo->srcport;
+    uint32_t saved_destport = pinfo->destport;
     dissect_infiniband_common(tvb, pinfo, tree, IB_PACKET_STARTS_WITH_GRH);
+    pinfo->ptype = saved_ptype;
+    pinfo->srcport = saved_srcport;
+    pinfo->destport = saved_destport;
     return tvb_captured_length(tvb);
 }
 
 static int
 dissect_infiniband(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
 {
+    port_type saved_ptype = pinfo->ptype;
+    uint32_t saved_srcport = pinfo->srcport;
+    uint32_t saved_destport = pinfo->destport;
     dissect_infiniband_common(tvb, pinfo, tree, IB_PACKET_STARTS_WITH_LRH);
+    pinfo->ptype = saved_ptype;
+    pinfo->srcport = saved_srcport;
+    pinfo->destport = saved_destport;
     return tvb_captured_length(tvb);
 }
 
@@ -1836,7 +1850,7 @@ dissect_infiniband_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, i
     struct infinibandinfo info = { NULL, 0, 0, 0, 0, 0, 0, 0, false, false};
     int32_t nextHeaderSequence = -1; /* defined by this dissector. #define which indicates the upcoming header sequence from OpCode */
     uint8_t nxtHdr = 0;              /* Keyed off for header dissection order */
-    uint16_t packetLength = 0;       /* Packet Length.  We track this as tvb_length - offset.   */
+    int32_t packetLength = 0;        /* Packet Length.  We track this as tvb_length - offset.   */
                                     /*  It provides the parsing methods a known size            */
                                     /*   that must be available for that header.                */
     int crc_length = 0;
@@ -1865,7 +1879,7 @@ dissect_infiniband_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, i
         /* this is a RoCE packet, skip LRH parsing */
         col_set_str(pinfo->cinfo, COL_PROTOCOL, "RoCE");
         lnh_val = IBA_GLOBAL;
-        packetLength = tvb_reported_length_remaining(tvb, offset);
+        packetLength = (int32_t)MIN(tvb_reported_length_remaining(tvb, offset), (unsigned)INT32_MAX);
         crclen = 4;
         goto skip_lrh;
     }
@@ -1873,7 +1887,7 @@ dissect_infiniband_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, i
          /* this is a RRoCE packet, skip LRH/GRH parsing and go directly to BTH */
          col_set_str(pinfo->cinfo, COL_PROTOCOL, "RRoCE");
          lnh_val = IBA_LOCAL;
-         packetLength = tvb_reported_length_remaining(tvb, offset);
+         packetLength = (int32_t)MIN(tvb_reported_length_remaining(tvb, offset), (unsigned)INT32_MAX);
          crclen = 4;
          goto skip_lrh;
      }
@@ -2781,10 +2795,14 @@ static bool parse_PAYLOAD_do_rc_send_reassembling(packet_info *pinfo,
         return false;
     }
 
-    if (proto_data->do_rc_send_reassembling) {
+    /* Frames before the one that started reassembling were dissected
+     * without it, so they must be on later passes too. */
+    if (proto_data->do_rc_send_reassembling &&
+        pinfo->num >= proto_data->rc_reassembling_start_frame) {
         *_hdtbl_entry = proto_data->rc_hdtbl_entry;
+        return true;
     }
-    return proto_data->do_rc_send_reassembling;
+    return false;
 }
 
 static tvbuff_t *parse_PAYLOAD_reassemble_tvb(packet_info *pinfo,
@@ -2805,13 +2823,13 @@ static tvbuff_t *parse_PAYLOAD_reassemble_tvb(packet_info *pinfo,
     case RC_SEND_MIDDLE:
         more_frags = true;
         break;
+    case RC_SEND_ONLY:
+    case RC_SEND_ONLY_IMM:
+    case RC_SEND_ONLY_INVAL:
     case RC_SEND_LAST:
     case RC_SEND_LAST_IMM:
     case RC_SEND_LAST_INVAL:
         break;
-    case RC_SEND_ONLY:
-    case RC_SEND_ONLY_IMM:
-    case RC_SEND_ONLY_INVAL:
     default:
         /* not a fragmented RC Send */
         return tvb;
@@ -2830,14 +2848,17 @@ static tvbuff_t *parse_PAYLOAD_reassemble_tvb(packet_info *pinfo,
                                     proto_data);
     }
 
-    proto_data->do_rc_send_reassembling = true;
-    proto_data->rc_hdtbl_entry = rc_hdtbl_entry;
+    if (!PINFO_FD_VISITED(pinfo) && !proto_data->do_rc_send_reassembling) {
+        proto_data->do_rc_send_reassembling = true;
+        proto_data->rc_reassembling_start_frame = pinfo->num;
+        proto_data->rc_hdtbl_entry = rc_hdtbl_entry;
+    }
 
     fd_head = (fragment_head *)p_get_proto_data(wmem_file_scope(),
                                                 pinfo,
                                                 proto_infiniband,
                                                 rc_send_id);
-    if (fd_head == NULL) {
+    if (fd_head == NULL && !PINFO_FD_VISITED(pinfo)) {
             fd_head_not_cached = true;
 
             fd_head = fragment_add_seq_next(&infiniband_rc_send_reassembly_table,
@@ -2847,7 +2868,7 @@ static tvbuff_t *parse_PAYLOAD_reassemble_tvb(packet_info *pinfo,
                                             more_frags);
     }
 
-    if (more_frags && fd_head == NULL) {
+    if (fd_head == NULL) {
             /*
              * We really want the fd_head and pass it to
              * process_reassembled_data()
@@ -3040,15 +3061,15 @@ reassemble:
             }
         }
 
+        if (allow_reassembling && info->do_rc_send_reassembling) {
+                goto reassemble;
+        }
+
         if (dissector_found == false)
         {
             /* No sub-dissector found.
                Label rest of packet as "Data" */
             call_data_dissector(next_tvb, pinfo, top_tree);
-        }
-
-        if (dissector_found && allow_reassembling && info->do_rc_send_reassembling) {
-                goto reassemble;
         }
 
 skip_dissector:
@@ -3068,7 +3089,7 @@ static void parse_VENDOR(proto_tree * parentTree, tvbuff_t *tvb, unsigned *offse
     unsigned    local_offset = *offset;
     proto_item *VENDOR_header_item;
     proto_tree *VENDOR_header_tree;
-    int         VENDOR_header_length;
+    unsigned    VENDOR_header_length;
 
     VENDOR_header_item = proto_tree_add_item(parentTree, hf_infiniband_vendor, tvb, local_offset, 4, ENC_NA);
     proto_item_set_text(VENDOR_header_item, "%s", "Vendor Specific or Unknown Header Sequence");
@@ -3166,6 +3187,9 @@ static bool dissect_mellanox_eoib(tvbuff_t *tvb, packet_info *pinfo, proto_tree 
     bool        more_segments;
     struct infinibandinfo *info = (struct infinibandinfo *)data;
 
+    if (!info)
+        return false;
+
     if (((info->opCode & 0xE0) >> 5) != TRANSPORT_UD)
         return false;
 
@@ -3217,6 +3241,9 @@ static bool dissect_eth_over_ib(tvbuff_t *tvb, packet_info *pinfo, proto_tree *t
     struct infinibandinfo *info = (struct infinibandinfo *)data;
     volatile bool   dissector_found = false;
 
+    if (!info)
+        return false;
+
     if (tvb_reported_length(tvb) < 4) {
         /* not even large enough to contain the eoib encap header. error! */
         return false;
@@ -3265,7 +3292,7 @@ static bool dissect_eth_over_ib(tvbuff_t *tvb, packet_info *pinfo, proto_tree *t
 
         /* now create payload entry to show Ethertype */
         PAYLOAD_header_item = proto_tree_add_item(info->payload_tree, hf_infiniband_payload, tvb, 0,
-            tvb_reported_length(tvb) - 6, ENC_NA);
+            -1, ENC_NA);
         proto_item_set_text(PAYLOAD_header_item, "%s", "IBA Payload - appears to be EtherType encapsulated");
         PAYLOAD_header_tree = proto_item_add_subtree(PAYLOAD_header_item, ett_payload);
 
@@ -3590,6 +3617,7 @@ create_conv_and_add_proto_data(packet_info *pinfo, uint64_t service_id,
 {
     conversation_t *conv;
     conversation_infiniband_data *proto_data;
+    address lid_addr;
 
     proto_data = wmem_new0(wmem_file_scope(), conversation_infiniband_data);
     proto_data->service_id = service_id;
@@ -3601,8 +3629,8 @@ create_conv_and_add_proto_data(packet_info *pinfo, uint64_t service_id,
     conversation_add_proto_data(conv, proto_infiniband, proto_data);
 
     /* next, register the conversation using the LIDs */
-    set_address(addr, AT_IB, sizeof(uint16_t), wmem_memdup(pinfo->pool, &lid, sizeof lid));
-    conv = conversation_new(pinfo->num, addr, addr,
+    set_address(&lid_addr, AT_IB, sizeof(uint16_t), wmem_memdup(pinfo->pool, &lid, sizeof lid));
+    conv = conversation_new(pinfo->num, &lid_addr, &lid_addr,
                             CONVERSATION_IBQP, port, port, options);
     conversation_add_proto_data(conv, proto_infiniband, proto_data);
 }
@@ -3621,14 +3649,18 @@ static void save_conversation_info(packet_info *pinfo, uint8_t *local_gid, uint8
         uint64_t *hash_key = g_new(uint64_t, 1);
 
         /* create a new connection context and store it in the hash table */
-        connection = g_new(connection_context, 1);
+        connection = g_new0(connection_context, 1);
 
         if (pinfo->dst.type == AT_IPv4) {
             memcpy(&(connection->req_gid), local_gid, 4);
             memcpy(&(connection->resp_gid), remote_gid, 4);
+            connection->addr_type = AT_IPv4;
+            connection->addr_len = 4;
         } else {
             memcpy(&(connection->req_gid), local_gid, GID_SIZE);
             memcpy(&(connection->resp_gid), remote_gid, GID_SIZE);
+            connection->addr_type = (pinfo->dst.type == AT_IPv6) ? AT_IPv6 : AT_IB;
+            connection->addr_len = GID_SIZE;
         }
         connection->req_lid = local_lid;
         connection->resp_lid = remote_lid;
@@ -3877,16 +3909,9 @@ attach_connection_to_pinfo(packet_info *pinfo, connection_context *connection,
        sides, but rather we register the same conversation twice - once for
        each side of the Reliable Connection. */
 
-    if (pinfo->dst.type == AT_IPv4) {
-        set_address(&req_addr, AT_IPv4, 4, connection->req_gid);
-        set_address(&resp_addr, AT_IPv4, 4, connection->resp_gid);
-    } else if (pinfo->dst.type == AT_IPv6) {
-        set_address(&req_addr, AT_IPv6, GID_SIZE, connection->req_gid);
-        set_address(&resp_addr, AT_IPv6, GID_SIZE, connection->resp_gid);
-    } else {
-        set_address(&req_addr, AT_IB, GID_SIZE, connection->req_gid);
-        set_address(&resp_addr, AT_IB, GID_SIZE, connection->resp_gid);
-    }
+    /* use the address type and length recorded when the REQ was seen */
+    set_address(&req_addr, connection->addr_type, connection->addr_len, connection->req_gid);
+    set_address(&resp_addr, connection->addr_type, connection->addr_len, connection->resp_gid);
 
     /* create conversations:
      * first for client to server direction so that upper level protocols
@@ -4096,7 +4121,7 @@ static void parse_CM_DRsp(proto_tree *top_tree, packet_info *pinfo, tvbuff_t *tv
 
     /* connection is closing so remove entry from the connection table */
     connection = try_connection_dissectors(top_tree, pinfo, tvb, &pinfo->dst, MadData, info, local_offset, 224);
-    if (connection)
+    if (connection && !PINFO_FD_VISITED(pinfo))
         remove_connection(MadData->transactionID, &pinfo->dst);
 
     local_offset += 224;
@@ -4859,7 +4884,7 @@ static int parse_NoticeDataDetails(proto_tree* parentTree, tvbuff_t* tvb, unsign
         break;
         case 259:
             proto_item_set_text(DataDetails_header_item, "%s", "Trap 259 DataDetails");
-            proto_tree_add_item(DataDetails_header_tree, hf_infiniband_Trap_DataValid, tvb, local_offset, 2, ENC_NA);
+            proto_tree_add_item(DataDetails_header_tree, hf_infiniband_Trap_DataValid, tvb, local_offset, 2, ENC_BIG_ENDIAN);
             local_offset += 2;
             proto_tree_add_item(DataDetails_header_tree, hf_infiniband_Trap_LIDADDR1, tvb, local_offset, 2, ENC_BIG_ENDIAN);
             local_offset += 2;
@@ -4878,7 +4903,7 @@ static int parse_NoticeDataDetails(proto_tree* parentTree, tvbuff_t* tvb, unsign
             local_offset += 16;
             proto_tree_add_item(DataDetails_header_tree, hf_infiniband_Trap_GIDADDR2, tvb, local_offset, 16, ENC_NA);
             local_offset += 16;
-            proto_tree_add_item(DataDetails_header_tree, hf_infiniband_Trap_SWLIDADDR, tvb, local_offset, 2, ENC_NA);
+            proto_tree_add_item(DataDetails_header_tree, hf_infiniband_Trap_SWLIDADDR, tvb, local_offset, 2, ENC_BIG_ENDIAN);
             local_offset += 2;
             proto_tree_add_item(DataDetails_header_tree, hf_infiniband_Trap_PORTNO, tvb, local_offset, 1, ENC_BIG_ENDIAN);
             local_offset += 1;
@@ -6464,6 +6489,7 @@ skip_lrh:
             case  RDETH_RETH_PAYLD:
                 offset += 4; /* RDETH */
                 offset += 16; /* RETH */
+                break;
             default:
                 break;
         }
@@ -6496,6 +6522,12 @@ skip_lrh:
     }
 
     return;
+}
+
+static void
+infiniband_cleanup(void)
+{
+    g_hash_table_remove_all(CM_context_table);
 }
 
 static void
@@ -8722,7 +8754,7 @@ void proto_register_infiniband(void)
         /* Trap 259 */
         { &hf_infiniband_Trap_DataValid, {
                 "DataValid", "infiniband.trap.datavalid",
-                FT_IPv6, BASE_NONE, NULL, 0x0, NULL, HFILL}
+                FT_UINT16, BASE_HEX, NULL, 0x0, NULL, HFILL}
         },
         { &hf_infiniband_Trap_PKEY, {
                 "PKEY", "infiniband.trap.pkey",
@@ -8730,7 +8762,7 @@ void proto_register_infiniband(void)
         },
         { &hf_infiniband_Trap_SWLIDADDR, {
                 "SWLIDADDR", "infiniband.trap.swlidaddr",
-                FT_IPv6, BASE_NONE, NULL, 0x0, NULL, HFILL}
+                FT_UINT16, BASE_HEX, NULL, 0x0, NULL, HFILL}
         },
         /* ClassPortInfo in Performance class */
         { &hf_infiniband_PerfMgt_ClassPortInfo, {
@@ -9112,6 +9144,7 @@ void proto_register_infiniband(void)
     reassembly_table_register(&infiniband_rc_send_reassembly_table,
         &addresses_ports_reassembly_table_functions);
 
+    register_cleanup_routine(infiniband_cleanup);
     register_shutdown_routine(infiniband_shutdown);
 }
 

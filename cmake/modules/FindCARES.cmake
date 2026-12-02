@@ -57,8 +57,12 @@ find_library( CARES_LIBRARY
 # Try to retrieve version from header if found
 # Adapted from https://stackoverflow.com/a/47084079/82195
 if(CARES_INCLUDE_DIR)
+  unset(_ares_version_h)
   file(READ "${CARES_INCLUDE_DIR}/ares_version.h" _ares_version_h)
 
+  if(NOT _ares_version_h)
+    message(FATAL_ERROR "c-ares version file ${CARES_INCLUDE_DIR}/ares_version.h not found or unreadable")
+  endif()
   string(REGEX MATCH "#[\t ]*define[ \t]+ARES_VERSION_MAJOR[ \t]+([0-9]+)" _ ${_ares_version_h})
   set(_ares_version_major ${CMAKE_MATCH_1})
   string(REGEX MATCH "#[\t ]*define[ \t]+ARES_VERSION_MINOR[ \t]+([0-9]+)" _ ${_ares_version_h})
@@ -83,24 +87,7 @@ FIND_PACKAGE_HANDLE_STANDARD_ARGS(CARES
 IF(CARES_FOUND)
   SET( CARES_LIBRARIES ${CARES_LIBRARY} )
   SET( CARES_INCLUDE_DIRS ${CARES_INCLUDE_DIR} )
-  if (WIN32)
-    set ( CARES_DLL_DIR "${CARES_HINTS}/bin"
-      CACHE PATH "Path to C-Ares DLL"
-    )
-    file( GLOB _cares_dll RELATIVE "${CARES_DLL_DIR}"
-      "${CARES_DLL_DIR}/cares.dll"
-    )
-    set ( CARES_DLL ${_cares_dll}
-      CACHE FILEPATH "C-Ares DLL file name"
-    )
-    file( GLOB _cares_pdb RELATIVE "${CARES_DLL_DIR}"
-      "${CARES_DLL_DIR}/cares.pdb"
-    )
-    set ( CARES_PDB ${_cares_pdb}
-      CACHE FILEPATH "C-Ares PDB file name"
-    )
-    mark_as_advanced( CARES_DLL_DIR CARES_DLL CARES_PDB )
-  endif()
+  AddWSWinDLL(CARES CARES_HINTS "cares")
 ELSE(CARES_FOUND)
   SET( CARES_LIBRARIES )
   SET( CARES_INCLUDE_DIRS )

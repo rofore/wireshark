@@ -94,7 +94,7 @@ static char *version=NULL;
 static const char *pointer_default=NULL;
 static char *ifname=NULL;
 static char hf_status[BASE_BUFFER_SIZE];
-static int lineno,linepos;
+static int linepos;
 static char line[4 * BASE_BUFFER_SIZE];
 
 static void FPRINTF(FILE *fh, const char *format, ...)
@@ -1037,7 +1037,6 @@ static void tokenize(FILE *fh)
 			line[linepos]=0;
 
 			linepos=0;
-			lineno++;
 			break;
 		case '\t':
 		case ' ':
@@ -1724,7 +1723,10 @@ static void parsetypedefstruct(int pass)
 				}
 
 				ptmpstr=g_strdup(tmpstr);
-			} else if(fixed_array_size){
+			} else if(fixed_array_size && !(bi && (bi->flags&(BI_SIZE_IS|BI_LENGTH_IS)))){
+				/* A [size_is]/[length_is] array is dissected element by
+				 * element by the ucarray/uvarray wrapper below; the
+				 * fixed size is only its maximum. */
 				snprintf(tmpstr, BASE_BUFFER_SIZE, "fixedarray_%s", ptmpstr);
 				if(check_if_to_emit(tmpstr)){
 				  FPRINTF(eth_code, "static unsigned\n");
@@ -1831,7 +1833,10 @@ static void parsetypedefstruct(int pass)
 				pi=pi->next;
 				snprintf(tmpstr, BASE_BUFFER_SIZE, "%s_%s", pointer_type, ptmpstr);
 				ptmpstr=g_strdup(tmpstr);
-			} else if(fixed_array_size){
+			} else if(fixed_array_size && !(bi && (bi->flags&(BI_SIZE_IS|BI_LENGTH_IS)))){
+				/* A [size_is]/[length_is] array is dissected element by
+				 * element by the ucarray/uvarray wrapper below; the
+				 * fixed size is only its maximum. */
 				snprintf(tmpstr, BASE_BUFFER_SIZE, "fixedarray_%s", ptmpstr);
 				ptmpstr=g_strdup(tmpstr);
 			}
@@ -3250,7 +3255,6 @@ int main(int argc, const char *argv[])
 		Exit(0);
 	}
 
-	lineno=0;
 	linepos=0;
 	tokenize(fh);
 	prune_keyword_parameters("size_is");

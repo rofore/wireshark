@@ -15,6 +15,7 @@
 #include "ui/recent.h"
 
 #include "wsutil/filesystem.h"
+#include "wsutil/profile_inherit.h"
 #include "app/application_flavor.h"
 
 #include <ui/simple_dialog.h>
@@ -23,15 +24,20 @@
 #include <ui/qt/utils/color_utils.h>
 #include <ui/qt/utils/qt_ui_utils.h>
 #include <ui/qt/utils/theme_manager.h>
+#include <ui/qt/utils/unique_name.h>
 #include <ui/qt/utils/wireshark_zip_helper.h>
 
 #include <QApplication>
+#include <QDataStream>
 #include <QDir>
 #include <QFont>
+#include <QMimeData>
 #include <QTemporaryDir>
 #include <QRegularExpression>
 
 Q_LOGGING_CATEGORY(profileLogger, "wireshark.profiles")
+
+static const QString profileMimeType = QStringLiteral("application/x-wireshark-profile");
 
 
 ProfileItem::ProfileItem(profile_def* profile)
@@ -68,37 +74,40 @@ const QString ProfileItem::getType() const
 
 bool ProfileItem::isDefault() const
 {
-    return (name_.compare(DEFAULT_PROFILE) == 0);
+    return (!parent_ && name_.compare(DEFAULT_PROFILE) == 0);
+}
+
+// NOLINTNEXTLINE(misc-no-recursion)
+QString ProfileItem::getName() const
+{
+    return parent_ ? QStringLiteral("%1/%2").arg(parent_->getName(), name_) : name_;
+}
+
+ProfileItem::StatusType ProfileItem::getStatus() const
+{
+    // A profile is changed when it, or one of its parents, has been renamed or moved
+    if (status_ == StatusType::Existing || status_ == StatusType::Changed)
+        return (getName().compare(reference_) == 0) ? StatusType::Existing : StatusType::Changed;
+
+    return status_;
 }
 
 QString ProfileItem::getProfilePath(QString profileName) const
 {
-    QString profile_path;
-    if (isGlobal()) {
-        profile_path = gchar_free_to_qstring(get_global_profiles_dir(application_configuration_environment_prefix()));
-    }
-    else {
-        profile_path = gchar_free_to_qstring(get_profiles_dir(application_configuration_environment_prefix()));
-    }
-    if (profileName.isEmpty())
-        profileName = getName();
+    QString profile_path = gchar_free_to_qstring(get_profile_dir(application_configuration_environment_prefix(), profileName.toUtf8().constData(), isGlobal()));
 
-    profile_path.append("/").append(profileName);
     return QDir::toNativeSeparators(profile_path);
+}
+
+QString ProfileItem::getProfilePath() const
+{
+    return getProfilePath(getName());
 }
 
 void ProfileItem::setName(QString value)
 {
     name_ = value;
     setForDeletion_ = false;
-
-    if ((status_ == StatusType::Existing) &&
-        (name_.compare(reference_) != 0))
-        status_ = StatusType::Changed;
-
-    if ((status_ == StatusType::Changed) &&
-        (name_.compare(reference_) == 0))
-        status_ = StatusType::Existing;
 }
 
 void ProfileItem::setAutoSwitchFilter(QString value)
@@ -113,7 +122,9 @@ ProfileSortModel::ProfileSortModel(QObject * parent):
     QSortFilterProxyModel (parent),
     ft_(ProfileSortModel::AllProfiles),
     ftext_(QString())
-{}
+{
+    setRecursiveFilteringEnabled(true);
+}
 
 bool ProfileSortModel::lessThan(const QModelIndex &source_left, const QModelIndex &source_right) const
 {
@@ -181,10 +192,10 @@ QStringList ProfileSortModel::filterTypes()
     return filter_types_.values();
 }
 
-bool ProfileSortModel::filterAcceptsRow(int source_row, const QModelIndex &) const
+bool ProfileSortModel::filterAcceptsRow(int source_row, const QModelIndex &source_parent) const
 {
     bool accept = true;
-    QModelIndex idx = sourceModel()->index(source_row, ProfileModel::COL_NAME);
+    QModelIndex idx = sourceModel()->index(source_row, ProfileModel::COL_NAME, source_parent);
 
     if (ft_ != ProfileSortModel::AllProfiles)
     {
@@ -197,7 +208,11 @@ bool ProfileSortModel::filterAcceptsRow(int source_row, const QModelIndex &) con
 
     if (ftext_.length() > 0)
     {
-        QString name = idx.data().toString();
+        // Match the profile's own name only. Recursive filtering keeps the
+        // parents leading to a match, and hides non-matching sub-profiles.
+        const ProfileModel *model = qobject_cast<const ProfileModel *>(sourceModel());
+        const ProfileItem *item = model ? model->getProfile(idx) : Q_NULLPTR;
+        QString name = item ? item->getLeafName() : idx.data().toString();
         if (! name.contains(ftext_, Qt::CaseInsensitive))
             accept = false;
     }
@@ -206,7 +221,7 @@ bool ProfileSortModel::filterAcceptsRow(int source_row, const QModelIndex &) con
 }
 
 ProfileModel::ProfileModel(QObject * parent) :
-    QAbstractTableModel(parent)
+    QAbstractItemModel(parent)
 {
     /* Set filenames for profiles */
     GList *files, *file;
@@ -238,9 +253,17 @@ void ProfileModel::fillTable()
 
     for (GList* cur = profile_get_list(); cur; cur = cur->next) {
         profile_def* profile = static_cast<profile_def*>(cur->data);
+        profile_items_ << new ProfileItem(profile);
+    }
 
-        ProfileItem* item = new ProfileItem(profile);
-        profile_items_ << item;
+    // The list is not sorted, so link the parents before their children
+    QList<ProfileItem*> items = profile_items_;
+    std::stable_sort(items.begin(), items.end(), [](const ProfileItem* a, const ProfileItem* b) {
+        return a->getReference().count('/') < b->getReference().count('/');
+    });
+    foreach (ProfileItem* item, items)
+    {
+        linkParent(item, item->getReference());
 
         // Store current profile
         if ((item->getName().compare(currentProfile) == 0) && !item->isGlobal())
@@ -261,9 +284,79 @@ bool ProfileModel::userProfilesExist() const
     return false;
 }
 
-int ProfileModel::rowCount(const QModelIndex &) const
+ProfileItem *ProfileModel::itemAt(const QModelIndex &index) const
 {
-    return static_cast<int>(profile_items_.count());
+    return index.isValid() ? static_cast<ProfileItem *>(index.internalPointer()) : Q_NULLPTR;
+}
+
+QList<ProfileItem *> ProfileModel::children(const ProfileItem *parent) const
+{
+    QList<ProfileItem *> result;
+    foreach (ProfileItem *item, profile_items_)
+    {
+        if (item->parent() == parent)
+            result << item;
+    }
+    return result;
+}
+
+QModelIndex ProfileModel::indexOf(const ProfileItem *item, int column) const
+{
+    if (!item)
+        return QModelIndex();
+
+    qsizetype row = children(item->parent()).indexOf(item);
+    return row < 0 ? QModelIndex() : createIndex(static_cast<int>(row), column, item);
+}
+
+// Set the parent from the full profile name. If the parent is not found the
+// full name is used as leaf name.
+void ProfileModel::linkParent(ProfileItem *item, const QString &name) const
+{
+    ProfileItem *parent = Q_NULLPTR;
+    if (name.contains('/'))
+    {
+        int row = findByNameAndVisibility(name.section('/', 0, -2), item->isGlobal());
+        if (row >= 0)
+            parent = profile_items_[row];
+    }
+    item->setParent(parent);
+    item->setName(parent ? name.section('/', -1) : name);
+}
+
+void ProfileModel::removeItem(ProfileItem *item)
+{
+    QModelIndex idx = indexOf(item);
+    beginRemoveRows(idx.parent(), idx.row(), idx.row());
+    profile_items_.removeOne(item);
+    delete item;
+    endRemoveRows();
+}
+
+int ProfileModel::rowCount(const QModelIndex &parent) const
+{
+    if (parent.isValid() && parent.column() != COL_NAME)
+        return 0;
+
+    return static_cast<int>(children(itemAt(parent)).count());
+}
+
+QModelIndex ProfileModel::index(int row, int column, const QModelIndex &parent) const
+{
+    if (column < 0 || column >= _LAST_ENTRY || (parent.isValid() && parent.column() != COL_NAME))
+        return QModelIndex();
+
+    QList<ProfileItem *> items = children(itemAt(parent));
+    if (row < 0 || row >= items.count())
+        return QModelIndex();
+
+    return createIndex(row, column, items.at(row));
+}
+
+QModelIndex ProfileModel::parent(const QModelIndex &index) const
+{
+    ProfileItem *item = itemAt(index);
+    return item ? indexOf(item->parent()) : QModelIndex();
 }
 
 int ProfileModel::columnCount(const QModelIndex &) const
@@ -273,12 +366,12 @@ int ProfileModel::columnCount(const QModelIndex &) const
 
 QVariant ProfileModel::dataDisplay(const QModelIndex &index) const
 {
-    ProfileItem* item = profile_items_[index.row()];
+    ProfileItem* item = itemAt(index);
 
     switch (index.column())
     {
     case COL_NAME:
-        return item->getName();
+        return item->getLeafName();
     case COL_TYPE:
         return item->getType();
     case COL_AUTO_SWITCH_FILTER:
@@ -292,19 +385,33 @@ QVariant ProfileModel::dataDisplay(const QModelIndex &index) const
 
 QVariant ProfileModel::dataFontRole(const QModelIndex &index) const
 {
-    ProfileItem* item = profile_items_[index.row()];
+    ProfileItem* item = itemAt(index);
 
     QFont font;
 
     if (item->isGlobal())
         font.setItalic(true);
-    else if ((current_profile_ != Q_NULLPTR) && (current_profile_->getName().compare(item->getName()) == 0))
+    else if (item == current_profile_)
         font.setBold(true);
 
     if (item->isDeleted())
         font.setStrikeOut(true);
 
     return font;
+}
+
+// The profile has a directory, at its reference
+static bool onDisk(const ProfileItem* item)
+{
+    return item->getStatus() == ProfileItem::StatusType::Existing || item->getStatus() == ProfileItem::StatusType::Changed;
+}
+
+// Profile names that only differ in case clash on case-insensitive file
+// systems. Allow this only for profiles that already exist with such names.
+static Qt::CaseSensitivity nameCase(const ProfileItem* a, const ProfileItem* b)
+{
+    return (onDisk(a) && onDisk(b) && a->getReference().compare(b->getReference(), Qt::CaseInsensitive) == 0) ?
+           Qt::CaseSensitive : Qt::CaseInsensitive;
 }
 
 bool ProfileModel::isDataValid(QString& err)
@@ -316,7 +423,7 @@ bool ProfileModel::isDataValid(QString& err)
         if (item->isDeleted())
             continue;
 
-        if (!checkNameValidity(item->getName(), err))
+        if (!checkNameValidity(item->getLeafName(), err))
             return false;
 
         foreach(ProfileItem* dup_item, profile_items_)
@@ -325,14 +432,16 @@ bool ProfileModel::isDataValid(QString& err)
             if (item == dup_item)
                 continue;
 
+            // Deleted profiles free their names before any new names are used
+            if (dup_item->isDeleted())
+                continue;
+
             // Ensure matching "scope"
             if (item->isGlobal() == dup_item->isGlobal())
             {
-                // Can't have multiple matching personal profile names or
-                // renaming a profile to an existing profile's name.
-                if ((item->getName().compare(dup_item->getName()) == 0) ||
-                    (item->getStatus() == ProfileItem::StatusType::Changed && item->getReference().compare(dup_item->getName()) == 0) ||
-                    (dup_item->getStatus() == ProfileItem::StatusType::Changed && item->getName().compare(dup_item->getReference()) == 0))
+                // Can't have multiple matching personal profile names
+                Qt::CaseSensitivity cs = nameCase(item, dup_item);
+                if (item->getName().compare(dup_item->getName(), cs) == 0)
                 {
                     err = tr("Duplicate profile name (%1)").arg(item->getName());
                     return false;
@@ -346,22 +455,20 @@ bool ProfileModel::isDataValid(QString& err)
 
 bool ProfileModel::checkDuplicate(const QModelIndex &index, bool isOriginalToDuplicate) const
 {
-    ProfileItem* item = profile_items_[index.row()];
+    ProfileItem* item = itemAt(index);
     if (!isOriginalToDuplicate && (item->getStatus() == ProfileItem::StatusType::Existing))
         return false;
 
-    for (int cnt = 0; cnt < rowCount(); cnt++)
+    foreach (ProfileItem* dupItem, profile_items_)
     {
-        if (cnt == index.row())
+        if (dupItem == item || dupItem->isDeleted())
             continue;
-
-        ProfileItem* dupItem = profile_items_[cnt];
 
         // Ensure matching "scope"
         if (item->isGlobal() == dupItem->isGlobal())
         {
-            if ((item->getName().compare(dupItem->getName()) == 0) ||
-                (item->getStatus() == ProfileItem::StatusType::Changed && item->getReference().compare(dupItem->getName()) == 0))
+            Qt::CaseSensitivity cs = nameCase(item, dupItem);
+            if (item->getName().compare(dupItem->getName(), cs) == 0)
             {
                 if (isOriginalToDuplicate)
                 {
@@ -373,10 +480,6 @@ bool ProfileModel::checkDuplicate(const QModelIndex &index, bool isOriginalToDup
                     return true;
                 }
             }
-            else if (dupItem->getStatus() == ProfileItem::StatusType::Changed && item->getName().compare(dupItem->getReference()) == 0)
-            {
-                return true;
-            }
         }
     }
 
@@ -385,7 +488,7 @@ bool ProfileModel::checkDuplicate(const QModelIndex &index, bool isOriginalToDup
 
 QVariant ProfileModel::dataBackgroundRole(const QModelIndex &index) const
 {
-    ProfileItem* item = profile_items_[index.row()];
+    ProfileItem* item = itemAt(index);
 
     if (item->isDeleted())
         return ThemeManager::instance()->color(ThemeManager::PacketsInactive);
@@ -394,7 +497,7 @@ QVariant ProfileModel::dataBackgroundRole(const QModelIndex &index) const
     {
         /* Highlights erroneous line */
         QString ignore;
-        if (item->isDeleted() || checkDuplicate(index) || !checkNameValidity(item->getName(), ignore))
+        if (item->isDeleted() || checkDuplicate(index) || !checkNameValidity(item->getLeafName(), ignore))
             return ThemeManager::instance()->color(ThemeManager::FilterInvalid);
 
         /* Highlights line, which has been duplicated by another index */
@@ -407,7 +510,7 @@ QVariant ProfileModel::dataBackgroundRole(const QModelIndex &index) const
 
 QVariant ProfileModel::dataForegroundRole(const QModelIndex &index) const
 {
-    ProfileItem* item = profile_items_[index.row()];
+    ProfileItem* item = itemAt(index);
 
     if (item->isDeleted())
         return QApplication::palette().color(QPalette::Disabled, QPalette::Text);
@@ -421,7 +524,7 @@ QVariant ProfileModel::dataForegroundRole(const QModelIndex &index) const
 
 QVariant ProfileModel::dataToolTipRole(const QModelIndex& index) const
 {
-    ProfileItem* item = profile_items_[index.row()];
+    ProfileItem* item = itemAt(index);
 
     if (item->isGlobal())
         return tr("This is a system provided profile");
@@ -438,23 +541,11 @@ QVariant ProfileModel::dataPath(const QModelIndex &index, QString& profilePath) 
     if (!index.isValid())
         return QVariant();
 
-    ProfileItem* item = profile_items_[index.row()];
+    ProfileItem* item = itemAt(index);
 
+    // Renamed and deleted profiles free their names, so only another profile can have it
     if (checkDuplicate(index))
-    {
-        // See if one is being renamed to an already existing name.
-        for (int dup = 0; dup < profile_items_.count(); dup++)
-        {
-            if (dup == index.row())
-                continue;
-
-            ProfileItem* dup_item = profile_items_[dup];
-            if (dup_item && dup_item->getReference().compare(item->getName()) == 0)
-                return tr("A profile change for this name is pending (See: %1)").arg(dup_item->getName());
-        }
-
         return tr("A profile already exists with this name");
-    }
 
     if (item->isDeleted())
     {
@@ -474,8 +565,12 @@ QVariant ProfileModel::dataPath(const QModelIndex &index, QString& profilePath) 
         return tr("The %1 profile is being deleted").arg(profileName);
     }
 
+    // An imported profile is stored when it is imported, at its reference
     if (item->isImport())
+    {
+        profilePath = item->getProfilePath(item->getReference());
         return tr("Imported profile");
+    }
 
     if (item->isDefault())
     {
@@ -494,7 +589,7 @@ QVariant ProfileModel::dataPath(const QModelIndex &index, QString& profilePath) 
         {
             QString errMsg;
 
-            if (! checkNameValidity(item->getName(), errMsg))
+            if (! checkNameValidity(item->getLeafName(), errMsg))
                 return errMsg;
 
             return tr("Created from default settings");
@@ -502,12 +597,15 @@ QVariant ProfileModel::dataPath(const QModelIndex &index, QString& profilePath) 
     case ProfileItem::StatusType::Changed:
         {
             QString msg;
-            if (!checkNameValidity(item->getName(), msg))
+            if (!checkNameValidity(item->getLeafName(), msg))
                 return msg;
 
             if (item->getReference().compare(item->getName()))
             {
                 profilePath = item->getProfilePath(item->getReference());
+                // Moved with its parent or on its own, keeping its own name
+                if (item->getLeafName().compare(item->getReference().section('/', -1)) == 0)
+                    return tr("Moved from: %1").arg(item->getReference());
                 return tr("Renamed from: %1").arg(item->getReference());
             }
 
@@ -529,16 +627,23 @@ QVariant ProfileModel::dataPath(const QModelIndex &index, QString& profilePath) 
                 /* find a non-global, non-default profile which could be referenced by this one. Those are the only
                     * ones which could be renamed or deleted */
                 ProfileItem* refItem = Q_NULLPTR;
-                int row = findByNameAndVisibility(item->getReference(), false, true);
-                if (row >= 0)
-                    refItem = profile_items_[row];
+                // Prefer the copied profile over another one given its name
+                foreach (int row, findAllByNameAndVisibility(item->getReference(), false, true))
+                {
+                    ProfileItem* found = profile_items_[row];
+                    bool copied = onDisk(found) && found->getReference().compare(item->getReference()) == 0;
+                    if (!refItem || copied)
+                        refItem = found;
+                    if (copied)
+                        break;
+                }
 
                 /* The reference is itself a copy of the original, therefore it is not accepted */
                 if ((refItem->getStatus() == ProfileItem::StatusType::Copy || refItem->getStatus() == ProfileItem::StatusType::New) && refItem->getName().compare(item->getReference()) != 0)
                     refItem = Q_NULLPTR;
 
                 /* found no other profile, original one had to be deleted */
-                if (!refItem || row == index.row() || (refItem->isDeleted()))
+                if (!refItem || refItem == item || (refItem->isDeleted()))
                 {
                     appendix = tr("deleted");
                 }
@@ -566,7 +671,7 @@ QVariant ProfileModel::data(const QModelIndex &index, int role) const
     if (!index.isValid())
         return QVariant();
 
-    ProfileItem* item = profile_items_[index.row()];
+    ProfileItem* item = itemAt(index);
 
     switch (role)
     {
@@ -615,17 +720,19 @@ QVariant ProfileModel::headerData(int section, Qt::Orientation orientation, int 
 Qt::ItemFlags ProfileModel::flags(const QModelIndex &index) const
 {
     if (!index.isValid())
-        return Qt::ItemFlags();
+        return Qt::ItemIsDropEnabled;
 
-    ProfileItem* item = profile_items_[index.row()];
+    ProfileItem* item = itemAt(index);
 
-    Qt::ItemFlags fl = QAbstractTableModel::flags(index);
+    Qt::ItemFlags fl = QAbstractItemModel::flags(index);
 
     switch(index.column())
     {
     case COL_NAME:
         if (!item->isDefault())
             fl |= Qt::ItemIsEditable;
+        if (!item->isDefault() && !item->isGlobal() && !item->isDeleted())
+            fl |= Qt::ItemIsDragEnabled | Qt::ItemIsDropEnabled;
         break;
     case COL_AUTO_SWITCH_FILTER:
         fl |= Qt::ItemIsEditable;
@@ -635,13 +742,13 @@ Qt::ItemFlags ProfileModel::flags(const QModelIndex &index) const
     return fl;
 }
 
-int ProfileModel::findByName(const QString& name)
+QModelIndex ProfileModel::findByName(const QString& name)
 {
     int row = findByNameAndVisibility(name, false);
     if (row < 0)
         row = findByNameAndVisibility(name, true);
 
-    return row;
+    return row < 0 ? QModelIndex() : indexOf(profile_items_[row]);
 }
 
 const ProfileItem* ProfileModel::getPersonalProfile(const QString& name)
@@ -654,13 +761,19 @@ const ProfileItem* ProfileModel::getPersonalProfile(const QString& name)
 }
 
 
-int ProfileModel::findByNameAndVisibility(const QString& name, bool isGlobal, bool searchReference) const
+int ProfileModel::findByNameAndVisibility(const QString& name, bool isGlobal, bool searchReference, Qt::CaseSensitivity cs) const
 {
-    QList<int> result = findAllByNameAndVisibility(name, isGlobal, searchReference);
+    // A deleted profile may share its name with another one, prefer the other one
+    QList<int> result = findAllByNameAndVisibility(name, isGlobal, searchReference, cs);
+    foreach (int row, result)
+    {
+        if (!profile_items_[row]->isDeleted())
+            return row;
+    }
     return result.count() == 0 ? -1 : result.at(0);
 }
 
-QList<int> ProfileModel::findAllByNameAndVisibility(const QString& name, bool isGlobal, bool searchReference) const
+QList<int> ProfileModel::findAllByNameAndVisibility(const QString& name, bool isGlobal, bool searchReference, Qt::CaseSensitivity cs) const
 {
     QList<int> result;
 
@@ -669,7 +782,7 @@ QList<int> ProfileModel::findAllByNameAndVisibility(const QString& name, bool is
         ProfileItem* item = profile_items_[cnt];
         if (item->isGlobal() == isGlobal)
         {
-            if (name.compare(item->getName()) == 0 || (searchReference && name.compare(item->getReference()) == 0))
+            if (name.compare(item->getName(), cs) == 0 || (searchReference && name.compare(item->getReference(), cs) == 0))
                 result << cnt;
         }
     }
@@ -687,32 +800,33 @@ QModelIndex ProfileModel::addNewProfile(QString name, QString reference, bool is
 {
     int cnt = 1;
     QString newName = name;
-    while (findByNameAndVisibility(newName) >= 0)
+    while (findByNameAndVisibility(newName, false, false, Qt::CaseInsensitive) >= 0)
     {
         newName = QStringLiteral("%1 %2").arg(name, QString::number(cnt));
         cnt++;
     }
 
-    int row = static_cast<int>(profile_items_.count());
-    beginInsertRows(QModelIndex(), row, row);
+    // Imported profiles already exist on disk, so they can be renamed and deleted like existing ones
+    ProfileItem* item = new ProfileItem(newName, reference, isImport ? ProfileItem::StatusType::Existing : ProfileItem::StatusType::New,
+                                        isGlobal, fromGlobal, isImport);
+    linkParent(item, newName);
 
-
-    ProfileItem* item = new ProfileItem(newName, reference, ProfileItem::StatusType::New, isGlobal, fromGlobal, isImport);
+    int row = static_cast<int>(children(item->parent()).count());
+    beginInsertRows(indexOf(item->parent()), row, row);
     profile_items_ << item;
-
     endInsertRows();
 
-    return index(row, COL_NAME);
+    return indexOf(item);
 }
 
 
 // NOLINTNEXTLINE(misc-no-recursion)
-QModelIndex ProfileModel::duplicateEntry(QModelIndex idx, ProfileItem::StatusType new_status)
+QModelIndex ProfileModel::duplicateEntry(QModelIndex idx, ProfileItem::StatusType new_status, const QString &name)
 {
     if (!idx.isValid())
         return QModelIndex();
 
-    ProfileItem* item = profile_items_[idx.row()];
+    ProfileItem* item = itemAt(idx);
 
     /* this is a copy from a personal profile, check if the original has been a
      * new profile or a preexisting one. In the case of a new profile, restart
@@ -720,11 +834,11 @@ QModelIndex ProfileModel::duplicateEntry(QModelIndex idx, ProfileItem::StatusTyp
     if (item->getStatus() == ProfileItem::StatusType::Copy && !item->isGlobal())
     {
         int row = findByNameAndVisibility(item->getReference(), false);
-        ProfileItem* copyItem = profile_items_[row];
+        ProfileItem* copyItem = (row >= 0) ? profile_items_[row] : Q_NULLPTR;
         if (copyItem && copyItem->getStatus() == ProfileItem::StatusType::New)
         {
             // We recurse here, but our depth is limited
-            return duplicateEntry(index(row, ProfileModel::COL_NAME), ProfileItem::StatusType::New);
+            return duplicateEntry(indexOf(copyItem), ProfileItem::StatusType::New, name);
         }
     }
 
@@ -751,112 +865,74 @@ QModelIndex ProfileModel::duplicateEntry(QModelIndex idx, ProfileItem::StatusTyp
     QRegularExpression rx("\\s+(\\(\\s*" + tr("copy", "noun") + "\\s*\\d*\\))");
     parentName.replace(rx, "");
 
-    QString new_name;
     /* if copy is global and name has not been used before, use that, else create first copy */
-    if (item->isGlobal() && findByNameAndVisibility(parentName) < 0)
-        new_name = QString(item->getName());
-    else
-        new_name = QStringLiteral("%1 (%2)").arg(parentName, tr("copy", "noun"));
-
-    /* check if copy already exists and iterate, until an unused version is found */
-    int cnt = 1;
-    while (findByNameAndVisibility(new_name) >= 0)
-    {
-        new_name = QStringLiteral("%1 (%2 %3)").arg(parentName, tr("copy", "noun"), QString::number(cnt));
-        cnt++;
-    }
+    const QString first_name = (item->isGlobal() && findByNameAndVisibility(parentName, false, false, Qt::CaseInsensitive) < 0)
+                                   ? parentName
+                                   : QStringLiteral("%1 (%2)").arg(parentName, tr("copy", "noun"));
+    /* iterate until an unused version is found */
+    QString new_name = !name.isEmpty() ? name : uniqueName(
+        [&](int n) {
+            return n == 0 ? first_name
+                          : QStringLiteral("%1 (%2 %3)").arg(parentName, tr("copy", "noun"), QString::number(n));
+        },
+        [this](const QString &candidate) { return findByNameAndVisibility(candidate, false, false, Qt::CaseInsensitive) >= 0; });
 
     /* if this would be a copy, but the original is already a new one, this is a copy as well */
     if (new_status == ProfileItem::StatusType::Copy && item->getStatus() == ProfileItem::StatusType::New)
         new_status = ProfileItem::StatusType::New;
 
-    int row = static_cast<int>(profile_items_.count());
-    beginInsertRows(QModelIndex(), row, row);
+    /* a copy of a global sub-profile keeps its path, so it still includes the global profile */
+    new_name = addParents(new_name, false);
 
     ProfileItem* newItem = new ProfileItem(new_name, parent, new_status, false, item->isFromGlobal() ? true : item->isGlobal(), item->isImport());
-    profile_items_ << newItem;
+    linkParent(newItem, new_name);
 
+    int row = static_cast<int>(children(newItem->parent()).count());
+    beginInsertRows(indexOf(newItem->parent()), row, row);
+    profile_items_ << newItem;
     endInsertRows();
 
+    // Copy the sub-profiles as well, except those deleted on their own
+    foreach (ProfileItem* child, children(item))
+    {
+        if (!child->isDeleted() || item->isDeleted())
+            duplicateEntry(indexOf(child), ProfileItem::StatusType::Copy, QStringLiteral("%1/%2").arg(newItem->getName(), child->getLeafName()));
+    }
+
     /* return the index of the profile */
-    return index(row, COL_NAME);
+    return indexOf(newItem);
 }
 
 void ProfileModel::deleteEntries(QModelIndexList idcs)
 {
-    if (idcs.count() == 0)
-        return;
-
-    QList<int> indeces;
-    foreach (QModelIndex idx, idcs)
+    // Collect the selected personal profiles and all their children
+    QList<ProfileItem*> items;
+    foreach (QModelIndex idx, withChildren(idcs))
     {
-        // Remove any global profiles from the list
-        if (! indeces.contains(idx.row()) && ! idx.data(ProfileModel::DATA_IS_GLOBAL).toBool())
-            indeces << idx.row();
+        ProfileItem* item = itemAt(idx);
+        if (!item->isGlobal())
+            items << item;
     }
 
-    // Security blanket. This ensures, that we start deleting from the end and do not get any issues iterating the list
-    std::sort(indeces.begin(), indeces.end(), std::greater<int>());
+    // Handle children before their parents
+    std::sort(items.begin(), items.end(), [](const ProfileItem* a, const ProfileItem* b) {
+        return a->getName().count('/') > b->getName().count('/');
+    });
 
-    int start = indeces.last();
-    int end = indeces.first();
-    foreach (int row, indeces)
+    foreach (ProfileItem* item, items)
     {
-        ProfileItem* item = profile_items_[row];
-        if (item->isDefault())
+        if ((item->getStatus() == ProfileItem::StatusType::New || item->getStatus() == ProfileItem::StatusType::Copy) &&
+            children(item).isEmpty())
         {
-            item->setForDeletion();
+            // If it was just created, remove it
+            removeItem(item);
+            continue;
         }
-        else
-        {
-            switch (item->getStatus())
-            {
-            case ProfileItem::StatusType::New:
-            case ProfileItem::StatusType::Copy:
-            {
-                beginRemoveRows(QModelIndex(), start, end);
 
-                // If it was just created, remove it
-                delete profile_items_.takeAt(row);
-                endRemoveRows();
-                break;
-            }
-            default:
-            {
-                bool foundDuplicate = false;
-
-                // Check if there is a new duplicate of this profile, so that one can be removed instead of the original one
-                for (int duprow = 0; duprow < rowCount(); duprow++)
-                {
-                    if (duprow == row)
-                        continue;
-
-                    ProfileItem* dupItem = profile_items_[duprow];
-                    if ((dupItem->getName().compare(item->getName()) == 0) && (dupItem->isGlobal() == item->isGlobal()))
-                    {
-                        if (dupItem->getStatus() != ProfileItem::StatusType::Existing)
-                        {
-                            foundDuplicate = true;
-                            beginRemoveRows(QModelIndex(), start, end);
-                            // If there is a duplicate, remove it
-                            delete profile_items_.takeAt(duprow);
-                            endRemoveRows();
-                            break;
-                        }
-                    }
-                }
-
-                // Mark it for deletion
-                if (!foundDuplicate)
-                    item->setForDeletion();
-                break;
-            }
-            }
-
-        }
+        // Mark it for deletion
+        item->setForDeletion();
+        emit dataChanged(indexOf(item, COL_NAME), indexOf(item, columnCount() - 1));
     }
-
-    emit dataChanged(index(start, COL_NAME), index(end, columnCount() - 1));
 }
 
 bool ProfileModel::restoreEntries(QModelIndexList idcs)
@@ -864,13 +940,16 @@ bool ProfileModel::restoreEntries(QModelIndexList idcs)
     bool restored = false;
     foreach(QModelIndex idx, idcs)
     {
-        ProfileItem* item = profile_items_[idx.row()];
-        if (item->isDeleted())
+        // Restore deleted parents as well
+        for (ProfileItem* item = itemAt(idx); item; item = item->parent())
         {
-            // Reset the profile status
-            item->setName(item->getName());
-            emit dataChanged(index(idx.row(), ProfileModel::COL_NAME), index(idx.row(), columnCount() - 1));
-            restored = true;
+            if (item->isDeleted())
+            {
+                // Reset the profile status
+                item->setName(item->getLeafName());
+                emit dataChanged(indexOf(item, COL_NAME), indexOf(item, columnCount() - 1));
+                restored = true;
+            }
         }
     }
 
@@ -886,12 +965,12 @@ QModelIndex ProfileModel::activeProfile() const
     foreach(int row, rows)
     {
         ProfileItem* item = profile_items_[row];
-        if (item->isGlobal() || checkDuplicate(index(row, ProfileModel::COL_NAME)))
+        if (item->isGlobal() || checkDuplicate(indexOf(item)))
             return QModelIndex();
 
         if ((current_profile_->getName().compare(item->getName()) == 0 && (item->getStatus() == ProfileItem::StatusType::Existing || item->isDefault())) ||
             (current_profile_->getName().compare(item->getReference()) == 0 && item->getStatus() == ProfileItem::StatusType::Changed))
-            return index(row, ProfileModel::COL_NAME);
+            return indexOf(item);
     }
 
     return QModelIndex();
@@ -910,7 +989,7 @@ bool ProfileModel::setData(const QModelIndex &cur_index, const QVariant &value, 
         return true;
     }
 
-    ProfileItem* item = profile_items_[cur_index.row()];
+    ProfileItem* item = itemAt(cur_index);
 
     switch (cur_index.column())
     {
@@ -918,21 +997,169 @@ bool ProfileModel::setData(const QModelIndex &cur_index, const QVariant &value, 
         if (value.toString().isEmpty())
             return false;
 
+        // There is only one Default profile
+        if (!item->parent() && value.toString().compare(DEFAULT_PROFILE, Qt::CaseInsensitive) == 0)
+            return false;
+
         if (!item->isDefault())
         {
             item->setName(value.toString());
-            emit dataChanged(index(0, COL_NAME),
-                                   index(rowCount()-1, COL_NAME));
+            emit dataChanged(cur_index, cur_index);
         }
         break;
     case COL_AUTO_SWITCH_FILTER:
         item->setAutoSwitchFilter(value.toString());
-        emit dataChanged(index(cur_index.row(), COL_AUTO_SWITCH_FILTER),
-                         index(cur_index.row(), COL_AUTO_SWITCH_FILTER));
+        emit dataChanged(cur_index, cur_index);
         break;
     }
 
     return true;
+}
+
+Qt::DropActions ProfileModel::supportedDropActions() const
+{
+    return Qt::MoveAction;
+}
+
+QStringList ProfileModel::mimeTypes() const
+{
+    return QStringList() << profileMimeType;
+}
+
+QMimeData *ProfileModel::mimeData(const QModelIndexList &indexes) const
+{
+    QByteArray encoded;
+    QDataStream stream(&encoded, QIODevice::WriteOnly);
+    foreach (QModelIndex idx, indexes)
+    {
+        if (idx.column() == COL_NAME)
+            stream << reinterpret_cast<quintptr>(itemAt(idx));
+    }
+
+    QMimeData *data = new QMimeData();
+    data->setData(profileMimeType, encoded);
+    return data;
+}
+
+// Only accept items from this model
+QList<ProfileItem *> ProfileModel::draggedItems(const QMimeData *data) const
+{
+    QList<ProfileItem *> items;
+    QByteArray encoded = data->data(profileMimeType);
+    QDataStream stream(&encoded, QIODevice::ReadOnly);
+    while (!stream.atEnd())
+    {
+        quintptr ptr;
+        stream >> ptr;
+        foreach (ProfileItem *item, profile_items_)
+        {
+            if (reinterpret_cast<quintptr>(item) == ptr)
+                items << item;
+        }
+    }
+    return items;
+}
+
+bool ProfileModel::canMove(const ProfileItem *item, const ProfileItem *target) const
+{
+    if (item->isGlobal() || item->isDefault() || item->isDeleted() || item->parent() == target)
+        return false;
+
+    if (target && (target->isGlobal() || target->isDefault() || target->isDeleted()))
+        return false;
+
+    // Cannot move a profile into itself or one of its children
+    for (const ProfileItem *p = target; p; p = p->parent())
+    {
+        if (p == item)
+            return false;
+    }
+
+    // Do not move deeper than the maximum number of levels
+    qsizetype levels = 0;
+    foreach (QModelIndex idx, withChildren({indexOf(item)}))
+        levels = qMax(levels, itemAt(idx)->getName().count('/') - item->getName().count('/') + 1);
+    if ((target ? target->getName().count('/') + 1 : 0) + levels > PROFILE_MAX_DEPTH)
+        return false;
+
+    // Deleted profiles free their names before any new names are used
+    QString name = target ? QStringLiteral("%1/%2").arg(target->getName(), item->getLeafName()) : item->getLeafName();
+    int row = findByNameAndVisibility(name, false, false, Qt::CaseInsensitive);
+    return row < 0 || profile_items_[row]->isDeleted();
+}
+
+// Keep the hierarchy of the dragged profiles: a profile below another
+// dragged profile is moved into the nearest one of them.
+static ProfileItem *dropParent(const ProfileItem *item, const QList<ProfileItem *> &items, ProfileItem *target)
+{
+    for (ProfileItem *p = item->parent(); p; p = p->parent())
+    {
+        if (items.contains(p))
+            return p;
+    }
+    return target;
+}
+
+bool ProfileModel::canDropMimeData(const QMimeData *data, Qt::DropAction action, int, int, const QModelIndex &parent) const
+{
+    if (action != Qt::MoveAction)
+        return false;
+
+    // Cannot move profiles into one of themselves
+    ProfileItem *target = itemAt(parent);
+    QList<ProfileItem *> items = draggedItems(data);
+    for (ProfileItem *p = target; p; p = p->parent())
+    {
+        if (items.contains(p))
+            return false;
+    }
+
+    // Move all the dragged profiles or none of them
+    QStringList names;
+    foreach (ProfileItem *item, items)
+    {
+        ProfileItem *newParent = dropParent(item, items, target);
+        if (item->parent() == newParent)
+            continue;
+
+        QString name = newParent ? QStringLiteral("%1/%2").arg(newParent->getName(), item->getLeafName()) : item->getLeafName();
+        if (!canMove(item, newParent) || names.contains(name, Qt::CaseInsensitive))
+            return false;
+        names << name;
+    }
+    return !names.isEmpty();
+}
+
+bool ProfileModel::dropMimeData(const QMimeData *data, Qt::DropAction action, int row, int column, const QModelIndex &parent)
+{
+    if (!canDropMimeData(data, action, row, column, parent))
+        return false;
+
+    ProfileItem *target = itemAt(parent);
+    QList<ProfileItem *> items = draggedItems(data);
+    bool moved = false;
+
+    foreach (ProfileItem *item, items)
+    {
+        ProfileItem *newParent = dropParent(item, items, target);
+        if (!canMove(item, newParent))
+            continue;
+
+        QModelIndex idx = indexOf(item);
+        int newRow = static_cast<int>(children(newParent).count());
+        if (!beginMoveRows(idx.parent(), idx.row(), idx.row(), indexOf(newParent), newRow))
+            continue;
+
+        // Moving the item last in the list makes it the last child of the new parent
+        profile_items_.move(profile_items_.indexOf(item), profile_items_.count() - 1);
+        item->setParent(newParent);
+        endMoveRows();
+
+        emit dataChanged(indexOf(item, COL_NAME), indexOf(item, columnCount() - 1));
+        moved = true;
+    }
+
+    return moved;
 }
 
 bool ProfileModel::copyTempToProfile(QString tempPath, QString profilePath, bool& wasEmpty)
@@ -947,7 +1174,7 @@ bool ProfileModel::copyTempToProfile(QString tempPath, QString profilePath, bool
     tempProfile.setFilter(QDir::Files | QDir::Hidden | QDir::NoSymLinks);
     QFileInfoList files = tempProfile.entryInfoList();
     if (files.count() <= 0)
-        return false;
+        return true; // An empty profile
 
     int created = 0;
     foreach (QFileInfo finfo, files)
@@ -992,8 +1219,19 @@ QFileInfoList ProfileModel::uniquePaths(QFileInfoList lst)
 }
 
 // NOLINTNEXTLINE(misc-no-recursion)
-QFileInfoList ProfileModel::filterProfilePath(QString path, QFileInfoList ent, bool fromZip)
+QFileInfoList ProfileModel::filterProfilePath(QString path, QFileInfoList ent, bool fromZip, bool inProfile)
 {
+    auto hasConfig = [](const QString &dir) {
+        QDir fPath(dir);
+        fPath.setFilter(QDir::Files | QDir::NoSymLinks);
+        foreach (QFileInfo fEntry, fPath.entryInfoList())
+        {
+            if (config_file_exists_with_entries(fEntry.absoluteFilePath().toUtf8().constData(), '#'))
+                return true;
+        }
+        return false;
+    };
+
     QFileInfoList result = ent;
     QDir temp(path);
     temp.setSorting(QDir::Name);
@@ -1001,56 +1239,113 @@ QFileInfoList ProfileModel::filterProfilePath(QString path, QFileInfoList ent, b
     QFileInfoList entries = temp.entryInfoList();
     if (! fromZip)
         entries << QFileInfo(path);
+
+    // Directories in a zip are exported profiles, and sub-folders of a profile
+    // are sub-profiles, also when empty
+    bool parentIsProfile = fromZip || inProfile || hasConfig(path);
     foreach (QFileInfo entry, entries)
     {
-        QDir fPath(entry.absoluteFilePath());
-        fPath.setSorting(QDir::Name);
-        fPath.setFilter(QDir::Files | QDir::NoSymLinks);
-        QFileInfoList fEntries = fPath.entryInfoList();
-        bool found = false;
-        for (int cnt = 0; cnt < fEntries.count() && ! found; cnt++)
-        {
-            if (config_file_exists_with_entries(fEntries[cnt].absoluteFilePath().toUtf8().constData(), '#'))
-                 found = true;
-        }
-
-        if (found)
-        {
+        bool isProfile = parentIsProfile || hasConfig(entry.absoluteFilePath());
+        if (isProfile)
             result.append(entry);
-        }
-        else
-        {
-            if (!filePathsMatch(path, entry.absoluteFilePath()))
-                // We recurse here, but our depth is limited
-                result.append(filterProfilePath(entry.absoluteFilePath(), result, fromZip));
-        }
+
+        // Look for nested profiles
+        if (!filePathsMatch(path, entry.absoluteFilePath()))
+            // We recurse here, but our depth is limited
+            result.append(filterProfilePath(entry.absoluteFilePath(), QFileInfoList(), fromZip, isProfile));
     }
 
     return result;
 }
 
-#if defined(HAVE_MINIZIP) || defined(HAVE_MINIZIPNG)
-QStringList ProfileModel::exportFileList(QModelIndexList items)
+QModelIndexList ProfileModel::withChildren(const QModelIndexList &items) const
 {
-    QStringList result;
-
-    foreach(QModelIndex idx, items)
+    QModelIndexList result;
+    foreach (ProfileItem* candidate, profile_items_)
     {
-        ProfileItem* item = profile_items_[idx.row()];
-        if (item->isGlobal() || item->isDefault() ||
-            item->isDeleted() ||
-            item->isImport())
+        for (ProfileItem* p = candidate; p; p = p->parent())
+        {
+            if (items.contains(indexOf(p)))
+            {
+                result << indexOf(candidate);
+                break;
+            }
+        }
+    }
+    return result;
+}
+
+#if defined(HAVE_MINIZIP) || defined(HAVE_MINIZIPNG)
+bool ProfileModel::isExportable(const QModelIndex &idx) const
+{
+    const ProfileItem* item = itemAt(idx);
+    if (!item || item->isGlobal() || item->isDefault() || item->isDeleted() || item->isImport())
+        return false;
+
+    // A profile is stored on disk when the changes are applied
+    QString path;
+    dataPath(idx, path);
+    return !path.isEmpty();
+}
+
+QList<QPair<QString, QString>> ProfileModel::exportFileList(QModelIndexList items, QString &err)
+{
+    QList<QPair<QString, QString>> result;
+    QStringList seen;
+    QMap<QString, QString> sources;
+
+    QList<const ProfileItem*> exported;
+    foreach(QModelIndex idx, items)
+        exported << itemAt(idx);
+
+    foreach(const ProfileItem* item, exported)
+    {
+        QModelIndex idx = indexOf(const_cast<ProfileItem*>(item));
+        if (!isExportable(idx))
             continue;
 
-        QString ignoreProfile;
-        QString path = dataPath(idx, ignoreProfile).toString();
+        QString path;
+        dataPath(idx, path);
+
+        // Parents are not exported unless they are exported themselves, so
+        // the names in the archive start at the topmost exported profile
+        const ProfileItem* root = item;
+        for (const ProfileItem* p = item->parent(); p; p = p->parent())
+        {
+            if (exported.contains(p))
+                root = p;
+        }
+        QString prefix = root->getName().left(root->getName().length() - root->getLeafName().length());
+        QString zipName = item->getName().mid(prefix.length());
+
+        // Profiles with the same name from different parents would overwrite each other
+        if (sources.contains(zipName) && sources.value(zipName).compare(path) != 0)
+        {
+            err = tr("Several profiles named \"%1\" cannot be exported together. Export them separately.").arg(item->getLeafName());
+            return QList<QPair<QString, QString>>();
+        }
+        sources.insert(zipName, path);
 
         QDir temp(path);
         temp.setSorting(QDir::Name);
         temp.setFilter(QDir::Files | QDir::NoSymLinks | QDir::NoDotAndDotDot);
         QFileInfoList entries = temp.entryInfoList();
         foreach (QFileInfo fi, entries)
-            result << fi.absoluteFilePath();
+        {
+            QString name = zipName + "/" + fi.fileName();
+            if (!seen.contains(name))
+            {
+                seen << name;
+                result << qMakePair(fi.absoluteFilePath(), name);
+            }
+        }
+
+        // Export profiles without files as directories, to keep empty sub-profiles
+        if (entries.isEmpty() && !seen.contains(zipName))
+        {
+            seen << zipName;
+            result << qMakePair(path, zipName);
+        }
     }
 
     return result;
@@ -1061,24 +1356,28 @@ bool ProfileModel::exportProfiles(QString filename, QModelIndexList items, QStri
     // Write recent file for current profile before exporting
     write_profile_recent();
 
-    QStringList files = exportFileList(items);
+    QList<QPair<QString, QString>> files = exportFileList(items, err);
     if (files.count() == 0)
     {
-        err.append((tr("No profiles found to export")));
+        if (err.isEmpty())
+            err.append((tr("No profiles found to export")));
         return false;
     }
 
-    if (WiresharkZipHelper::zip(filename, files, gchar_free_to_qstring(get_profiles_dir(application_configuration_environment_prefix())) + "/") )
+    if (WiresharkZipHelper::zip(filename, files))
         return true;
 
     return false;
 }
 
 /* This check runs BEFORE the file has been unzipped! */
-bool ProfileModel::acceptFile(QString fileName, int fileSize)
+bool ProfileModel::acceptFile(QString fileName, uint64_t fileSize)
 {
     if (fileName.toLower().endsWith(".zip"))
         return false;
+
+    /* Should we skip entries that are just directories? I don't believe
+     * we add them to our archive and it may simplify the logic elsewhere. */
 
     /* Arbitrary maximum config file size accepted: 256MB */
     if (fileSize > 1024 * 1024 * 256)
@@ -1094,19 +1393,19 @@ QString ProfileModel::cleanName(QString fileName)
     return parts.join("/");
 }
 
-void ProfileModel::importProfilesFromZip(QString filename, int& skippedCnt, QStringList& importList)
+void ProfileModel::importProfilesFromZip(QString filename, int& skippedCnt, QStringList& importList, const QString& targetParent)
 {
     QTemporaryDir dir;
 
     if (dir.isValid())
     {
         WiresharkZipHelper::unzip(filename, dir.path(), &ProfileModel::acceptFile, &ProfileModel::cleanName);
-        importProfilesFromDir(dir.path(), skippedCnt, importList, true);
+        importProfilesFromDir(dir.path(), skippedCnt, importList, true, targetParent);
     }
 }
 #endif
 
-void ProfileModel::importProfilesFromDir(QString dirname, int& skippedCnt, QStringList& importList, bool fromZip)
+void ProfileModel::importProfilesFromDir(QString dirname, int& skippedCnt, QStringList& importList, bool fromZip, const QString& targetParent)
 {
     skippedCnt = 0;
     QDir profileDir(gchar_free_to_qstring(get_profiles_dir(application_configuration_environment_prefix())));
@@ -1118,18 +1417,61 @@ void ProfileModel::importProfilesFromDir(QString dirname, int& skippedCnt, QStri
     {
         QFileInfoList entries = uniquePaths(filterProfilePath(dirname, QFileInfoList(), fromZip));
 
+        // Profile names are relative to the import directory, or to its
+        // parent if the import directory is a profile itself.
+        QDir baseDir(dir);
         foreach (QFileInfo fentry, entries)
         {
-            if (fentry.fileName().length() <= 0)
+            if (filePathsMatch(fentry.absoluteFilePath(), dir.absolutePath()))
+            {
+                baseDir.cdUp();
+                break;
+            }
+        }
+
+        foreach (QFileInfo fentry, entries)
+        {
+            QString name = baseDir.relativeFilePath(fentry.absoluteFilePath());
+            if (name.length() <= 0 || name.startsWith(".."))
                 continue;
+
+            // Import below the selected profile
+            if (!targetParent.isEmpty())
+                name = targetParent + "/" + name;
+
+            if (name.count('/') >= PROFILE_MAX_DEPTH)
+            {
+                skippedCnt++;
+                continue;
+            }
 
             bool wasEmpty = true;
             bool success = false;
 
-            QString profilePath = QStringLiteral("%1/%2").arg(profileDir.absolutePath(), fentry.fileName());
+            QString profilePath = QStringLiteral("%1/%2").arg(profileDir.absolutePath(), name);
             QString tempPath = fentry.absoluteFilePath();
 
-            if (fentry.fileName().compare(DEFAULT_PROFILE, Qt::CaseInsensitive) == 0 || QFile::exists(profilePath))
+            // Renamed, moved and deleted profiles keep their directories until
+            // the changes are applied, so the directory of a parent must
+            // belong to the profile the imported profile is added to
+            bool otherParent = false;
+            for (int depth = 0; depth < name.count('/'); depth++)
+            {
+                QString parent = name.section('/', 0, depth);
+                int row = findByNameAndVisibility(parent);
+                const ProfileItem* newParent = row < 0 ? Q_NULLPTR : profile_items_[row];
+                const ProfileItem* dirOwner = Q_NULLPTR;
+                foreach (int ref, findAllByNameAndVisibility(parent, false, true))
+                {
+                    if (onDisk(profile_items_[ref]) && profile_items_[ref]->getReference().compare(parent) == 0)
+                        dirOwner = profile_items_[ref];
+                }
+                if (dirOwner ? dirOwner != newParent : newParent && onDisk(newParent))
+                    otherParent = true;
+            }
+
+            // A top-level "Default" directory is never read as a profile, nor its sub-profiles
+            if (name.section('/', 0, 0).compare(DEFAULT_PROFILE, Qt::CaseInsensitive) == 0 || QFile::exists(profilePath) || otherParent)
             {
                 skippedCnt++;
                 continue;
@@ -1138,7 +1480,7 @@ void ProfileModel::importProfilesFromDir(QString dirname, int& skippedCnt, QStri
             success = copyTempToProfile(tempPath, profilePath, wasEmpty);
             if (success)
             {
-                importList << fentry.fileName();
+                importList << name;
 
             }
             else if (! wasEmpty && QFile::exists(profilePath))
@@ -1150,16 +1492,60 @@ void ProfileModel::importProfilesFromDir(QString dirname, int& skippedCnt, QStri
 
     }
 
-    // Now add the successfully imported profiles
+    // Now add the successfully imported profiles, parents first
+    importList.sort();
     foreach(QString newProfile, importList)
+    {
+        addParents(newProfile, true);
         addNewProfile(newProfile, newProfile, false, false, true);
+    }
+}
+
+QString ProfileModel::addParents(const QString &name, bool onDisk)
+{
+    // Add the missing parent profiles. An imported profile would be deleted
+    // with its parents, so deleted parents are restored, while a profile not
+    // on disk yet gets new parents instead, which take the case of a profile
+    // that differs only in case, as names do in the dialog.
+    QStringList parts = name.split('/');
+    QString path;
+    for (int depth = 0; depth < parts.count() - 1; depth++)
+    {
+        QString parent = path.isEmpty() ? parts[depth] : QStringLiteral("%1/%2").arg(path, parts[depth]);
+        QString global_parent = name.section('/', 0, depth);
+        int row = findByNameAndVisibility(parent, false, false, onDisk ? Qt::CaseSensitive : Qt::CaseInsensitive);
+        if (row >= 0 && (onDisk || !profile_items_[row]->isDeleted()))
+        {
+            restoreEntries(QModelIndexList() << indexOf(profile_items_[row]));
+            parent = profile_items_[row]->getName();
+        }
+        else if (onDisk)
+        {
+            addNewProfile(parent, parent, false, false, true);
+        }
+        else
+        {
+            // A copy of the global parent, as when switching to the global
+            // profile, or else a new profile, next to a deleted one
+            bool global = findByNameAndVisibility(global_parent, true) >= 0;
+            ProfileItem *item = new ProfileItem(parent, global ? global_parent : parent,
+                                                global ? ProfileItem::StatusType::Copy : ProfileItem::StatusType::New,
+                                                false, global, false);
+            linkParent(item, parent);
+            int item_row = static_cast<int>(children(item->parent()).count());
+            beginInsertRows(indexOf(item->parent()), item_row, item_row);
+            profile_items_ << item;
+            endInsertRows();
+        }
+        path = parent;
+    }
+    return path.isEmpty() ? name : QStringLiteral("%1/%2").arg(path, parts.last());
 }
 
 QString ProfileModel::illegalCharacters()
 {
 #ifdef _WIN32
-    /* According to https://docs.microsoft.com/en-us/windows/win32/fileio/naming-a-file#naming-conventions */
-    return QStringLiteral("<>:\"/\\|?*");
+    return QString::fromLatin1(WS_FILENAME_RESERVED_PRINTABLE_CHARS);
 #else
     return QDir::separator();
 #endif
@@ -1190,7 +1576,10 @@ bool ProfileModel::checkNameValidity(QString name, QString& msg)
         msg = tr("A profile cannot start or end with a period (.)");
 #else
     if (invalid)
-        msg = tr("A profile name cannot contain the '/' character");
+        msg = tr("A profile name cannot contain the '/' character. Use New sub-profile to create a profile inside another profile.");
+
+    if (msg.isEmpty() && (name == QStringLiteral(".") || name == QStringLiteral("..")))
+        msg = tr("A profile cannot be named \".\" or \"..\"");
 #endif
 
     return msg.isEmpty();
@@ -1206,6 +1595,77 @@ void ProfileModel::applyChanges()
     const char* app_name = application_flavor_name_proper();
     char* err;
     QList<ProfileItem*> deletedProfiles;
+
+    // Rename and move profiles first. A new name may still be in use by a
+    // profile that is moved or deleted later, so first move all of them to
+    // temporary names, children before parents, and then the renamed ones to
+    // the new names, parents before children. The deleted ones are deleted
+    // from the temporary names at the end.
+    // A sub-profile deleted with its parent, whose folder is inside the
+    // parent's folder, goes with that folder. It is not moved or deleted on
+    // its own, which for a parent that is a symbolic link would take it out
+    // of the folder the link points to. A sub-profile moved into the parent
+    // in this session still has its own folder elsewhere.
+    auto deletedWithParent = [](const ProfileItem *profile) {
+        const ProfileItem *parent = profile->parent();
+        return profile->isDeleted() && parent && parent->isDeleted() && onDisk(parent) &&
+               profile->getReference().startsWith(parent->getReference() + '/');
+    };
+
+    QList<ProfileItem*> renamedProfiles;
+    foreach(ProfileItem* profile, profile_items_)
+    {
+        if (profile->isDeleted() ? onDisk(profile) && !profile->isDefault() && !deletedWithParent(profile) :
+                                   profile->getStatus() == ProfileItem::StatusType::Changed)
+            renamedProfiles << profile;
+    }
+
+    auto renameProfile = [&](const QString &from, const QString &to) {
+        if (rename_persconffile_profile(app_env_var_prefix, from.toUtf8().constData(), to.toUtf8().constData(),
+            &pf_dir_path, &pf_dir_path2) == -1) {
+            simple_dialog(ESD_TYPE_ERROR, ESD_BTN_OK, "Can't rename directory\n\"%s\" to\n\"%s\":\n%s.",
+                pf_dir_path, pf_dir_path2, g_strerror(errno));
+
+            g_free(pf_dir_path);
+            g_free(pf_dir_path2);
+            return false;
+        }
+
+        // Update the references to the moved directories
+        foreach(ProfileItem* other, profile_items_)
+        {
+            QString ref = other->getReference();
+            if (!other->isGlobal() && !other->isFromGlobal() && (ref.compare(from) == 0 || ref.startsWith(from + "/")))
+                other->setReference(to + ref.mid(from.length()));
+        }
+        return true;
+    };
+
+    std::sort(renamedProfiles.begin(), renamedProfiles.end(), [](const ProfileItem* a, const ProfileItem* b) {
+        return a->getReference().count('/') > b->getReference().count('/');
+    });
+    int tempCnt = 0;
+    QList<ProfileItem*> movedProfiles;
+    foreach(ProfileItem* profile, renamedProfiles)
+    {
+        QString temp;
+        do {
+            temp = QStringLiteral("moving-%1").arg(tempCnt++);
+        } while (profile_exists(app_env_var_prefix, temp.toUtf8().constData(), false) ||
+                 findByNameAndVisibility(temp, false, true, Qt::CaseInsensitive) >= 0);
+
+        if (renameProfile(profile->getReference(), temp))
+            movedProfiles << profile;
+    }
+
+    std::sort(movedProfiles.begin(), movedProfiles.end(), [](const ProfileItem* a, const ProfileItem* b) {
+        return a->getName().count('/') < b->getName().count('/');
+    });
+    foreach(ProfileItem* profile, movedProfiles)
+    {
+        if (!profile->isDeleted())
+            renameProfile(profile->getReference(), profile->getName());
+    }
 
     foreach(ProfileItem* profile, profile_items_)
     {
@@ -1248,7 +1708,7 @@ void ProfileModel::applyChanges()
                 }
             }
 
-            // Save auto switch filter if any
+            // Save the profile settings if there is an auto switch filter
             if (profile->getAutoSwitchFilter().length() > 0)
                 if (!profile_save_settings(profileName, app_env_var_prefix, app_name, &err))
                 {
@@ -1258,8 +1718,8 @@ void ProfileModel::applyChanges()
 
             break;
         case ProfileItem::StatusType::Copy:
-            // Add the profile
-            profile_add_profile(profileName, profileReference, profile->isFromGlobal(), profileAutoSwitchFilter);
+            // Add the profile, which is a personal profile also when copied from a global one
+            profile_add_profile(profileName, profileReference, false, profileAutoSwitchFilter);
 
             if (create_persconffile_profile(app_env_var_prefix, profileName, &pf_dir_path) == -1) {
                 simple_dialog(ESD_TYPE_ERROR, ESD_BTN_OK, "Can't create directory\n\"%s\":\n%s.", pf_dir_path, g_strerror(errno));
@@ -1278,13 +1738,12 @@ void ProfileModel::applyChanges()
                 g_free(pf_dir_path2);
             }
 
-            // Save auto switch filter if any
-            if (profile->getAutoSwitchFilter().length() > 0)
-                if (!profile_save_settings(profileName, app_env_var_prefix, app_name, &err))
-                {
-                    simple_dialog(ESD_TYPE_ERROR, ESD_BTN_OK, "%s", err);
-                    g_free(err);
-                }
+            // Save the profile settings
+            if (!profile_save_settings(profileName, app_env_var_prefix, app_name, &err))
+            {
+                simple_dialog(ESD_TYPE_ERROR, ESD_BTN_OK, "%s", err);
+                g_free(err);
+            }
 
 
             break;
@@ -1293,7 +1752,7 @@ void ProfileModel::applyChanges()
             // Keep the profile
             profile_add_profile(profileName, profileReference, profile->isGlobal(), profileAutoSwitchFilter);
 
-            // Save auto switch filter
+            // Save the profile settings
             if (profile->isChanged())
                 if (!profile_save_settings(profileName, app_env_var_prefix, app_name, &err))
                 {
@@ -1306,20 +1765,10 @@ void ProfileModel::applyChanges()
             break;
         case ProfileItem::StatusType::Changed:
 
-            // Add the profile with the new name
+            // The rename failed above, keep the old name
             profile_add_profile(profileReference, profileReference, profile->isGlobal(), profileAutoSwitchFilter);
 
-            // Rename old profile directory to new
-            if (rename_persconffile_profile(app_env_var_prefix, profileReference, profileName,
-                &pf_dir_path, &pf_dir_path2) == -1) {
-                simple_dialog(ESD_TYPE_ERROR, ESD_BTN_OK, "Can't rename directory\n\"%s\" to\n\"%s\":\n%s.",
-                    pf_dir_path, pf_dir_path2, g_strerror(errno));
-
-                g_free(pf_dir_path);
-                g_free(pf_dir_path2);
-            }
-
-            // Save auto switch filter
+            // Save the profile settings
             if (profile->isChanged())
                 if (!profile_save_settings(profileName, app_env_var_prefix, app_name, &err))
                 {
@@ -1335,20 +1784,20 @@ void ProfileModel::applyChanges()
     // Now, handle any deletions
     foreach(ProfileItem* profile, deletedProfiles)
     {
-        QByteArray qN = profile->getName().toUtf8();
-        const char* profileName = qN.constData();
+        // A new name may be in use by another profile, so only delete
+        // profiles with a directory, which is at the reference
+        if (!onDisk(profile) || deletedWithParent(profile))
+            continue;
+
         QByteArray qR = profile->getReference().toUtf8();
-        const char* profileReference = qR.constData();
-
-        // If it has been renamed, remove the original name
-        if (profile->getStatus() == ProfileItem::StatusType::Changed)
-            profileName = profileReference;
-
-        if (delete_persconffile_profile(app_env_var_prefix, profileName, &pf_dir_path) == -1) {
+        if (delete_persconffile_profile(app_env_var_prefix, qR.constData(), &pf_dir_path) == -1) {
             simple_dialog(ESD_TYPE_ERROR, ESD_BTN_OK, "Can't delete profile directory\n\"%s\":\n%s.",
                 pf_dir_path, g_strerror(errno));
 
             g_free(pf_dir_path);
         }
     }
+
+    // Renamed and moved profiles keep their settings files as they were
+    profile_inherit_clear_cache();
 }

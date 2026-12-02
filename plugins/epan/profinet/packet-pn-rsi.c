@@ -922,6 +922,17 @@ dissect_PNIO_RSI_with_security(tvbuff_t* tvb, unsigned offset,
         offset = dissect_dcerpc_uint16(tvb, offset, pinfo, rta_tree, drep,
             hf_pn_rsi_var_part_len, &u16VarPartLen);
 
+        /* The SecurityData spans u16SecurityLength octets following the 8-byte
+         * SecurityMetaData; the SecurityChecksum (and any padding) follow it.
+         * Bound the inner RTA/block dissection to the SecurityData so the
+         * trailing checksum/padding are not misinterpreted as PN-IO blocks. */
+        unsigned    security_data_end = (unsigned)start_offset + 8 + u16SecurityLength;
+        tvbuff_t   *sec_tvb = tvb;
+
+        if (security_data_end <= tvb_reported_length(tvb)) {
+            sec_tvb = tvb_new_subset_length(tvb, 0, security_data_end);
+        }
+
         switch (u8PDUType & 0x0F) {
         case(3):    /* ACK-RTA */
             col_append_str(pinfo->cinfo, COL_INFO, "ACK-RTA");
@@ -935,7 +946,7 @@ dissect_PNIO_RSI_with_security(tvbuff_t* tvb, unsigned offset,
         case(4):    /* ERR-RTA */
             col_append_str(pinfo->cinfo, COL_INFO, "ERR-RTA");
             offset = dissect_PNIO_status(tvb, offset, pinfo, rta_tree, drep);
-            if (tvb_captured_length(tvb) - offset - u8LengthSecurityChecksum - 4 > 0 ||
+            if ((int)tvb_captured_length_remaining(tvb, offset) - (int)u8LengthSecurityChecksum - 4 > 0 ||
                 tvb_get_int32(tvb, offset + u8LengthSecurityChecksum, ENC_NA) != 0)
             {
                 /* VendorDeviceErrorInfo */
@@ -943,18 +954,24 @@ dissect_PNIO_RSI_with_security(tvbuff_t* tvb, unsigned offset,
                     hf_pn_rsi_vendor_id, &u16VendorId);
                 offset = dissect_dcerpc_uint16(tvb, offset, pinfo, rta_tree, drep,
                     hf_pn_rsi_device_id, &u16DeviceId);
-                offset = dissect_pn_user_data(tvb, offset, pinfo, rta_tree, tvb_captured_length(tvb) - offset - u8LengthSecurityChecksum, "Data");
+                offset = dissect_pn_user_data(tvb, offset, pinfo, rta_tree, tvb_captured_length_remaining(tvb, offset) - u8LengthSecurityChecksum, "Data");
             }
             break;
         case(5):    /* FREQ-RTA */
-            offset = dissect_FREQ_RTA_block(tvb, offset, pinfo, rta_tree, drep, u16VarPartLen, u8MoreFrag, u16DestinationServiceAccessPoint);
+            offset = dissect_FREQ_RTA_block(sec_tvb, offset, pinfo, rta_tree, drep, u16VarPartLen, u8MoreFrag, u16DestinationServiceAccessPoint);
             break;
         case(6):    /* FRSP-RTA */
-            offset = dissect_FRSP_RTA_block(tvb, offset, pinfo, rta_tree, drep, u16VarPartLen, u8MoreFrag);
+            offset = dissect_FRSP_RTA_block(sec_tvb, offset, pinfo, rta_tree, drep, u16VarPartLen, u8MoreFrag);
             break;
         default:
-            offset = dissect_pn_undecoded(tvb, offset, pinfo, tree, tvb_captured_length(tvb));
+            offset = dissect_pn_undecoded(sec_tvb, offset, pinfo, tree, tvb_captured_length(sec_tvb));
             break;
+        }
+
+        /* The SecurityChecksum immediately follows the SecurityData, regardless
+         * of how far the inner dissection advanced (e.g. for fragments). */
+        if (security_data_end <= tvb_reported_length(tvb)) {
+            offset = security_data_end;
         }
 
         /* SecurityChecksum */
@@ -1457,5 +1474,6 @@ init_pn_rsi(int proto)
     expert_pn_rsi = expert_register_protocol(proto_pn_rsi);
     expert_register_field_array(expert_pn_rsi, ei, array_length(ei));
 
-    register_init_routine(pn_rsi_reassemble_init);
+    /* register the reassembly table once, not on every file open */
+    pn_rsi_reassemble_init();
 }

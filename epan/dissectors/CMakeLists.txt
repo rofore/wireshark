@@ -133,7 +133,9 @@ set(CLEAN_ASN1_DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-kpm-v2.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-lcsap.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-ldap.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-li-ps-pdu.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-lix2.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-lixer.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-llc-v1.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-lnpdqp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-logotypecertextn.c
@@ -309,6 +311,7 @@ set(DISSECTOR_PUBLIC_HEADERS
 	packet-ieee80211-radiotap-defs.h
 	packet-ieee80211-radiotap-iter.h
 	packet-ieee80211.h
+	packet-ieee802154.h
 	packet-ieee802a.h
 	packet-ip.h
 	packet-ipsec.h
@@ -389,8 +392,10 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/file-file.c
 	${CMAKE_CURRENT_SOURCE_DIR}/file-gif.c
 	${CMAKE_CURRENT_SOURCE_DIR}/file-jpeg.c
+	${CMAKE_CURRENT_SOURCE_DIR}/file-mdf.c
 	${CMAKE_CURRENT_SOURCE_DIR}/file-mmodule.c
 	${CMAKE_CURRENT_SOURCE_DIR}/file-mp4.c
+	${CMAKE_CURRENT_SOURCE_DIR}/file-ogg.c
 	${CMAKE_CURRENT_SOURCE_DIR}/file-pcap.c
 	${CMAKE_CURRENT_SOURCE_DIR}/file-pcapng.c
 	${CMAKE_CURRENT_SOURCE_DIR}/file-pcapng-darwin.c
@@ -401,6 +406,7 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/file-rtpdump.c
 	${CMAKE_CURRENT_SOURCE_DIR}/file-tiff.c
 	${CMAKE_CURRENT_SOURCE_DIR}/file-ttl.c
+	${CMAKE_CURRENT_SOURCE_DIR}/file-zip.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-2dparityfec.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-3com-njack.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-3com-xns.c
@@ -410,6 +416,7 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-6lowpan.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-9p.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-a21.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-a2a.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-aarp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-aastra-aasp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-acap.c
@@ -582,9 +589,10 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-catapult-dct2000.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-cattp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-cbor.c
-	${CMAKE_CURRENT_SOURCE_DIR}/packet-ccsds.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-ccsds-sp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-cdp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-cdma2k.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-celestron-aux.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-cell_broadcast.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-cemi.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-ceph.c
@@ -619,6 +627,7 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-clnp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-cmpp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-cnip.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-coap-eap.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-coap.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-cola.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-collectd.c
@@ -723,7 +732,9 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-dect-mitel-eth.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-dect-mitel-rfp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-dect-nr.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-dect-nr-tap.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-dect-nwk.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-dektec-sdi.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-devicenet.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-dhcp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-dhcp-failover.c
@@ -759,6 +770,7 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-drbd.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-drda.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-drb.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-dsa.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-dsi.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-dsr.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-dtcp-ip.c
@@ -947,6 +959,7 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-gtp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-gtpv2.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-gquic.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-gue.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-gvcp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-gvrp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-gvsp.c
@@ -1000,9 +1013,11 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-hsr.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-hsrp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-http.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-http-capsule.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-http2.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-http3.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-http-urlencoded.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-hyperdht.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-hyperscsi.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-i2c.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-iana-oui.c
@@ -1054,6 +1069,7 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-iperf.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-iperf3.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-ipfc.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-ipfs.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-ipmi.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-ipmi-app.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-ipmi-bridge.c
@@ -1232,6 +1248,8 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-metamako.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-mgcp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-midi.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-midi-network.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-midi-sysex.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-midi-sysex_digitech.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-mih.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-mikey.c
@@ -1250,8 +1268,12 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-moldudp64.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-monero.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-mongo.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-moq-hang.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-moq-lite.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-moqt.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-mount.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-mp2t.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-moq-file.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-mp4ves.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-mpeg-ca.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-mpeg-descriptor.c
@@ -1298,6 +1320,7 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-mysql.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-mysqlx.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-nano.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-nanoprobe.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-nas_5gs.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-nas_eps.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-nasdaq-itch.c
@@ -1374,6 +1397,9 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-null.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-nvme.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-nvme-mi.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-nvme-mi-admin.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-nvme-mi-control.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-nvme-mi-mi.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-nvme-rdma.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-nvme-tcp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-nwmtp.c
@@ -1422,6 +1448,7 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-p_mul.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-pa-hbbackup.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-pathport.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-packclient.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-packetbb.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-packetlogger.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-pagp.c
@@ -1503,6 +1530,7 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-raknet.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-raw.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-rdm.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-rdm-etc.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-rdp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-rdp_multitransport.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-rdp_conctrl.c
@@ -1549,6 +1577,7 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-romon.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-roofnet.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-roon_discovery.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-roq.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-roughtime.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-rpc.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-rpcap.c
@@ -1660,7 +1689,10 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-sml.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-smp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-smpp.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-smpte-2038.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-smpte-2110-20.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-smpte-2110-40.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-smpte-291-vanc.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-smtp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-sna.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-snaeth.c
@@ -1706,6 +1738,7 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-tacacs.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-tali.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-tapa.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-tcg-storage.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-tcp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-tcpcl.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-tcpros.c
@@ -1774,6 +1807,7 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-udpcp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-uds.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-udt.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-udx.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-uet.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-uftp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-uftp4.c
@@ -1783,6 +1817,7 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-umts_fp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-umts_mac.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-umts_rlc.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-urbackup.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-usb-audio.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-usb-ccid.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-usb-com.c
@@ -1857,6 +1892,7 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-woww.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-wps.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-wreth.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-wsa.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-wsmp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-wsp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-wtls.c
@@ -1953,6 +1989,7 @@ set(EVENT_DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-data.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-json.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-media-type.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-mime-encap.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-pcapng_block.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-text-media.c
 	${EVENT_FILES}
@@ -2072,21 +2109,27 @@ add_library(dissectors OBJECT
 )
 add_dependencies(dissectors generate_dissector_registration)
 
+# The dissectors' objects are linked into epan, which links these libraries.
+# Link them here for their include directories.
+target_link_libraries(dissectors
+	PRIVATE
+		GCrypt::GCrypt
+		LibXml2::LibXml2
+		$<TARGET_NAME_IF_EXISTS:LZ4::LZ4>
+		$<TARGET_NAME_IF_EXISTS:XXHASH::XXHASH>
+		$<TARGET_NAME_IF_EXISTS:ZLIB::ZLIB>
+		$<TARGET_NAME_IF_EXISTS:ZLIBNG::ZLIBNG>
+		$<TARGET_NAME_IF_EXISTS:ZSTD::ZSTD>
+)
+
 target_include_directories(dissectors
 	SYSTEM PRIVATE
-		${GCRYPT_INCLUDE_DIRS}
 		${GNUTLS_INCLUDE_DIRS}
 		${KERBEROS_INCLUDE_DIRS}
-		${LIBXML2_INCLUDE_DIRS}
-		${LZ4_INCLUDE_DIRS}
 		${NGHTTP2_INCLUDE_DIRS}
 		${NGHTTP3_INCLUDE_DIRS}
 		${SMI_INCLUDE_DIRS}
 		${SNAPPY_INCLUDE_DIRS}
-		${XXHASH_INCLUDE_DIRS}
-		${ZLIB_INCLUDE_DIRS}
-		${ZLIBNG_INCLUDE_DIRS}
-		${ZSTD_INCLUDE_DIRS}
 	PRIVATE
 		${CMAKE_CURRENT_BINARY_DIR}
 		${CMAKE_CURRENT_SOURCE_DIR}

@@ -73,7 +73,7 @@ protected slots:
      * @brief Handles state change events.
      * @param event The event object.
      */
-    void changeEvent(QEvent* event);
+    void changeEvent(QEvent* event) override;
 
 private:
     /** @brief Pointer to the user interface object for this dialog. */
@@ -119,6 +119,11 @@ private slots:
      * @brief Opens a dialog to save the resolved addresses to a file.
      */
     void saveAs();
+
+    /**
+     * @brief Slot triggered when help is requested from the button box.
+     */
+    void on_buttonBox_helpRequested();
 };
 
 #endif // RESOLVED_ADDRESSES_DIALOG_H

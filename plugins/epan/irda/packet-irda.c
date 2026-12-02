@@ -571,7 +571,7 @@ static void dissect_iap_request(tvbuff_t* tvb, packet_info* pinfo, proto_tree* r
             if (conv)
             {
                 iap_conv = (iap_conversation_t*)conversation_get_proto_data(conv, proto_iap);
-                while (1)
+                while (iap_conv)
                 {
                     if (iap_conv->iap_query_frame == pinfo->num)
                     {
@@ -580,7 +580,7 @@ static void dissect_iap_request(tvbuff_t* tvb, packet_info* pinfo, proto_tree* r
                     }
                     if (iap_conv->pnext == NULL)
                     {
-                        iap_conv->pnext = wmem_new(wmem_file_scope(), iap_conversation_t);
+                        iap_conv->pnext = wmem_new0(wmem_file_scope(), iap_conversation_t);
                         iap_conv = iap_conv->pnext;
                         break;
                     }
@@ -590,14 +590,12 @@ static void dissect_iap_request(tvbuff_t* tvb, packet_info* pinfo, proto_tree* r
             else
             {
                 conv = conversation_new(pinfo->num, &srcaddr, &destaddr, CONVERSATION_NONE, pinfo->srcport, pinfo->destport, 0);
-                iap_conv = wmem_new(wmem_file_scope(), iap_conversation_t);
+                iap_conv = wmem_new0(wmem_file_scope(), iap_conversation_t);
                 conversation_add_proto_data(conv, proto_iap, (void*)iap_conv);
             }
             if (iap_conv)
             {
-                iap_conv->pnext           = NULL;
                 iap_conv->iap_query_frame = pinfo->num;
-                iap_conv->pattr_dissector = NULL;
             }
 
             char   *class_name = (char *) tvb_get_string_enc(pinfo->pool, tvb, offset + 1 + 1, clen, ENC_ASCII|ENC_NA);
@@ -683,8 +681,7 @@ static void dissect_iap_result(tvbuff_t* tvb, packet_info* pinfo, proto_tree* ro
     uint8_t             op;
     uint8_t             retcode;
     uint8_t             type;
-    uint16_t            attr_len;
-    char                buf[300];
+    unsigned            attr_len;
     uint8_t             src;
     address             srcaddr;
     address             destaddr;
@@ -753,7 +750,7 @@ static void dissect_iap_result(tvbuff_t* tvb, packet_info* pinfo, proto_tree* ro
                         break;
 
                     case IAS_OCT_SEQ:
-                        snprintf(buf, 300, ", %d Octets", tvb_get_ntohs(tvb, offset + 7));
+                        col_append_fstr(pinfo->cinfo, COL_INFO, ", %d Octets", tvb_get_ntohs(tvb, offset + 7));
                         break;
 
                     case IAS_STRING:
@@ -820,7 +817,7 @@ static void dissect_iap_result(tvbuff_t* tvb, packet_info* pinfo, proto_tree* ro
 
                         ti = proto_tree_add_item(tree, hf_iap_list_entry, tvb, offset, 2 + 1 + attr_len, ENC_NA);
                         proto_item_append_text(ti, "%d", n + 1);
-                        entry_tree = proto_item_add_subtree(ti, ett_iap_entry[n]);
+                        entry_tree = proto_item_add_subtree(ti, ett_iap_entry[MIN(n, MAX_IAP_ENTRIES - 1)]);
 
                         proto_tree_add_item(entry_tree, hf_iap_obj_id, tvb, offset, 2, ENC_BIG_ENDIAN);
                         offset += 2;
@@ -870,9 +867,10 @@ static void dissect_iap_result(tvbuff_t* tvb, packet_info* pinfo, proto_tree* ro
             case GET_VALUE_BY_CLASS:
                 if (retcode == 0)
                 {
+                    list_len = tvb_get_ntohs(tvb, offset);
                     offset += 2;
 
-                    while (offset < len)
+                    while ((offset < len) && (n < list_len))
                     {
                         offset += 2;
                         type = tvb_get_uint8(tvb, offset);
@@ -1220,7 +1218,16 @@ void add_lmp_conversation(packet_info* pinfo, uint8_t dlsap, bool ttp, dissector
     if (conv)
     {
         lmp_conv = (lmp_conversation_t*)conversation_get_proto_data(conv, proto_irlmp);
-        while (1)
+        if (!lmp_conv)
+        {
+            lmp_conv = wmem_new0(wmem_file_scope(), lmp_conversation_t);
+            conversation_add_proto_data(conv, proto_irlmp, (void*)lmp_conv);
+            lmp_conv->iap_result_frame = pinfo->num;
+            lmp_conv->ttp              = ttp;
+            lmp_conv->dissector        = dissector;
+            return;
+        }
+        while (lmp_conv)
         {
             /* Does entry already exist? */
             if (lmp_conv->iap_result_frame == pinfo->num)
@@ -1228,7 +1235,7 @@ void add_lmp_conversation(packet_info* pinfo, uint8_t dlsap, bool ttp, dissector
 
             if (lmp_conv->pnext == NULL)
             {
-                lmp_conv->pnext = wmem_new(wmem_file_scope(), lmp_conversation_t);
+                lmp_conv->pnext = wmem_new0(wmem_file_scope(), lmp_conversation_t);
                 lmp_conv = lmp_conv->pnext;
                 break;
             }
@@ -1238,11 +1245,10 @@ void add_lmp_conversation(packet_info* pinfo, uint8_t dlsap, bool ttp, dissector
     else
     {
         conv = conversation_new(pinfo->num, &destaddr, &srcaddr, CONVERSATION_NONE, dlsap, 0, NO_PORT2);
-        lmp_conv = wmem_new(wmem_file_scope(), lmp_conversation_t);
+        lmp_conv = wmem_new0(wmem_file_scope(), lmp_conversation_t);
         conversation_add_proto_data(conv, proto_irlmp, (void*)lmp_conv);
     }
 
-    lmp_conv->pnext            = NULL;
     lmp_conv->iap_result_frame = pinfo->num;
     lmp_conv->ttp              = ttp;
     lmp_conv->dissector        = dissector;
@@ -1269,7 +1275,7 @@ static unsigned dissect_negotiation(tvbuff_t* tvb, proto_tree* tree, unsigned of
         if (tree)
         {
             ti = proto_tree_add_item(tree, hf_negotiation_param, tvb, offset, p_len + 2, ENC_NA);
-            p_tree = proto_item_add_subtree(ti, ett_param[n]);
+            p_tree = proto_item_add_subtree(ti, ett_param[MIN(n, MAX_PARAMETERS - 1)]);
 
             pv = tvb_get_uint8(tvb, offset+2);
             buf[0] = 0;
@@ -1588,11 +1594,16 @@ static void dissect_xid(tvbuff_t* tvb, packet_info* pinfo, proto_tree* root, pro
                 if (hint2 & 0x20)
                     (void) g_strlcat(service_hints, ", OBEX", 256);
 
-                (void) g_strlcat(service_hints, ")", 256);
-                service_hints[0] = ' ';
-                service_hints[1] = '(';
+                /* Only hint bits without a name (e.g. the extension
+                 * bits) may be set; then there is nothing to show. */
+                if (service_hints[0] != 0)
+                {
+                    (void) g_strlcat(service_hints, ")", 256);
+                    service_hints[0] = ' ';
+                    service_hints[1] = '(';
 
-                proto_item_append_text(ti, "%s", service_hints);
+                    proto_item_append_text(ti, "%s", service_hints);
+                }
             }
         }
         offset += hints_len;
@@ -1696,6 +1707,17 @@ static void dissect_xid(tvbuff_t* tvb, packet_info* pinfo, proto_tree* root, pro
 }
 
 
+/* The IrDA pseudo-header only exists for the IrDA encapsulation; when we are
+ * reached through another one (SLL, SIR over TCP, Exported PDU) the union
+ * holds something else, so treat such frames as incoming IrLAP frames. */
+static uint16_t irda_pkttype(packet_info* pinfo)
+{
+    if (pinfo->rec->rec_header.packet_header.pkt_encap != WTAP_ENCAP_IRDA)
+        return IRDA_INCOMING;
+    return pinfo->pseudo_header->irda.pkttype;
+}
+
+
 /*
  * Dissect Log Messages
  */
@@ -1705,7 +1727,7 @@ static void dissect_log(tvbuff_t* tvb, packet_info* pinfo, proto_tree* root)
     col_set_str(pinfo->cinfo, COL_PROTOCOL, "Log");
 
     /* missed messages? */
-    if (pinfo->pseudo_header->irda.pkttype == IRDA_MISSED_MSG)
+    if (irda_pkttype(pinfo) == IRDA_MISSED_MSG)
     {
         col_set_str(pinfo->cinfo, COL_INFO, "WARNING: Missed one or more messages while capturing!");
     }
@@ -1729,7 +1751,7 @@ static void dissect_log(tvbuff_t* tvb, packet_info* pinfo, proto_tree* root)
         proto_item* ti   = proto_tree_add_item(root, proto_log, tvb, 0, -1, ENC_NA);
         proto_tree* tree = proto_item_add_subtree(ti, ett_log);
 
-        if (pinfo->pseudo_header->irda.pkttype == IRDA_MISSED_MSG)
+        if (irda_pkttype(pinfo) == IRDA_MISSED_MSG)
             proto_tree_add_item(tree, hf_log_missed, tvb, 0, 0, ENC_NA);
         else
             proto_tree_add_item(tree, hf_log_msg, tvb, 0, -1, ENC_ASCII);
@@ -1759,7 +1781,7 @@ static void dissect_irlap(tvbuff_t* tvb, packet_info* pinfo, proto_tree* root)
     col_clear(pinfo->cinfo, COL_INFO);
 
     /* set direction column */
-    switch (pinfo->pseudo_header->irda.pkttype)
+    switch (irda_pkttype(pinfo))
     {
         case IRDA_OUTGOING:
             col_set_str(pinfo->cinfo, COL_IF_DIR, "Out");
@@ -1917,7 +1939,7 @@ static void dissect_irlap(tvbuff_t* tvb, packet_info* pinfo, proto_tree* root)
 static int dissect_irda(tvbuff_t* tvb, packet_info* pinfo, proto_tree* root, void* data _U_)
 {
     /* check if log message */
-    if ((pinfo->pseudo_header->irda.pkttype & IRDA_CLASS_MASK) == IRDA_CLASS_LOG)
+    if ((irda_pkttype(pinfo) & IRDA_CLASS_MASK) == IRDA_CLASS_LOG)
     {
         dissect_log(tvb, pinfo, root);
         return tvb_captured_length(tvb);

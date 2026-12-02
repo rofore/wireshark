@@ -1811,9 +1811,7 @@ dissect_lldp_chassis_id(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uin
 	case 5:	/* Network address */
 	{
 		/* Get network address family */
-		proto_tree_add_item(chassis_tree, hf_lldp_network_address_family, tvb, offset, 1, ENC_BIG_ENDIAN);
-		addr_family = tvb_get_uint8(tvb,offset);
-
+		proto_tree_add_item_ret_uint8(chassis_tree, hf_lldp_network_address_family, tvb, offset, 1, ENC_BIG_ENDIAN, &addr_family);
 		offset++;
 
 		idType="NA";
@@ -1984,8 +1982,7 @@ dissect_lldp_port_id(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint32
 		break;
 	case 4: /* Network address */
 		/* Get network address family */
-		addr_family = tvb_get_uint8(tvb,offset);
-		proto_tree_add_item(port_tree, hf_lldp_network_address_family, tvb, offset, 1, ENC_BIG_ENDIAN);
+		proto_tree_add_item_ret_uint8(port_tree, hf_lldp_network_address_family, tvb, offset, 1, ENC_BIG_ENDIAN, &addr_family);
 
 		offset++;
 
@@ -2133,7 +2130,8 @@ dissect_lldp_time_to_live(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, u
 		}
 	}
 
-	return offset;
+	/* Skip the whole TLV, offset was advanced by 4 above */
+	return offset - 4 + dataLen + 2;
 }
 
 /* Dissect End of LLDPDU TLV */
@@ -2274,7 +2272,7 @@ dissect_lldp_system_name(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree
 
 /* Dissect System Capabilities TLV */
 static int32_t
-dissect_lldp_system_capabilities(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, uint32_t offset)
+dissect_lldp_system_capabilities(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint32_t offset)
 {
 	uint16_t tempShort;
 	uint32_t dataLen = 0;
@@ -2283,6 +2281,7 @@ dissect_lldp_system_capabilities(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tr
 	proto_tree	*capabilities_summary_tree;
 	proto_tree	*capabilities_enabled_tree;
 	proto_item	*tf;
+	uint32_t endOffset;
 
 	/* Get tlv type and length */
 	tempShort = tvb_get_ntohs(tvb, offset);
@@ -2292,9 +2291,16 @@ dissect_lldp_system_capabilities(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tr
 
 	/* Set system capabilities tree */
 	system_capabilities_tree = proto_tree_add_subtree(tree, tvb, offset, (dataLen + 2), ett_system_cap, NULL, "Capabilities");
+	endOffset = offset + dataLen + 2;
 
 	proto_tree_add_item(system_capabilities_tree, hf_lldp_tlv_type, tvb, offset, 2, ENC_BIG_ENDIAN);
 	proto_tree_add_item(system_capabilities_tree, hf_lldp_tlv_len, tvb, offset, 2, ENC_BIG_ENDIAN);
+
+	if (dataLen < 4) {
+		expert_add_info_format(pinfo, system_capabilities_tree, &ei_lldp_bad_length,
+			"System Capabilities TLV length %u is less than 4", dataLen);
+		return endOffset;
+	}
 
 	offset += 2;
 	/* Display system capability information */
@@ -2332,19 +2338,18 @@ dissect_lldp_system_capabilities(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tr
 	proto_tree_add_item(capabilities_enabled_tree, hf_lldp_tlv_enable_system_cap_svlan_component, tvb, offset, 2, ENC_BIG_ENDIAN);
 	proto_tree_add_item(capabilities_enabled_tree, hf_lldp_tlv_enable_system_cap_tpmr_component, tvb, offset, 2, ENC_BIG_ENDIAN);
 
-	offset += 2;
-
-	return offset;
+	return endOffset;
 }
 
 /* Dissect Management Address TLV */
 static int32_t
-dissect_lldp_management_address(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, uint32_t offset)
+dissect_lldp_management_address(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint32_t offset)
 {
 	uint16_t tempShort;
 	uint32_t dataLen = 0;
 	uint8_t subtypeByte;
 	uint8_t stringLen = 0;
+	uint32_t endOffset;
 
 	proto_tree	*system_mgm_addr;
 
@@ -2356,6 +2361,7 @@ dissect_lldp_management_address(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tre
 
 	/* Set system capabilities tree */
 	system_mgm_addr = proto_tree_add_subtree(tree, tvb, offset, (dataLen + 2), ett_management_address, NULL, "Management Address");
+	endOffset = offset + dataLen + 2;
 
 	proto_tree_add_item(system_mgm_addr, hf_lldp_tlv_type, tvb, offset, 2, ENC_BIG_ENDIAN);
 	proto_tree_add_item(system_mgm_addr, hf_lldp_tlv_len, tvb, offset, 2, ENC_BIG_ENDIAN);
@@ -2367,6 +2373,13 @@ dissect_lldp_management_address(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tre
 	proto_tree_add_item(system_mgm_addr, hf_mgn_address_len, tvb, offset, 1, ENC_BIG_ENDIAN);
 
 	offset++;
+
+	if (stringLen == 0) {
+		/* There is no room for the address subtype, skip the TLV */
+		expert_add_info_format(pinfo, system_mgm_addr, &ei_lldp_bad_length,
+			"Management address string length is 0");
+		return endOffset;
+	}
 
 	/* Get management address subtype */
 	subtypeByte = tvb_get_uint8(tvb, offset);
@@ -2415,7 +2428,12 @@ dissect_lldp_management_address(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tre
 		offset += stringLen;
 	}
 
-	return offset;
+	if (offset != endOffset) {
+		expert_add_info_format(pinfo, system_mgm_addr, &ei_lldp_bad_length,
+			"Management Address TLV length %u does not match its contents", dataLen);
+	}
+
+	return endOffset;
 }
 
 /* Dissect DCBX TLVs */
@@ -2423,7 +2441,7 @@ static void
 dissect_dcbx_tlv(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree)
 {
 	uint8_t subType;
-	uint32_t offset = 0;
+	uint32_t offset = 0, startOffset;
 	uint8_t priomaskByte, prioCounter, appCount = 0;
 	uint16_t dataLen;
 	uint16_t tempShort;
@@ -2436,8 +2454,10 @@ dissect_dcbx_tlv(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree)
 	offset++;
 
 	/* One org specific OUI holds many DCBx TLVs */
-	while (tvb_reported_length_remaining(tvb, offset) && tree) {
+	while (tvb_reported_length_remaining(tvb, offset)) {
 
+		startOffset = offset;
+		subtlv_tree = NULL;
 		tempShort = tvb_get_ntohs(tvb, offset);
 
 		/* Get TLV type & len. Actual TLV len = len + 2 */
@@ -2488,8 +2508,6 @@ dissect_dcbx_tlv(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree)
 			offset +=4;
 
 			proto_tree_add_item(subtlv_tree, hf_dcbx_control_ack, tvb, offset, 4, ENC_BIG_ENDIAN);
-
-			offset +=4;
 		} else {
 			/* Common to all feature TLVs */
 			proto_tree_add_item(subtlv_tree, hf_dcbx_feature_flag_enabled, tvb, offset, 1, ENC_BIG_ENDIAN);
@@ -2581,7 +2599,7 @@ dissect_dcbx_tlv(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree)
 			case 0x4: /* Application */
 			{
 				/* One App TLV can hold 4 byte header & multiple apps, each app takes 6 bytes */
-				appCount = (dataLen - 4)/6;
+				appCount = (dataLen >= 4) ? (dataLen - 4)/6 : 0;
 
 				while(appCount--) {
 					tempShort = tvb_get_ntohs(tvb, offset);
@@ -2622,6 +2640,8 @@ dissect_dcbx_tlv(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree)
 			}
 		}
 
+		/* Step over the sub-TLV by its length, whatever was decoded */
+		offset = startOffset + dataLen + 2;
 	}
 
 	return;
@@ -3913,8 +3933,22 @@ set_name_of_station_for_profinet_specialized_column_info
 				pn_lldp_column_info->is_nos_assigned = true;
 				pn_lldp_column_info->is_port_id_assigned = true;
 				lldpPortIdCombinedWithNameOfStation = wmem_strdup(pinfo->pool, pn_lldp_column_info->port_id_locally_assigned);
-				tokenPortId = strtok(lldpPortIdCombinedWithNameOfStation, delimForProfinetv23);
-				tokenNameOfStation = strtok(NULL, delimForProfinetv23);
+				/* Split at the first dot: "<port id>.<name of station>[.<more>]".
+				 * Either part may be empty. */
+				tokenPortId = lldpPortIdCombinedWithNameOfStation;
+				tokenNameOfStation = strchr(lldpPortIdCombinedWithNameOfStation, '.');
+				if (tokenNameOfStation != NULL)
+				{
+					char *endOfName;
+					*tokenNameOfStation++ = '\0';
+					endOfName = strchr(tokenNameOfStation, '.');
+					if (endOfName != NULL)
+						*endOfName = '\0';
+				}
+				else
+				{
+					tokenNameOfStation = (char *)"";
+				}
 				col_append_fstr(pinfo->cinfo, COL_INFO, "NoS = %s ", tokenNameOfStation);
 				col_append_fstr(pinfo->cinfo, COL_INFO, "Port Id = %s ", tokenPortId);
 			}
@@ -4095,10 +4129,9 @@ dissect_profinet_tlv(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, pr
 	case 10:	/* LLDP_PNIO_NMEManagementAddr */
 	{
 		uint8_t management_string_length = 0;
-		management_string_length = tvb_get_uint8(tvb, offset);
 
 		/* Management Address String Length */
-		proto_tree_add_item(tree, hf_profinet_nme_management_addr_str_length, tvb, offset, 1, ENC_BIG_ENDIAN);
+		proto_tree_add_item_ret_uint8(tree, hf_profinet_nme_management_addr_str_length, tvb, offset, 1, ENC_BIG_ENDIAN, &management_string_length);
 		offset += 1;
 
 		/* Management Address Subtype */
@@ -4152,6 +4185,7 @@ dissect_cisco_tlv(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree)
 	uint8_t subType;
 	uint32_t offset = 0;
 	unsigned length = tvb_reported_length(tvb);
+	unsigned need = 0;
 
 	proto_tree *upoe_data = NULL;
 	proto_item *tf = NULL;
@@ -4165,6 +4199,27 @@ dissect_cisco_tlv(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree)
 	proto_tree_add_item(tree, hf_cisco_subtype, tvb, offset, 1, ENC_BIG_ENDIAN);
 	offset++;
 	length--;
+
+	/* Reject fixed-size values that do not fit in the TLV */
+	switch (subType)
+	{
+	case 0xc9: case 0xca: case 0xcc: case 0xd1: case 0xda:
+		need = 1;
+		break;
+	case 0xcd: case 0xd3: case 0xd8: case 0xdb:
+		need = 2;
+		break;
+	case 0xcb: case 0xd0:
+		need = 4;
+		break;
+	default:
+		break;
+	}
+	if (length < need) {
+		proto_tree_add_expert_format_remaining(tree, pinfo, &ei_lldp_bad_length, tvb, offset,
+			"Cisco TLV value is shorter than %u bytes", need);
+		return;
+	}
 
 	switch (subType)
 	{
@@ -4181,25 +4236,25 @@ dissect_cisco_tlv(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree)
 		break;
 	/* ACI */
 	case 0xc9: // 201 port-state, uint8
-		tf = proto_tree_add_item(tree, hf_cisco_aci_portstate, tvb, offset, length, ENC_NA);
+		tf = proto_tree_add_item(tree, hf_cisco_aci_portstate, tvb, offset, 1, ENC_NA);
 		proto_item_append_text(parent_item, ": %s", proto_item_get_display_repr(pinfo->pool, tf));
 		offset++;
 		length--;
 		break;
 	case 0xca: // 202 node-role, uint8
-		tf = proto_tree_add_item(tree, hf_cisco_aci_noderole, tvb, offset, length, ENC_NA);
+		tf = proto_tree_add_item(tree, hf_cisco_aci_noderole, tvb, offset, 1, ENC_NA);
 		proto_item_append_text(parent_item, ": %s", proto_item_get_display_repr(pinfo->pool, tf));
 		offset++;
 		length--;
 		break;
 	case 0xcb: // 203 node-id, uint32
-		tf = proto_tree_add_item(tree, hf_cisco_aci_nodeid, tvb, offset, length, ENC_BIG_ENDIAN);
+		tf = proto_tree_add_item(tree, hf_cisco_aci_nodeid, tvb, offset, 4, ENC_BIG_ENDIAN);
 		proto_item_append_text(parent_item, ": %s", proto_item_get_display_repr(pinfo->pool, tf));
 		offset += 4;
 		length -= 4;
 		break;
 	case 0xcc: // 204 spine-level, uint8
-		tf = proto_tree_add_item(tree, hf_cisco_aci_spinelevel, tvb, offset, length, ENC_NA);
+		tf = proto_tree_add_item(tree, hf_cisco_aci_spinelevel, tvb, offset, 1, ENC_NA);
 		proto_item_append_text(parent_item, ": %s", proto_item_get_display_repr(pinfo->pool, tf));
 		offset++;
 		length--;
@@ -4218,7 +4273,7 @@ dissect_cisco_tlv(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree)
 		break;
 	case 0xcf: // 207 av (id, ip, uuid) (uint8, ipv4, string)
 		proto_tree_add_item(tree, hf_cisco_aci_apiclist, tvb, offset, length, ENC_NA);
-		while (length > 0) {
+		while (length >= 41) {
 			tf = proto_tree_add_item(tree, hf_cisco_aci_apicid, tvb, offset, 1, ENC_NA);
 			proto_item_append_text(parent_item, ": %s", proto_item_get_display_repr(pinfo->pool, tf));
 			offset++;
@@ -4232,13 +4287,13 @@ dissect_cisco_tlv(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree)
 		}
 		break;
 	case 0xd0: // 208 node-ip, ipv4
-		tf = proto_tree_add_item(tree, hf_cisco_aci_nodeip, tvb, offset, length, ENC_BIG_ENDIAN);
+		tf = proto_tree_add_item(tree, hf_cisco_aci_nodeip, tvb, offset, 4, ENC_BIG_ENDIAN);
 		proto_item_append_text(parent_item, ": %s", proto_item_get_display_repr(pinfo->pool, tf));
 		offset += 4;
 		length -= 4;
 		break;
 	case 0xd1: // 209 port-role, uint8
-		tf = proto_tree_add_item(tree, hf_cisco_aci_portrole, tvb, offset, length, ENC_NA);
+		tf = proto_tree_add_item(tree, hf_cisco_aci_portrole, tvb, offset, 1, ENC_NA);
 		proto_item_append_text(parent_item, ": %s", proto_item_get_display_repr(pinfo->pool, tf));
 		offset++;
 		length--;
@@ -4278,7 +4333,7 @@ dissect_cisco_tlv(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree)
 		length -= length;
 		break;
 	case 0xd8: // 216 port-mode, uint16
-		tf = proto_tree_add_item(tree, hf_cisco_aci_portmode, tvb, offset, length, ENC_BIG_ENDIAN);
+		tf = proto_tree_add_item(tree, hf_cisco_aci_portmode, tvb, offset, 2, ENC_BIG_ENDIAN);
 		proto_item_append_text(parent_item, ": %s", proto_item_get_display_repr(pinfo->pool, tf));
 		offset += 2;
 		length -= 2;
@@ -4290,13 +4345,13 @@ dissect_cisco_tlv(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree)
 		length -= length;
 		break;
 	case 0xda: // 218 standby-apic, uint8
-		tf = proto_tree_add_item(tree, hf_cisco_aci_apicmode, tvb, offset, length, ENC_NA);
+		tf = proto_tree_add_item(tree, hf_cisco_aci_apicmode, tvb, offset, 1, ENC_NA);
 		proto_item_append_text(parent_item, ": %s", proto_item_get_display_repr(pinfo->pool, tf));
 		offset++;
 		length--;
 		break;
 	case 0xdb: // 219 fabric-id, uint16
-		tf = proto_tree_add_item(tree, hf_cisco_aci_fabricid, tvb, offset, length, ENC_BIG_ENDIAN);
+		tf = proto_tree_add_item(tree, hf_cisco_aci_fabricid, tvb, offset, 2, ENC_BIG_ENDIAN);
 		proto_item_append_text(parent_item, ": %s", proto_item_get_display_repr(pinfo->pool, tf));
 		offset += 2;
 		length -= 2;
@@ -4685,6 +4740,11 @@ dissect_iana_tlv(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree)
 	offset++;
 
 	msg_len=tvb_reported_length_remaining(tvb, offset);
+	if (subType == ONOS_TTL_TLV_TYPE && msg_len != 4) {
+		proto_tree_add_expert_format_remaining(tree, pinfo, &ei_lldp_bad_length, tvb, offset,
+			"ONOS TTL length is %u, expected 4", msg_len);
+		return;
+	}
 	switch (subType)
 	{
 	case 0x01: /* MUDURL */
@@ -4699,7 +4759,7 @@ dissect_iana_tlv(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree)
 }
 
 static void
-dissect_onos_tlv(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree)
+dissect_onos_tlv(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
 {
 	uint16_t msg_len;
 	uint32_t subType;
@@ -4718,7 +4778,12 @@ dissect_onos_tlv(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree)
 		proto_tree_add_item(tree, hf_onos_port, tvb, offset, msg_len, ENC_ASCII);
 		break;
 	case ONOS_TTL_TLV_TYPE:
-		proto_tree_add_item(tree, hf_onos_ttl, tvb, offset, msg_len, ENC_BIG_ENDIAN);
+		if (msg_len != 4) {
+			proto_tree_add_expert_format_remaining(tree, pinfo, &ei_lldp_bad_length, tvb, offset,
+				"TTL length %u, should be 4", msg_len);
+			break;
+		}
+		proto_tree_add_item(tree, hf_onos_ttl, tvb, offset, 4, ENC_BIG_ENDIAN);
 		break;
 	default:
 		proto_tree_add_item(tree, hf_unknown_subtype_content, tvb, offset, -1, ENC_NA);
@@ -6598,7 +6663,7 @@ proto_register_lldp(void)
 			NULL, 0x0, NULL, HFILL }
 		},
 		{ &hf_cisco_aci_portmode,
-			{ "Port Mode", "lldp.cisco.portmode", FT_UINT8, BASE_NONE,
+			{ "Port Mode", "lldp.cisco.portmode", FT_UINT16, BASE_NONE,
 			VALS(cisco_portmode_vals), 0x0, NULL, HFILL }
 		},
 		{ &hf_cisco_aci_authcookie,

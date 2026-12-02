@@ -52,7 +52,7 @@ public:
     // packet map child. This might make the packet list geometry a bit
     // wonky, however.
 
-    virtual int styleHint(StyleHint hint, const QStyleOption *option = NULL, const QWidget *widget = NULL, QStyleHintReturn *returnData = NULL) const {
+    virtual int styleHint(StyleHint hint, const QStyleOption *option = NULL, const QWidget *widget = NULL, QStyleHintReturn *returnData = NULL) const override {
         if (hint == SH_ScrollBar_Transient) return false;
 
         return QProxyStyle::styleHint(hint, option, widget, returnData);
@@ -150,7 +150,7 @@ void OverlayScrollBar::resizeEvent(QResizeEvent *event)
 
     child_sb_.move(packet_map_width_, 0);
     child_sb_.resize(child_sb_.sizeHint().width(), height());
-#ifdef Q_OS_MAC
+#ifdef Q_OS_MACOS
     child_sb_.setPageStep(height());
 #endif
 }

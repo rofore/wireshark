@@ -54,6 +54,7 @@
 #include <wsutil/utf8_entities.h>
 #include <wsutil/rsa.h>
 #include <wsutil/pint.h>
+#include "conversation.h"
 #include "packet-tls-utils.h"
 #include "packet-dtls.h"
 #include "packet-rtp.h"
@@ -209,6 +210,7 @@ static int ett_dtls_fragments;
 
 static expert_field ei_dtls_handshake_fragment_length_too_long;
 static expert_field ei_dtls_handshake_fragment_length_zero;
+static expert_field ei_dtls_handshake_too_many_fragments;
 static expert_field ei_dtls_handshake_fragment_past_end_msg;
 static expert_field ei_dtls_msg_len_diff_fragment;
 static expert_field ei_dtls_heartbeat_payload_length;
@@ -615,7 +617,7 @@ dissect_dtls_heur(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *dat
    * captured payload length against the remainder of the UDP packet size. */
   unsigned length = tvb_captured_length(tvb);
   unsigned offset = 0;
-  unsigned record_length = 0;
+  unsigned record_length;
   SslDecryptSession *ssl_session = NULL;
   SslSession *session = NULL;
 
@@ -646,7 +648,9 @@ dissect_dtls_heur(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *dat
            * call ssl_get_session here, as we don't want to allocate a new
            * session. */
           conversation_t *conversation = find_or_create_conversation(pinfo);
-          ssl_session = conversation_get_proto_data(conversation, proto_dtls);
+          wmem_map_t *session_map = (wmem_map_t *)conversation_get_proto_data(conversation, proto_dtls);
+          ssl_session = session_map ?
+              (SslDecryptSession *)wmem_map_lookup(session_map, GUINT_TO_POINTER(p_get_proto_depth(pinfo, proto_dtls))) : NULL;
           session = ssl_session ? &ssl_session->session : NULL;
         }
         if (session == NULL) {
@@ -845,8 +849,8 @@ dissect_dtls_appdata(tvbuff_t *tvb, packet_info *pinfo, uint32_t offset,
     /* Unknown protocol handle, ssl_starttls_ack was not called before.
      * Try to find an appropriate dissection handle and cache it. */
     dissector_handle_t handle;
-    handle = dissector_get_uint_handle(dtls_associations, pinfo->srcport);
-    handle = handle ? handle : dissector_get_uint_handle(dtls_associations, pinfo->destport);
+    handle = dissector_get_uint_handle(dtls_associations, PINFO_SRCPORT(pinfo));
+    handle = handle ? handle : dissector_get_uint_handle(dtls_associations, PINFO_DESTPORT(pinfo));
     if (handle) session->app_handle = handle;
   }
 
@@ -871,17 +875,20 @@ dissect_dtls_appdata(tvbuff_t *tvb, packet_info *pinfo, uint32_t offset,
   if (decrypted) {
     bool  dissected;
     uint16_t  saved_match_port;
+    const char *saved_match_string;
     /* try to dissect decrypted data*/
     ssl_debug_printf("%s decrypted len %d\n", G_STRFUNC, record->content_len);
 
     saved_match_port = pinfo->match_uint;
     if (is_from_server) {
-      pinfo->match_uint = pinfo->srcport;
+      pinfo->match_uint = PINFO_SRCPORT(pinfo);
     } else {
-      pinfo->match_uint = pinfo->destport;
+      pinfo->match_uint = PINFO_DESTPORT(pinfo);
     }
+    saved_match_string = pinfo->match_string;
+    pinfo->match_string = session->alpn_name;
 
-    /* find out a dissector using server port*/
+    /* find out a dissector using ALPN or server port*/
     if (session->app_handle) {
       ssl_debug_printf("%s: found handle %p (%s)\n", G_STRFUNC,
                        (void *)session->app_handle,
@@ -903,6 +910,7 @@ dissect_dtls_appdata(tvbuff_t *tvb, packet_info *pinfo, uint32_t offset,
       }
     }
     pinfo->match_uint = saved_match_port;
+    pinfo->match_string = saved_match_string;
     /* fallback to data dissector */
     if (!dissected) {
       call_data_dissector(decrypted, pinfo, top_tree);
@@ -1302,11 +1310,13 @@ static uint64_t dtls13_reconstruct_seq_number(uint64_t expected_seq_number, uint
   uint64_t c1, c2, d1, d2;
   uint16_t mask;
 
-  /* we just need 1 or 2 bytes of the xor mask */
+  /* The leading 1 or 2 bytes of the xor mask cover the sequence number
+   * bytes on the wire (RFC 9147 section 4.2.3). */
   if (len == 1) {
-    dec_mask[1] = 0;
+    seq_low_bits ^= dec_mask[0];
+  } else {
+    seq_low_bits ^= (dec_mask[0] << 8 | dec_mask[1]);
   }
-  seq_low_bits ^= (dec_mask[0] << 8 | dec_mask[1]);
 
   mask = (len == 2) ? 0xffff : 0xff;
   expected_low_bits = expected_seq_number & mask;
@@ -1316,6 +1326,9 @@ static uint64_t dtls13_reconstruct_seq_number(uint64_t expected_seq_number, uint
     return c1;
   }
   if (expected_low_bits < seq_low_bits) {
+    /* There is no smaller candidate below sequence number 0. */
+    if (c1 < (uint64_t)mask + 1)
+      return c1;
     d1 = c1 - expected_seq_number;
     c2 = c1 - (mask + 1);
     d2 = expected_seq_number - c2;
@@ -1452,7 +1465,10 @@ static bool dtls13_decrypt_unified_record(tvbuff_t *tvb, packet_info *pinfo, uin
 
   /* CID is already included in dtls13_add, there is no need to add it here */
   success = decrypt_dtls_record(tvb, pinfo, hdr_off + hdr_size, ssl, 0, ssl->session.version, dtls_record_length, curr_layer_num_ssl, NULL, 0);
-  if (sequence_number >= ssl->session.dtls13_next_seq_num[is_from_server]) {
+  /* Only a record that decrypts moves the expected sequence number: the
+   * number of a record that does not (a wrong key in the early data trial
+   * decryption, a corrupt record) is garbage. */
+  if (success && sequence_number >= ssl->session.dtls13_next_seq_num[is_from_server]) {
     ssl->session.dtls13_next_seq_num[is_from_server] = sequence_number + 1;
   }
 
@@ -1884,6 +1900,44 @@ dtls13_maybe_increase_max_epoch(SslDecryptSession *ssl, bool is_from_server)
     ssl->session.dtls13_current_epoch[is_from_server]++;
 }
 
+/*
+ * The most fragments of one handshake message that are reassembled. A
+ * real handshake message needs well under 100 fragments, but a crafted
+ * capture can pack thousands of tiny fragments into one datagram, and
+ * the cost of adding a fragment grows with the number already held.
+ * Further fragments are not added and the message stays unreassembled.
+ */
+#define DTLS_MAX_MSG_FRAGMENTS 1000
+
+/*
+ * Decide on the first pass whether this fragment is beyond the limit, and
+ * remember a refusal per fragment so that later passes (when the list
+ * holds the fragments of all frames) decide the same.
+ */
+static bool
+dtls_fragment_limit_reached(packet_info *pinfo, uint32_t offset, uint32_t frag_seq)
+{
+  static const char limit_marker = 1;
+  uint32_t key = offset + ((uint32_t)pinfo->curr_layer_num << 24);
+  fragment_head *fd_head;
+  unsigned count = 0;
+
+  if (PINFO_FD_VISITED(pinfo))
+    return p_get_proto_data(wmem_file_scope(), pinfo, proto_dtls, key) != NULL;
+
+  fd_head = fragment_get(&dtls_reassembly_table, pinfo, frag_seq, NULL);
+  if (fd_head != NULL) {
+    fragment_item *fd;
+    for (fd = fd_head->next; fd != NULL && count < DTLS_MAX_MSG_FRAGMENTS; fd = fd->next)
+      count++;
+  }
+  if (count >= DTLS_MAX_MSG_FRAGMENTS) {
+    p_add_proto_data(wmem_file_scope(), pinfo, proto_dtls, key, (void *)&limit_marker);
+    return true;
+  }
+  return false;
+}
+
 /* dissects the handshake protocol, filling the tree */
 static void
 dissect_dtls_handshake(tvbuff_t *tvb, packet_info *pinfo,
@@ -1963,9 +2017,9 @@ dissect_dtls_handshake(tvbuff_t *tvb, packet_info *pinfo,
        * situation where the first octet of the encrypted handshake
        * message is actually a known handshake message type.
        */
-      if (!maybe_encrypted || offset + fragment_length <= record_length) {
+      if (!maybe_encrypted || offset + 12 + fragment_length <= record_length) {
         if (msg_type == SSL_HND_SERVER_HELLO) {
-          tls_scan_server_hello(tvb, offset+12, fragment_length, &version, &is_hrr);
+          tls_scan_server_hello(tvb, offset + 12, offset + 12 + fragment_length, &version, &is_hrr);
         }
         if (is_hrr) {
             msg_type_str = try_val_to_str(SSL_HND_HELLO_RETRY_REQUEST, ssl_31_handshake_type);
@@ -2021,6 +2075,39 @@ dissect_dtls_handshake(tvbuff_t *tvb, packet_info *pinfo,
       proto_item_set_len(ti, fragment_length + 12);
 
       fragmented = false;
+
+      /* In DTLS 1.2, the message_seq is reset and the epoch incremented
+       * at each rehandshake (i.e., renegotiation), so concatenate them
+       * for a fragment sequence number. However, in DTLS 1.3 the
+       * message_seq is not reset in a post-handshake message exchange
+       * (so having passed in 0 as the epoch here instead of the real
+       * 64-bit DTLS 1.3 epoch should work unless message_seq has
+       * wrapped around, which is unlikely as it is only incremented
+       * in handshake messages).
+       * https://www.rfc-editor.org/rfc/rfc9147.html#section-5.2-6
+       * https://datatracker.ietf.org/doc/html/rfc6347#section-4.1
+       */
+      uint32_t frag_seq = ((uint32_t)epoch << 16) | message_seq;
+      if (ssl) { // first pass
+        uint32_t *next_receive_p;
+        if (is_from_server) {
+          next_receive_p = &ssl->server_next_receive_seq;
+        } else {
+          next_receive_p = &ssl->client_next_receive_seq;
+        }
+        if (frag_seq < *next_receive_p) {
+          ssl = NULL; // Retransmission; don't update decoder state
+        } else if (frag_seq == *next_receive_p || (message_seq == 0)) {
+          // message_seq == 0 and frag_seq > *next_receive_p can only
+          // occur if the epoch has increased and the message seq is 0,
+          // which is DTLS 1.2 only, and it is safe to increment
+          // next_receive_p in such a case (assume at renegotiation we
+          // no longer care about handshake messages from the previous
+          // handshake.)
+          *next_receive_p = frag_seq + 1;
+        }
+      }
+
       if (fragment_length + fragment_offset > length)
         {
           if (fragment_offset == 0)
@@ -2054,21 +2141,17 @@ dissect_dtls_handshake(tvbuff_t *tvb, packet_info *pinfo,
               /* Don't pass the reassembly code data that doesn't exist */
               tvb_ensure_bytes_exist(tvb, offset, fragment_length);
 
-              /* In DTLS 1.2, the message_seq is reset and the epoch incremented
-               * at each rehandshake (i.e., renegotiation), so concatenate them
-               * for a fragment sequence number. However, in DTLS 1.3 the
-               * message_seq is not reset in a post-handshake message exchange
-               * (so having passed in 0 as the epoch here instead of the real
-               * 64-bit DTLS 1.3 epoch should work unless message_seq has
-               * wrapped around, which is unlikely as it is only incremented
-               * in handshake messages).
-               * https://www.rfc-editor.org/rfc/rfc9147.html#section-5.2-6
-               * https://datatracker.ietf.org/doc/html/rfc6347#section-4.1
-               */
-              uint32_t frag_seq = (epoch << 16) | message_seq;
-              frag_msg = fragment_add(&dtls_reassembly_table,
-                                      tvb, offset, pinfo, frag_seq, NULL,
-                                      fragment_offset, fragment_length, true);
+              if (dtls_fragment_limit_reached(pinfo, offset, frag_seq))
+                {
+                  expert_add_info(pinfo, fragment_length_item, &ei_dtls_handshake_too_many_fragments);
+                  frag_msg = NULL;
+                }
+              else
+                {
+                  frag_msg = fragment_add(&dtls_reassembly_table,
+                                          tvb, offset, pinfo, frag_seq, NULL,
+                                          fragment_offset, fragment_length, true);
+                }
               /*
                * Do we already have a length for this reassembly?
                */
@@ -2152,6 +2235,9 @@ dissect_dtls_handshake(tvbuff_t *tvb, packet_info *pinfo,
         }
 
         if ((msg_type == SSL_HND_CLIENT_HELLO || msg_type == SSL_HND_SERVER_HELLO)) {
+            if (msg_type == SSL_HND_CLIENT_HELLO) {
+                tls_check_client_hello_random(ssl, sub_tvb, 0);
+            }
             /* Prepare for renegotiation by resetting the state. */
             ssl_reset_session(session, ssl, msg_type == SSL_HND_CLIENT_HELLO);
         }
@@ -2195,7 +2281,7 @@ dissect_dtls_handshake(tvbuff_t *tvb, packet_info *pinfo,
           case SSL_HND_CLIENT_HELLO:
             if (ssl) {
               /* ClientHello is first packet so set direction */
-              ssl_set_server(session, &pinfo->dst, pinfo->ptype, pinfo->destport);
+              ssl_set_server(session, PINFO_DST(pinfo), pinfo->ptype, PINFO_DESTPORT(pinfo));
             }
             ssl_dissect_hnd_cli_hello(&dissect_dtls_hf, sub_tvb, pinfo,
                                       ssl_hand_tree, 0, length, session, ssl,
@@ -2212,7 +2298,7 @@ dissect_dtls_handshake(tvbuff_t *tvb, packet_info *pinfo,
             break;
 
           case SSL_HND_SERVER_HELLO:
-            tls_scan_server_hello(sub_tvb, 0, fragment_length, &version, &is_hrr);
+            tls_scan_server_hello(sub_tvb, 0, length, &version, &is_hrr);
             ssl_try_set_version(session, ssl, SSL_ID_HANDSHAKE, SSL_HND_SERVER_HELLO, true, version);
 
             ssl_dissect_hnd_srv_hello(&dissect_dtls_hf, sub_tvb, pinfo, ssl_hand_tree,
@@ -2232,11 +2318,9 @@ dissect_dtls_handshake(tvbuff_t *tvb, packet_info *pinfo,
              * (https://tools.ietf.org/html/rfc6347#page-18). This is also
              * important for correct calculation of Extended Master Secret.
              */
-            if (ssl && ssl->handshake_data.data_len) {
-              ssl_debug_printf("%s erasing previous handshake_messages: %d\n", G_STRFUNC, ssl->handshake_data.data_len);
-              wmem_free(wmem_file_scope(), ssl->handshake_data.data);
-              ssl->handshake_data.data = NULL;
-              ssl->handshake_data.data_len = 0;
+            if (ssl) {
+              ssl_debug_printf("%s erasing previous handshake_messages\n", G_STRFUNC);
+              tls_transcript_reset(&ssl->handshake_transcript);
             }
             dissect_dtls_hnd_hello_verify_request(&dissect_dtls_hf, sub_tvb, pinfo,
                                                   ssl_hand_tree, 0, length);
@@ -2343,9 +2427,10 @@ dissect_dtls_heartbeat(tvbuff_t *tvb, packet_info *pinfo,
   uint8_t      byte;
   uint16_t     payload_length;
   uint16_t     padding_length;
+  bool         plausible;
 
   ti = proto_tree_add_item(tree, hf_dtls_heartbeat_message, tvb,
-                             offset, record_length - 32, ENC_NA);
+                             offset, record_length, ENC_NA);
   dtls_heartbeat_tree = proto_item_add_subtree(ti, ett_dtls_heartbeat);
 
   /*
@@ -2358,16 +2443,18 @@ dissect_dtls_heartbeat(tvbuff_t *tvb, packet_info *pinfo,
 
   payload_length = tvb_get_ntohs(tvb, offset + 1);
   padding_length = record_length - 3 - payload_length;
+  /* type (1), length (2), payload and at least 16 bytes of padding */
+  plausible = 3u + payload_length + 16 <= record_length;
 
   /* now set the text in the record layer line */
-  if (type && (payload_length <= record_length - 16 - 3)) {
+  if (type && plausible) {
     col_append_sep_fstr(pinfo->cinfo, COL_INFO, NULL, "Heartbeat %s", type);
   } else {
     col_append_sep_str(pinfo->cinfo, COL_INFO, NULL, "Encrypted Heartbeat");
   }
 
   if (tree) {
-    if (type && ((payload_length <= record_length - 16 - 3) || decrypted)) {
+    if (type && (plausible || decrypted)) {
       proto_item_set_text(tree, "%s Record Layer: Heartbeat "
                                 "%s",
                                 val_to_str_const(session->version, ssl_version_short_names, "DTLS"),
@@ -2378,12 +2465,17 @@ dissect_dtls_heartbeat(tvbuff_t *tvb, packet_info *pinfo,
       ti = proto_tree_add_uint(dtls_heartbeat_tree, hf_dtls_heartbeat_message_payload_length,
                                tvb, offset, 2, payload_length);
       offset += 2;
-      if (payload_length > record_length - 16 - 3) {
+      if (!plausible) {
         expert_add_info_format(pinfo, ti, &ei_dtls_heartbeat_payload_length,
                                "Invalid heartbeat payload length (%d)", payload_length);
         /* Invalid heartbeat payload length, adjust to try decoding */
-        payload_length = record_length - 16 - 3;
-        padding_length = 16;
+        if (record_length >= 3 + 16) {
+          payload_length = record_length - 16 - 3;
+          padding_length = 16;
+        } else {
+          payload_length = 0;
+          padding_length = record_length > 3 ? record_length - 3 : 0;
+        }
         proto_item_append_text (ti, " (invalid, using %u to decode payload)", payload_length);
 
       }
@@ -2440,7 +2532,7 @@ dissect_dtls_ack(tvbuff_t *tvb, packet_info *pinfo,
   dtls_ack_tree = proto_item_add_subtree(ti, ett_dtls_ack);
 
   /* record_numbers<2..2^16-2> */
-  if (!ssl_add_vector(&dissect_dtls_hf, tvb, pinfo, dtls_ack_tree, offset, record_length, &record_number_length,
+  if (!ssl_add_vector(&dissect_dtls_hf, tvb, pinfo, dtls_ack_tree, offset, offset + record_length, &record_number_length,
                       hf_dtls_ack_record_numbers_length, 2, UINT16_MAX - 1)) {
         return;
   }
@@ -2611,8 +2703,8 @@ dtls_dissect_hnd_hello_ext_use_srtp(packet_info *pinfo, tvbuff_t *tvb,
      * (Being able to have the stream refer back to both the DTLS-SRTP and
      * SDP setup frame might be useful, though.)
      */
-    srtp_add_address(pinfo, PT_UDP, &pinfo->net_src, pinfo->srcport, pinfo->destport, "DTLS-SRTP", pinfo->num, RTP_MEDIA_AUDIO, NULL, srtp_info, NULL);
-    srtp_add_address(pinfo, PT_UDP, &pinfo->net_dst, pinfo->destport, pinfo->srcport, "DTLS-SRTP", pinfo->num, RTP_MEDIA_AUDIO, NULL, srtp_info, NULL);
+    srtp_add_address(pinfo, PT_UDP, PINFO_NET_SRC(pinfo), PINFO_SRCPORT(pinfo), PINFO_DESTPORT(pinfo), "DTLS-SRTP", pinfo->num, RTP_MEDIA_AUDIO, NULL, srtp_info, NULL);
+    srtp_add_address(pinfo, PT_UDP, PINFO_NET_DST(pinfo), PINFO_DESTPORT(pinfo), PINFO_SRCPORT(pinfo), "DTLS-SRTP", pinfo->num, RTP_MEDIA_AUDIO, NULL, srtp_info, NULL);
   }
   return offset;
 }
@@ -2738,7 +2830,7 @@ static void
 dtls_src_prompt(packet_info *pinfo, char *result)
 {
     SslPacketInfo* pi;
-    uint32_t srcport = pinfo->srcport;
+    uint32_t srcport = PINFO_SRCPORT(pinfo);
 
     pi = (SslPacketInfo *)p_get_proto_data(wmem_file_scope(), pinfo, proto_dtls, pinfo->curr_layer_num);
     if (pi != NULL)
@@ -2754,7 +2846,7 @@ dtls_src_value(packet_info *pinfo)
 
     pi = (SslPacketInfo *)p_get_proto_data(wmem_file_scope(), pinfo, proto_dtls, pinfo->curr_layer_num);
     if (pi == NULL)
-        return GUINT_TO_POINTER(pinfo->srcport);
+        return GUINT_TO_POINTER(PINFO_SRCPORT(pinfo));
 
     return GUINT_TO_POINTER(pi->srcport);
 }
@@ -2763,7 +2855,7 @@ static void
 dtls_dst_prompt(packet_info *pinfo, char *result)
 {
     SslPacketInfo* pi;
-    uint32_t destport = pinfo->destport;
+    uint32_t destport = PINFO_DESTPORT(pinfo);
 
     pi = (SslPacketInfo *)p_get_proto_data(wmem_file_scope(), pinfo, proto_dtls, pinfo->curr_layer_num);
     if (pi != NULL)
@@ -2779,7 +2871,7 @@ dtls_dst_value(packet_info *pinfo)
 
     pi = (SslPacketInfo *)p_get_proto_data(wmem_file_scope(), pinfo, proto_dtls, pinfo->curr_layer_num);
     if (pi == NULL)
-        return GUINT_TO_POINTER(pinfo->destport);
+        return GUINT_TO_POINTER(PINFO_DESTPORT(pinfo));
 
     return GUINT_TO_POINTER(pi->destport);
 }
@@ -2788,8 +2880,8 @@ static void
 dtls_both_prompt(packet_info *pinfo, char *result)
 {
     SslPacketInfo* pi;
-    uint32_t srcport = pinfo->srcport,
-            destport = pinfo->destport;
+    uint32_t srcport = PINFO_SRCPORT(pinfo),
+            destport = PINFO_DESTPORT(pinfo);
 
     pi = (SslPacketInfo *)p_get_proto_data(wmem_file_scope(), pinfo, proto_dtls, pinfo->curr_layer_num);
     if (pi != NULL)
@@ -2889,12 +2981,12 @@ proto_register_dtls(void)
         FT_BYTES, BASE_NONE|BASE_NO_DISPLAY_VALUE, NULL, 0x0,
         "Encrypted record data", HFILL }
     },
-    { & hf_dtls_alert_message,
+    { &hf_dtls_alert_message,
       { "Alert Message", "dtls.alert_message",
         FT_NONE, BASE_NONE, NULL, 0x0,
         NULL, HFILL }
     },
-    { & hf_dtls_alert_message_level,
+    { &hf_dtls_alert_message_level,
       { "Level", "dtls.alert_message.level",
         FT_UINT8, BASE_DEC, VALS(ssl_31_alert_level), 0x0,
         "Alert message level", HFILL }
@@ -3085,6 +3177,7 @@ proto_register_dtls(void)
   };
 
   static ei_register_info ei[] = {
+     { &ei_dtls_handshake_too_many_fragments, { "dtls.handshake.too_many_fragments", PI_PROTOCOL, PI_WARN, "Too many fragments in the handshake message, fragment not reassembled", EXPFILL }},
      { &ei_dtls_handshake_fragment_length_zero, { "dtls.handshake.fragment_length.zero", PI_PROTOCOL, PI_WARN, "Zero-length fragment length for fragmented message", EXPFILL }},
      { &ei_dtls_handshake_fragment_length_too_long, { "dtls.handshake.fragment_length.too_long", PI_PROTOCOL, PI_ERROR, "Fragment length is larger than message length", EXPFILL }},
      { &ei_dtls_handshake_fragment_past_end_msg, { "dtls.handshake.fragment_past_end_msg", PI_PROTOCOL, PI_ERROR, "Fragment runs past the end of the message", EXPFILL }},
@@ -3228,7 +3321,10 @@ proto_reg_handoff_dtls(void)
 void
 dtls_dissector_add(unsigned port, dissector_handle_t handle)
 {
-  ssl_association_add("dtls.port", dtls_handle, handle, port, false);
+  if (dtls_handle) {
+    dissector_delete_uint("udp.port", port, dtls_handle);
+    ssl_association_add("dtls.port", dtls_handle, handle, port, false);
+  }
 }
 
 void

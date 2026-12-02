@@ -138,25 +138,25 @@ protected:
      * @brief Handles the show event for the dialog.
      * @param event The show event object.
      */
-    void showEvent(QShowEvent *event);
+    void showEvent(QShowEvent *event) override;
 
     /**
      * @brief Handles key press events within the dialog (e.g., zooming/panning shortcuts).
      * @param event The key press event object.
      */
-    void keyPressEvent(QKeyEvent *event);
+    void keyPressEvent(QKeyEvent *event) override;
 
     /**
      * @brief Handles mouse press events on the graph.
      * @param event The mouse press event object.
      */
-    void mousePressEvent(QMouseEvent *event);
+    void mousePressEvent(QMouseEvent *event) override;
 
     /**
      * @brief Handles mouse release events on the graph.
      * @param event The mouse release event object.
      */
-    void mouseReleaseEvent(QMouseEvent *event);
+    void mouseReleaseEvent(QMouseEvent *event) override;
 
 private:
     /** Pointer to the generated UI elements. */
@@ -191,6 +191,9 @@ private:
 
     /** Flag indicating whether SI units are used. */
     bool si_units_;
+
+    /** X-axis width at the last tick count fit. */
+    int x_axis_width_ = -1;
 
     /** Flag indicating if the graph legend is visible. */
     bool legend_visible_;
@@ -369,6 +372,13 @@ private:
     void setAxisUnits(QCPAxis *axis, format_size_units_e units);
 
     /**
+     * @brief Lowers the X-axis tick count while its tick labels overlap.
+     *
+     * Restores the default tick count when the axis width changes.
+     */
+    void fitXAxisTicks();
+
+    /**
      * @brief Pans the axes by a specific pixel offset.
      * @param x_pixels Horizontal pan amount.
      * @param y_pixels Vertical pan amount.
@@ -401,6 +411,12 @@ private:
 
     /** @brief Calculates and plots the window scale graph. */
     void fillWindowScale();
+
+    /** @brief Applies the theme's graph colors to the series, scatter styles and y axes. */
+    void applySeriesColors();
+
+    /** @brief Colors the secondary y axis labels for the current graph type. */
+    void applyYAxis2Color();
 
     /**
      * @brief Constructs a descriptive string for the stream.

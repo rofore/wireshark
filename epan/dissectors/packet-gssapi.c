@@ -54,6 +54,11 @@ static expert_field ei_gssapi_unknown_header;
 
 static bool gssapi_reassembly = true;
 
+/* Do not start reassembly for a BER length above this: a bogus length would
+ * otherwise swallow every later blob of the conversation. With the cap,
+ * len1 + oid_start_offset cannot wrap. */
+#define GSSAPI_MAX_REASSEMBLED_LEN (1U << 20)
+
 static dissector_handle_t gssapi_handle;
 
 typedef struct _gssapi_conv_info_t {
@@ -300,9 +305,9 @@ dissect_gssapi_work(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 			/* Maybe it's new NTLMSSP payload */
 			if ((tvb_captured_length_remaining(gss_tvb, start_offset)>16) &&
 			   ((tvb_memeql(gss_tvb, start_offset, (const uint8_t*)"\x01\x00\x00\x00", 4) == 0))) {
-				return_offset = call_dissector(ntlmssp_payload_handle,
+				return_offset = call_dissector_with_data(ntlmssp_payload_handle,
 							tvb_new_subset_remaining(gss_tvb, start_offset),
-							pinfo, subtree);
+							pinfo, subtree, encrypt_info);
 				encrypt_info->gssapi_data_encrypted = true;
 				goto done;
 			}
@@ -421,6 +426,7 @@ dissect_gssapi_work(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 		&&  (oidvalue)
 		&&  (tvb_captured_length(gss_tvb)==tvb_reported_length(gss_tvb))
 		&&  (len1>(uint32_t)tvb_captured_length_remaining(gss_tvb, oid_start_offset))
+		&&  (len1<=GSSAPI_MAX_REASSEMBLED_LEN)
 		&&  (gssapi_reassembly) ){
 			fi=wmem_new(wmem_file_scope(), gssapi_frag_info_t);
 			fi->first_frame=pinfo->num;
@@ -431,7 +437,7 @@ dissect_gssapi_work(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 				gss_tvb, 0, pinfo, pinfo->num, NULL,
 				0, tvb_captured_length(gss_tvb), true);
 			fragment_set_tot_len(&gssapi_reassembly_table,
-				pinfo, pinfo->num, NULL, len1+oid_start_offset);
+				pinfo, pinfo->num, NULL, len1+(uint32_t)oid_start_offset);
 
 			gss_info->do_reassembly=true;
 			gss_info->first_frame=pinfo->num;

@@ -406,6 +406,7 @@ static expert_field ei_sctp_retransmitted_after_ack;
 static expert_field ei_sctp_nr_sack_chunk_number_tsns_nr_gap_acked_100;
 static expert_field ei_sctp_sack_chunk_gap_block_out_of_order;
 static expert_field ei_sctp_chunk_length_bad;
+static expert_field ei_sctp_too_many_fragments;
 static expert_field ei_sctp_tsn_retransmitted;
 static expert_field ei_sctp_sack_chunk_gap_block_malformed;
 static expert_field ei_sctp_sack_chunk_number_tsns_gap_acked_100;
@@ -867,7 +868,7 @@ sctp_ppi_prompt1(packet_info *pinfo _U_, char* result)
     if (ppid == LAST_PPID) {
         snprintf(result, MAX_DECODE_AS_PROMPT_LEN, "PPID (none)");
     } else {
-        snprintf(result, MAX_DECODE_AS_PROMPT_LEN, "PPID (%d)", ppid);
+        snprintf(result, MAX_DECODE_AS_PROMPT_LEN, "PPID (%u)", ppid);
     }
 }
 
@@ -879,7 +880,7 @@ sctp_ppi_prompt2(packet_info *pinfo _U_, char* result)
     if (ppid == LAST_PPID) {
         snprintf(result, MAX_DECODE_AS_PROMPT_LEN, "PPID (none)");
     } else {
-        snprintf(result, MAX_DECODE_AS_PROMPT_LEN, "PPID (%d)", ppid);
+        snprintf(result, MAX_DECODE_AS_PROMPT_LEN, "PPID (%u)", ppid);
     }
 }
 
@@ -1107,7 +1108,7 @@ typedef struct _sctp_tsn_t {
 static wmem_tree_key_t*
 make_address_key(wmem_allocator_t *pool, uint32_t spt, uint32_t dpt, address *addr)
 {
-  wmem_tree_key_t *k = (wmem_tree_key_t *)wmem_alloc(pool, sizeof(wmem_tree_key_t)*6);
+  wmem_tree_key_t *k = wmem_alloc_array(pool, wmem_tree_key_t, 6);
 
   k[0].length = 1;    k[0].key = (uint32_t*)wmem_memdup(pool, &spt,sizeof(spt));
   k[1].length = 1;    k[1].key = (uint32_t*)wmem_memdup(pool, &dpt,sizeof(dpt));
@@ -1126,7 +1127,7 @@ make_address_key(wmem_allocator_t *pool, uint32_t spt, uint32_t dpt, address *ad
 static wmem_tree_key_t *
 make_dir_key(wmem_allocator_t *pool, uint32_t spt, uint32_t dpt, uint32_t vtag)
 {
-  wmem_tree_key_t *k =  (wmem_tree_key_t *)wmem_alloc(pool, sizeof(wmem_tree_key_t)*4);
+  wmem_tree_key_t *k =  wmem_alloc_array(pool, wmem_tree_key_t, 4);
 
   k[0].length = 1;    k[0].key = (uint32_t*)wmem_memdup(pool, &spt,sizeof(spt));
   k[1].length = 1;    k[1].key = (uint32_t*)wmem_memdup(pool, &dpt,sizeof(dpt));
@@ -1619,8 +1620,7 @@ dissect_supported_address_types_parameter(tvbuff_t *parameter_tvb, proto_tree *p
   offset = PARAMETER_VALUE_OFFSET;
   proto_item_append_text(parameter_item, " (Supported types: ");
   for(addr_type_number = 0; addr_type_number < number_of_addr_types; addr_type_number++) {
-    proto_tree_add_item(parameter_tree, hf_supported_address_type, parameter_tvb, offset, SUPPORTED_ADDRESS_TYPE_PARAMETER_ADDRESS_TYPE_LENGTH, ENC_BIG_ENDIAN);
-    addr_type = tvb_get_ntohs(parameter_tvb, offset);
+    proto_tree_add_item_ret_uint16(parameter_tree, hf_supported_address_type, parameter_tvb, offset, SUPPORTED_ADDRESS_TYPE_PARAMETER_ADDRESS_TYPE_LENGTH, ENC_BIG_ENDIAN, &addr_type);
     switch (addr_type) {
     case IPv4_ADDRESS_TYPE:
       proto_item_append_text(parameter_item, "IPv4");
@@ -2927,6 +2927,17 @@ frag_hash(const void *k)
 }
 
 
+/* Upper bound on the fragments stored for one message; every new fragment
+ * costs a walk over the list of the message. */
+#define SCTP_MAX_FRAGMENTS_PER_MSG 1024
+
+/* sctp_frag_msg with a fragment counter. The base structure must be first so
+ * that the message can be freed through a sctp_frag_msg pointer. */
+typedef struct _sctp_frag_msg_ext {
+  sctp_frag_msg msg;
+  unsigned nfrags;
+} sctp_frag_msg_ext;
+
 static void
 frag_free_msgs(sctp_frag_msg *msg)
 {
@@ -3030,7 +3041,9 @@ add_fragment(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint32_t tsn,
   msg = find_message(stream_id, stream_seq_num, u_bit);
 
   if (!msg) {
-    msg = g_new(sctp_frag_msg, 1);
+    sctp_frag_msg_ext *msg_ext = g_new(sctp_frag_msg_ext, 1);
+    msg_ext->nfrags = 0;
+    msg = &msg_ext->msg;
     msg->begins = NULL;
     msg->ends = NULL;
     msg->fragments = NULL;
@@ -3086,6 +3099,14 @@ add_fragment(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint32_t tsn,
   /* There is no point in storing a fragment with no data in it */
   if (tvb_captured_length(tvb) == 0)
     return NULL;
+
+  /* Bound the work done for one message */
+  if (((sctp_frag_msg_ext *)msg)->nfrags >= SCTP_MAX_FRAGMENTS_PER_MSG) {
+    col_append_str(pinfo->cinfo, COL_INFO, "(Too many message fragments) ");
+    expert_add_info(pinfo, tree, &ei_sctp_too_many_fragments);
+    return NULL;
+  }
+  ((sctp_frag_msg_ext *)msg)->nfrags++;
 
   /* create new fragment */
   fragment = g_new(sctp_fragment, 1);
@@ -3170,6 +3191,20 @@ add_fragment(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint32_t tsn,
   return fragment;
 }
 
+static void
+fragment_checked_memcpy(sctp_complete_msg *message, sctp_fragment *frag_i, uint32_t *offset)
+{
+  uint32_t copy_len = frag_i->len;
+  uint32_t old_offset = *offset;
+  if (ckd_add(offset, old_offset, copy_len) || *offset > message->len) {
+    copy_len = message->len - old_offset;
+    *offset = message->len;
+  }
+  if (copy_len && frag_i->data) {
+    memcpy(message->data + old_offset, frag_i->data, copy_len);
+  }
+}
+
 static tvbuff_t*
 fragment_reassembly(tvbuff_t *tvb, sctp_fragment *fragment,
                     packet_info *pinfo, proto_tree *tree, uint16_t stream_id,
@@ -3179,7 +3214,8 @@ fragment_reassembly(tvbuff_t *tvb, sctp_fragment *fragment,
   sctp_complete_msg *message, *last_message;
   sctp_fragment *frag_i, *last_frag, *first_frag;
   sctp_frag_be *begin, *end, *beginend;
-  uint32_t len, offset = 0;
+  uint32_t offset = 0;
+  uint64_t len;
   tvbuff_t *new_tvb = NULL;
   proto_item *item;
   proto_tree *ptree;
@@ -3317,7 +3353,7 @@ fragment_reassembly(tvbuff_t *tvb, sctp_fragment *fragment,
   */
   if (begin->fragment->tsn > end->fragment->tsn) {
     for (last_frag = first_frag, frag_i = first_frag->next;
-         frag_i && frag_i->tsn == (last_frag->tsn + 1);
+         frag_i && frag_i->data && frag_i->tsn == (last_frag->tsn + 1);
          last_frag = frag_i, frag_i = frag_i->next) len += frag_i->len;
 
     /* check if we reached the last possible tsn
@@ -3336,12 +3372,19 @@ fragment_reassembly(tvbuff_t *tvb, sctp_fragment *fragment,
 
     len += msg->fragments->len;
     for (last_frag = msg->fragments, frag_i = last_frag->next;
-         frag_i && frag_i->tsn < end->fragment->tsn && frag_i->tsn == (last_frag->tsn + 1);
+         frag_i && frag_i->data && frag_i->tsn < end->fragment->tsn && frag_i->tsn == (last_frag->tsn + 1);
          last_frag = frag_i, frag_i = frag_i->next) len += frag_i->len;
 
   } else {
+    /* In add_fragment() we do not create the sctp_fragment if len would be 0,
+     * and thus if data is NULL then frag_i has already been used to complete
+     * another message. Don't re-use those fragments; this is strictly illegal
+     * according to https://www.rfc-editor.org/info/rfc9260/#section-6.9-8.3.1
+     * (counting their length would lead to uninitialized memory in the TVB.)
+     * Just give up and mark as fragmented.
+     */
     for (last_frag = first_frag, frag_i = first_frag->next;
-         frag_i && frag_i->tsn < end->fragment->tsn && frag_i->tsn == (last_frag->tsn + 1);
+         frag_i && frag_i->data && frag_i->tsn < end->fragment->tsn && frag_i->tsn == (last_frag->tsn + 1);
          last_frag = frag_i, frag_i = frag_i->next) len += frag_i->len;
   }
 
@@ -3357,24 +3400,32 @@ fragment_reassembly(tvbuff_t *tvb, sctp_fragment *fragment,
    */
   len += frag_i->len;
 
+  /* Cap the length (unsigned lengths are not fully suppported everywhere
+   * including some Qt display issues. See #20103.) In the unusual case len
+   * has already overflowed the uint64_t we won't reassemble it properly, but
+   * the checks below will still prevent bad memory accesses. */
+  if (len > INT32_MAX) {
+    len = INT32_MAX;
+  }
+
   message = wmem_new(wmem_file_scope(), sctp_complete_msg);
   message->begin = begin->fragment->tsn;
   message->end = end->fragment->tsn;
   message->reassembled_in = fragment;
-  message->len = len;
-  message->data = (unsigned char *)wmem_alloc(wmem_file_scope(), len);
+  message->len = (uint32_t)len;
+  message->data = (unsigned char *)wmem_alloc(wmem_file_scope(), message->len);
   message->next = NULL;
 
   /* now copy all fragments */
+  /* XXX - Use the reassembly API. fragment_add_out_of_order() should allow
+   * adding fragment data that comes from other frames. */
   if (begin->fragment->tsn > end->fragment->tsn) {
     /* a tsn restart has occurred */
     for (frag_i = first_frag;
          frag_i;
          frag_i = frag_i->next) {
 
-      if (frag_i->len && frag_i->data)
-        memcpy(message->data + offset, frag_i->data, frag_i->len);
-      offset += frag_i->len;
+      fragment_checked_memcpy(message, frag_i, &offset);
 
       /* release fragment data */
       g_free(frag_i->data);
@@ -3385,9 +3436,7 @@ fragment_reassembly(tvbuff_t *tvb, sctp_fragment *fragment,
          frag_i && frag_i->tsn <= end->fragment->tsn;
          frag_i = frag_i->next) {
 
-      if (frag_i->len && frag_i->data)
-        memcpy(message->data + offset, frag_i->data, frag_i->len);
-      offset += frag_i->len;
+      fragment_checked_memcpy(message, frag_i, &offset);
 
       /* release fragment data */
       g_free(frag_i->data);
@@ -3399,9 +3448,7 @@ fragment_reassembly(tvbuff_t *tvb, sctp_fragment *fragment,
          frag_i && frag_i->tsn <= end->fragment->tsn;
          frag_i = frag_i->next) {
 
-      if (frag_i->len && frag_i->data)
-        memcpy(message->data + offset, frag_i->data, frag_i->len);
-      offset += frag_i->len;
+      fragment_checked_memcpy(message, frag_i, &offset);
 
       /* release fragment data */
       g_free(frag_i->data);
@@ -3443,7 +3490,7 @@ fragment_reassembly(tvbuff_t *tvb, sctp_fragment *fragment,
    g_free(end);
 
   /* create data source */
-  new_tvb = tvb_new_child_real_data(tvb, message->data, len, len);
+  new_tvb = tvb_new_child_real_data(tvb, message->data, message->len, message->len);
   add_new_data_source(pinfo, new_tvb, "Reassembled SCTP Message");
 
   /* display reassembly info */
@@ -3972,7 +4019,7 @@ dissect_sack_chunk(packet_info *pinfo, tvbuff_t *chunk_tvb, proto_tree *chunk_tr
   uint16_t number_of_gap_blocks, number_of_dup_tsns;
   uint16_t gap_block_number, dup_tsn_number, start, end;
   int gap_block_offset, dup_tsn_offset;
-  uint32_t cum_tsn_ack;
+  uint32_t cum_tsn_ack, raw_cum_tsn_ack;
   proto_tree *block_tree;
   proto_tree *flags_tree;
   proto_item *ctsa_item;
@@ -3982,7 +4029,8 @@ dissect_sack_chunk(packet_info *pinfo, tvbuff_t *chunk_tvb, proto_tree *chunk_tr
   uint32_t a_rwnd;
   uint16_t last_end;
 
-  cum_tsn_ack = tvb_get_ntohl(chunk_tvb, SACK_CHUNK_CUMULATIVE_TSN_ACK_OFFSET);
+  raw_cum_tsn_ack = tvb_get_ntohl(chunk_tvb, SACK_CHUNK_CUMULATIVE_TSN_ACK_OFFSET);
+  cum_tsn_ack = raw_cum_tsn_ack;
   if((show_relative_tsns) && (ha) && (ha->peer)) {
     cum_tsn_ack -= ha->peer->first_tsn;
   }
@@ -4010,7 +4058,7 @@ dissect_sack_chunk(packet_info *pinfo, tvbuff_t *chunk_tvb, proto_tree *chunk_tr
   gap_block_offset     = SACK_CHUNK_GAP_BLOCK_OFFSET;
 
   acks_tree = proto_item_add_subtree(ctsa_item,ett_sctp_ack);
-  sctp_ack_block(pinfo, ha, chunk_tvb, acks_tree, NULL, cum_tsn_ack);
+  sctp_ack_block(pinfo, ha, chunk_tvb, acks_tree, NULL, raw_cum_tsn_ack);
 
   last_end = 0;
   for(gap_block_number = 0; gap_block_number < number_of_gap_blocks; gap_block_number++) {
@@ -4020,7 +4068,7 @@ dissect_sack_chunk(packet_info *pinfo, tvbuff_t *chunk_tvb, proto_tree *chunk_tr
 
     start = tvb_get_ntohs(chunk_tvb, gap_block_offset);
     end   = tvb_get_ntohs(chunk_tvb, gap_block_offset + SACK_CHUNK_GAP_BLOCK_START_LENGTH);
-    tsn_start = cum_tsn_ack + start;
+    tsn_start = raw_cum_tsn_ack + start;
 
     block_tree = proto_tree_add_subtree_format(chunk_tree, chunk_tvb, gap_block_offset, SACK_CHUNK_GAP_BLOCK_LENGTH,
                         ett_sctp_sack_chunk_gap_block, NULL, "Gap Acknowledgement for TSN %u to %u", cum_tsn_ack + start, cum_tsn_ack + end);
@@ -4037,7 +4085,7 @@ dissect_sack_chunk(packet_info *pinfo, tvbuff_t *chunk_tvb, proto_tree *chunk_tr
                              gap_block_offset + SACK_CHUNK_GAP_BLOCK_START_LENGTH, SACK_CHUNK_GAP_BLOCK_END_LENGTH, cum_tsn_ack + end);
     proto_item_set_generated(pi);
 
-    sctp_ack_block(pinfo, ha, chunk_tvb, block_tree, &tsn_start, cum_tsn_ack + end);
+    sctp_ack_block(pinfo, ha, chunk_tvb, block_tree, &tsn_start, raw_cum_tsn_ack + end);
     gap_block_offset += SACK_CHUNK_GAP_BLOCK_LENGTH;
 
     tsns_gap_acked += (end+1 - start);
@@ -5156,6 +5204,7 @@ dissect_sctp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_
 {
   uint16_t source_port, destination_port;
   unsigned   number_of_ppid;
+  volatile bool dissected = false;
 
   /* Extract the common header */
   source_port      = tvb_get_ntohs(tvb, SOURCE_PORT_OFFSET);
@@ -5205,10 +5254,13 @@ dissect_sctp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_
 
   TRY {
     dissect_sctp_packet(tvb, pinfo, tree, false);
+    dissected = true;
   }
 
   FINALLY {
-    if (!pinfo->flags.in_error_pkt && sctp_info.number_of_tvbs > 0)
+    /* The taps read the chunk tvbs outside of any TRY block, so do not
+     * hand them a packet whose chunks threw an exception. */
+    if (dissected && !pinfo->flags.in_error_pkt && sctp_info.number_of_tvbs > 0)
       /* XXX: If a (only present in an expired Internet-Draft)
        * PKTDROP chunk is present, that shouldn't stop us from
        * tapping the information from the outer encapsulation,
@@ -5444,6 +5496,7 @@ proto_register_sctp(void)
       { &ei_sctp_sack_chunk_number_tsns_gap_acked_100, { "sctp.sack_number_of_tsns_gap_acked.100", PI_SEQUENCE, PI_WARN, "More than 100 TSNs were gap-acknowledged in this SACK.", EXPFILL }},
       { &ei_sctp_nr_sack_chunk_number_tsns_gap_acked_100, { "sctp.nr_sack_number_of_tsns_gap_acked.100", PI_SEQUENCE, PI_WARN, "More than 100 TSNs were gap-acknowledged in this NR-SACK.", EXPFILL }},
       { &ei_sctp_nr_sack_chunk_number_tsns_nr_gap_acked_100, { "sctp.nr_sack_number_of_tsns_nr_gap_acked.100", PI_SEQUENCE, PI_WARN, "More than 100 TSNs were nr-gap-acknowledged in this NR-SACK.", EXPFILL }},
+      { &ei_sctp_too_many_fragments, { "sctp.too_many_fragments", PI_PROTOCOL, PI_WARN, "Too many fragments in one message, not reassembled", EXPFILL }},
       { &ei_sctp_chunk_length_bad, { "sctp.chunk_length.bad", PI_MALFORMED, PI_ERROR, "Chunk length bad", EXPFILL }},
       { &ei_sctp_bad_sctp_checksum, { "sctp.checksum_bad.expert", PI_CHECKSUM, PI_ERROR, "Bad SCTP checksum.", EXPFILL }},
       { &ei_sctp_illegal_parameter_occurrence, { "sctp.illegal_parameter_occurrence.expert", PI_PROTOCOL, PI_ERROR, "Illegal parameter occurrence.", EXPFILL }},

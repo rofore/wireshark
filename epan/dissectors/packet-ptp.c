@@ -524,6 +524,7 @@ static int hf_ptp_sourceuuid;
 static int hf_ptp_sourceportid;
 static int hf_ptp_sequenceid;
 static int hf_ptp_controlfield;
+
 static int hf_ptp_flags;
 static int hf_ptp_flags_li61;
 static int hf_ptp_flags_li59;
@@ -2145,8 +2146,8 @@ dissect_ptp_v1(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree) {
     nstime_t ts;                /* time structure with seconds and nanoseconds */
 
 /* Set up structures needed to add the protocol subtree and manage it */
-    proto_item *ti, *flags_ti, *time_ti, *time2_ti;
-    proto_tree *ptp_tree = NULL, *ptp_flags_tree, *ptp_time_tree, *ptp_time2_tree;
+    proto_item *ti, *time_ti, *time2_ti;
+    proto_tree *ptp_tree = NULL, *ptp_time_tree, *ptp_time2_tree;
 
 /* Make entries in Protocol column and Info column on summary display */
     col_set_str(pinfo->cinfo, COL_PROTOCOL, "PTPv1");
@@ -2224,33 +2225,19 @@ dissect_ptp_v1(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree) {
     proto_tree_add_item(ptp_tree,
         hf_ptp_controlfield, tvb, PTP_CONTROLFIELD_OFFSET, 1, ENC_BIG_ENDIAN);
 
-    /* Subtree for the flag-field */
-    /* TODO: use proto_tree_add_bitmask_list() ? */
-    flags_ti = proto_tree_add_item(ptp_tree,
-        hf_ptp_flags, tvb, PTP_FLAGS_OFFSET, 2, ENC_BIG_ENDIAN);
-
-    ptp_flags_tree = proto_item_add_subtree(flags_ti, ett_ptp_flags);
-
-    proto_tree_add_item(ptp_flags_tree,
-        hf_ptp_flags_li61, tvb, PTP_FLAGS_LI61_OFFSET, 2, ENC_BIG_ENDIAN);
-
-    proto_tree_add_item(ptp_flags_tree,
-        hf_ptp_flags_li59, tvb, PTP_FLAGS_LI59_OFFSET, 2, ENC_BIG_ENDIAN);
-
-    proto_tree_add_item(ptp_flags_tree,
-        hf_ptp_flags_boundary_clock, tvb, PTP_FLAGS_BOUNDARY_CLOCK_OFFSET, 2, ENC_BIG_ENDIAN);
-
-    proto_tree_add_item(ptp_flags_tree,
-        hf_ptp_flags_assist, tvb, PTP_FLAGS_ASSIST_OFFSET, 2, ENC_BIG_ENDIAN);
-
-    proto_tree_add_item(ptp_flags_tree,
-        hf_ptp_flags_ext_sync, tvb, PTP_FLAGS_EXT_SYNC_OFFSET, 2, ENC_BIG_ENDIAN);
-
-    proto_tree_add_item(ptp_flags_tree,
-        hf_ptp_flags_parent, tvb, PTP_FLAGS_PARENT_STATS_OFFSET, 2, ENC_BIG_ENDIAN);
-
-    proto_tree_add_item(ptp_flags_tree,
-        hf_ptp_flags_sync_burst, tvb, PTP_FLAGS_SYNC_BURST_OFFSET, 2, ENC_BIG_ENDIAN);
+    /* flag-field */
+    static int * const  flags[] = {
+        &hf_ptp_flags_li61,
+        &hf_ptp_flags_li59,
+        &hf_ptp_flags_boundary_clock,
+        &hf_ptp_flags_assist,
+        &hf_ptp_flags_ext_sync,
+        &hf_ptp_flags_parent,
+        &hf_ptp_flags_sync_burst,
+        NULL
+    };
+    proto_tree_add_bitmask(ptp_tree, tvb, PTP_FLAGS_OFFSET,
+                           hf_ptp_flags, ett_ptp_flags, flags, ENC_BIG_ENDIAN);
 
     /* The rest of the ptp-dissector depends on the control-field  */
 
@@ -3027,9 +3014,7 @@ dissect_ptp_v2_tlvs(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, proto_it
                 uint16_t ii, num = 0;
                 proto_tree  *ptpError_subtree;
 
-                num = tvb_get_ntohs(tvb, offset);
-
-                proto_tree_add_item(ptp_managementData_tree, hf_ptp_v2_mm_numberOfFaultRecords, tvb, offset, 2, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint16(ptp_managementData_tree, hf_ptp_v2_mm_numberOfFaultRecords, tvb, offset, 2, ENC_BIG_ENDIAN, &num);
                 offset += 2;
 
                 for (ii = 0; ii < num; ii++) {
@@ -4064,7 +4049,7 @@ dissect_ptp_v2_tlvs(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, proto_it
             proto_tree *ptp_tlv_tree = proto_tree_add_subtree(ptp_tree, tvb, offset, tlv_length + PTP_V2_TLV_HEADER_LENGTH, ett_ptp_v2_tlv, &ti_tlv, "Path trace TLV");
             offset += dissect_ptp_v2_tlv_tlvtype_length(tvb, offset, ptp_tlv_tree);
 
-            unsigned tlv_end = offset + tlv_length + PTP_V2_TLV_HEADER_LENGTH;
+            unsigned tlv_end = offset_loopstart + PTP_V2_TLV_HEADER_LENGTH + tlv_length;
 
             while (offset + 8 <= tlv_end) {
                 proto_tree_add_item(ptp_tlv_tree, hf_ptp_v2_an_tlv_pathsequence, tvb, offset, 8, ENC_BIG_ENDIAN);
@@ -4703,7 +4688,7 @@ dissect_ptp_v2(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bool ptpv2_o
 
             dissect_ptp_v2_tlvs(tvb, offset, pinfo, ti_root, tree, ptp_tree, ptp_v2_messageid, ptp_v2_flags, is_802_1as);
 
-            if (ptp_analyze_messages) {
+            if (PINFO_FD_VISITED(pinfo) && ptp_analyze_messages) {
                 if (PTP_FRAME_INFO_SYNC_COMPLETE(frame_info)) {
                     if (frame_info->sync.syncInterval_valid) {
                         ti = proto_tree_add_double(ptp_tree, hf_ptp_v2_analysis_sync_period, tvb, 0, 0, frame_info->sync.syncInterval);
@@ -4767,7 +4752,7 @@ dissect_ptp_v2(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bool ptpv2_o
 
             dissect_ptp_v2_tlvs(tvb, offset, pinfo, ptp_tree, tree, ti_root, ptp_v2_messageid, ptp_v2_flags, is_802_1as);
 
-            if (ptp_analyze_messages) {
+            if (PINFO_FD_VISITED(pinfo) && ptp_analyze_messages) {
                 if (frame_info != NULL) {
                     if (PTP_FRAME_INFO_SYNC_COMPLETE(frame_info) && frame_info->sync.sync_two_step) {
                         if (frame_info->sync.calculated_timestamp_valid) {
@@ -4834,7 +4819,7 @@ dissect_ptp_v2(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bool ptpv2_o
 
             dissect_ptp_v2_tlvs(tvb, offset, pinfo, ptp_tree, tree, ti_root, ptp_v2_messageid, ptp_v2_flags, is_802_1as);
 
-            if (ptp_analyze_messages) {
+            if (PINFO_FD_VISITED(pinfo) && ptp_analyze_messages) {
                 if (frame_info != NULL) {
                     if PTP_FRAME_INFO_PDELAY_REQ_SEEN(frame_info) {
                         if (frame_info->pdelay.pdelayInterval_valid) {
@@ -4871,7 +4856,7 @@ dissect_ptp_v2(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bool ptpv2_o
 
             dissect_ptp_v2_tlvs(tvb, offset, pinfo, ptp_tree, tree, ti_root, ptp_v2_messageid, ptp_v2_flags, is_802_1as);
 
-            if (ptp_analyze_messages) {
+            if (PINFO_FD_VISITED(pinfo) && ptp_analyze_messages) {
                 if (frame_info != NULL) {
                     if (frame_info->pdelay.pdelay_req_frame_num != 0) {
                         ti = proto_tree_add_uint(ptp_tree, hf_ptp_v2_analysis_pdelayres_to_pdelayreq, tvb, 0, 0, frame_info->pdelay.pdelay_req_frame_num);
@@ -4880,13 +4865,17 @@ dissect_ptp_v2(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bool ptpv2_o
                         /* No Request found! */
                         expert_add_info(pinfo, ti_root, &ei_ptp_v2_pdresp_no_pdreq);
                     }
-                    if (frame_info->pdelay.pdelay_fup_frame_num != 0) {
-                        ti = proto_tree_add_uint(ptp_tree, hf_ptp_v2_analysis_pdelayres_to_pdelayfup, tvb, 0, 0, frame_info->pdelay.pdelay_fup_frame_num);
-                        proto_item_set_generated(ti);
-                    } else {
-                        /* No Follow Up found! */
-                        expert_add_info(pinfo, ti_root, &ei_ptp_v2_pdresp_no_pdfup);
+
+                    if ((ptp_v2_flags & PTP_V2_FLAGS_TWO_STEP_BITMASK) == PTP_V2_FLAGS_TWO_STEP_BITMASK) {
+                        if (frame_info->pdelay.pdelay_fup_frame_num != 0) {
+                            ti = proto_tree_add_uint(ptp_tree, hf_ptp_v2_analysis_pdelayres_to_pdelayfup, tvb, 0, 0, frame_info->pdelay.pdelay_fup_frame_num);
+                            proto_item_set_generated(ti);
+                        } else {
+                            /* No Follow Up found! */
+                            expert_add_info(pinfo, ti_root, &ei_ptp_v2_pdresp_no_pdfup);
+                        }
                     }
+
                     if (PTP_FRAME_INFO_PDELAY_COMPLETE(frame_info) && frame_info->pdelay.pdelay_res_two_step == false) {
                         /* Two step false but follow up received! */
                         /* According to 802.1AS-2011/2022 2-step must be true on pDelay Req */
@@ -4912,7 +4901,7 @@ dissect_ptp_v2(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bool ptpv2_o
 
             dissect_ptp_v2_tlvs(tvb, offset, pinfo, ptp_tree, tree, ti_root, ptp_v2_messageid, ptp_v2_flags, is_802_1as);
 
-            if (ptp_analyze_messages) {
+            if (PINFO_FD_VISITED(pinfo) && ptp_analyze_messages) {
                 if (frame_info != NULL) {
                     if PTP_FRAME_INFO_PDELAY_COMPLETE(frame_info) {
                         ti = proto_tree_add_double(ptp_tree, hf_ptp_v2_analysis_pdelay_mpd_unscaled, tvb, 0, 0, nstime_to_sec(&frame_info->pdelay.mean_propagation_delay_unscaled));

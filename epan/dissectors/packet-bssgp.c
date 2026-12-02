@@ -607,6 +607,15 @@ static const value_string tab_nacc_cause[]={
 #endif
 
 
+/* Subset covering the rest of the IE (not of the PDU) from curr_offset. */
+static tvbuff_t *
+bssgp_ie_rest_tvb(tvbuff_t *tvb, uint32_t curr_offset, uint32_t offset, unsigned len)
+{
+    unsigned used = curr_offset - offset;
+
+    return tvb_new_subset_length(tvb, curr_offset, used < len ? len - used : 0);
+}
+
 /*
  * 11.3 Information Element Identifier (IEI)
  */
@@ -880,7 +889,7 @@ de_bssgp_chnl_needed(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32
 
     curr_offset = offset;
 
-    curr_offset = de_rr_chnl_needed(tvb, tree, pinfo, curr_offset, len , NULL, 0);
+    curr_offset += de_rr_chnl_needed(tvb, tree, pinfo, curr_offset, len , NULL, 0);
 
     return curr_offset-offset;
 }
@@ -920,8 +929,7 @@ de_bssgp_flush_action(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_, u
     curr_offset = offset;
 
     /* Action value */
-    oct = tvb_get_uint8(tvb,curr_offset);
-    proto_tree_add_item(tree, hf_bssgp_flush_action, tvb, curr_offset, 1, ENC_BIG_ENDIAN);
+    proto_tree_add_item_ret_uint8(tree, hf_bssgp_flush_action, tvb, curr_offset, 1, ENC_BIG_ENDIAN, &oct);
     curr_offset+=1;
     if (add_string)
         snprintf(add_string, string_len, " - %s", val_to_str_const(oct, bssgp_flush_action_vals, "Reserved"));
@@ -977,8 +985,7 @@ de_bssgp_llc_frames_disc(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_
     curr_offset = offset;
 
     /* Action value */
-    oct = tvb_get_uint8(tvb,curr_offset);
-    proto_tree_add_item(tree, hf_bssgp_llc_frames_disc, tvb, curr_offset, 1, ENC_BIG_ENDIAN);
+    proto_tree_add_item_ret_uint8(tree, hf_bssgp_llc_frames_disc, tvb, curr_offset, 1, ENC_BIG_ENDIAN, &oct);
     curr_offset+=1;
 
     if (add_string)
@@ -1384,6 +1391,7 @@ de_bssgp_transaction_id(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_,
     curr_offset = offset;
 
     proto_tree_add_item(tree, hf_bssgp_transaction_id, tvb, curr_offset, 2, ENC_BIG_ENDIAN);
+    curr_offset += 2;
 
     return curr_offset-offset;
 }
@@ -1594,7 +1602,7 @@ de_bssgp_rrlp_apdu(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t
      */
 
     if(len > 0){
-        next_tvb = tvb_new_subset_remaining(tvb, curr_offset);
+        next_tvb = bssgp_ie_rest_tvb(tvb, curr_offset, offset, len);
         proto_tree_add_bytes_format(tree, hf_bssgp_rrlp_apdu, tvb, curr_offset, len, NULL, "RRLP APDU");
     }
 
@@ -1695,9 +1703,9 @@ de_bssgp_rrlp_flags(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_, uin
     curr_offset = offset;
 
     /* Flag 1 (Octet 3, bit 1): */
-    proto_tree_add_item(tree, hf_bssgp_rrlp_flag1, tvb, curr_offset, 2, ENC_BIG_ENDIAN);
+    proto_tree_add_item(tree, hf_bssgp_rrlp_flag1, tvb, curr_offset, 1, ENC_BIG_ENDIAN);
 
-    return curr_offset-offset;
+    return 1;
 }
 
 /*
@@ -1799,8 +1807,8 @@ de_bssgp_ran_information_request_app_cont(tvbuff_t *tvb, proto_tree *tree, packe
             /* convert to bit offset */
             bit_offset = curr_offset<<3;
             bit_offset = dissect_s1ap_Global_ENB_ID(tvb, bit_offset, &asn1_ctx, tree, hf_bssgp_Global_ENB_ID_PDU);
-            /*bit_offset = */dissect_s1ap_SONtransferRequestContainer(tvb, bit_offset, &asn1_ctx, tree, hf_bssgp_SONtransferRequestContainer_PDU);
-            curr_offset += 7; curr_offset >>= 3;
+            bit_offset = dissect_s1ap_SONtransferRequestContainer(tvb, bit_offset, &asn1_ctx, tree, hf_bssgp_SONtransferRequestContainer_PDU);
+            curr_offset = (bit_offset + 7) >> 3;
             }
             break;
         case 5:
@@ -1809,7 +1817,7 @@ de_bssgp_ran_information_request_app_cont(tvbuff_t *tvb, proto_tree *tree, packe
              * This field is encoded as the Source Cell Identifier IE (UTRAN Source Cell ID) as defined in
              * 3GPP TS 25.413
              */
-            new_tvb = tvb_new_subset_remaining(tvb, curr_offset);
+            new_tvb = bssgp_ie_rest_tvb(tvb, curr_offset, offset, len);
             curr_offset = curr_offset + dissect_ranap_SourceCellID_PDU(new_tvb, pinfo, tree, NULL);
             break;
         default :
@@ -1884,14 +1892,17 @@ de_bssgp_ran_information_app_cont_unit(tvbuff_t *tvb, proto_tree *tree, packet_i
                 proto_tree      *si_tree;
 
                 for (i=0; i < num_items; i++){
+                    /* Only set for a known message type */
+                    msg_fcn_p = NULL;
+                    ett_tree = -1;
                     oct = tvb_get_uint8(tvb,curr_offset);
                     get_rr_msg_params(oct, &msg_str, &ett_tree, &hf_idx, &msg_fcn_p);
                     si_item2 = proto_tree_add_bytes_format(tree, hf_bssgp_si_item, tvb, curr_offset, 21, NULL, "SI item %u ",i+1);
                     si_item = proto_tree_add_item(tree, hf_idx, tvb, curr_offset, 1, ENC_BIG_ENDIAN);
-                    si_tree = proto_item_add_subtree(si_item, ett_tree);
                     if (msg_fcn_p == NULL){
                         expert_add_info(pinfo, si_item2, &ei_bssgp_si_item);
                     }else{
+                        si_tree = proto_item_add_subtree(si_item, ett_tree);
                         (*msg_fcn_p)(tvb, si_tree, pinfo, curr_offset+1, 20);
                     }
                     curr_offset+=21;
@@ -1919,7 +1930,7 @@ de_bssgp_ran_information_app_cont_unit(tvbuff_t *tvb, proto_tree *tree, packet_i
             /* Octet 3-10 Reporting Cell Identifier */
             curr_offset = curr_offset + de_bssgp_cell_id(tvb, tree, pinfo, curr_offset, len, add_string, string_len);
             /* Octet 11-n MBMS data channel report */
-            proto_tree_add_expert_format(tree, pinfo, &ei_bssgp_not_dissected_yet, tvb, curr_offset, len-6, "MBMS data channel report - not dissected yet");
+            proto_tree_add_expert_format(tree, pinfo, &ei_bssgp_not_dissected_yet, tvb, curr_offset, len-(curr_offset-offset), "MBMS data channel report - not dissected yet");
             break;
         case 4:
             /* 11.3.63.2.4 RAN-INFORMATION Application Container for the SON Transfer Application */
@@ -1939,14 +1950,14 @@ de_bssgp_ran_information_app_cont_unit(tvbuff_t *tvb, proto_tree *tree, packet_i
                     /* If the RAT discriminator field indicates UTRAN, this field is encoded as the Source Cell Identifier IE (UTRAN
                      * Source Cell ID) as defined in 3GPP TS 25.413
                      */
-                    new_tvb = tvb_new_subset_remaining(tvb, curr_offset);
+                    new_tvb = bssgp_ie_rest_tvb(tvb, curr_offset, offset, len);
                     curr_offset = curr_offset + dissect_ranap_SourceCellID_PDU(new_tvb, pinfo, tree, NULL);
                     break;
                 case 2:
                     /* If the RAT discriminator field indicates E-UTRAN, this field is encoded as the E-UTRAN CGI IE as
                      * defined in 3GPP TS 36.413
                      */
-                    new_tvb = tvb_new_subset_remaining(tvb, curr_offset);
+                    new_tvb = bssgp_ie_rest_tvb(tvb, curr_offset, offset, len);
                     curr_offset = curr_offset + dissect_s1ap_Global_ENB_ID_PDU(new_tvb, pinfo, tree, NULL);
                     break;
                 default:
@@ -1968,7 +1979,7 @@ de_bssgp_ran_information_app_cont_unit(tvbuff_t *tvb, proto_tree *tree, packet_i
              * The Application Container IE included in the RIM container IE of a RAN-INFORMATION/End PDU or of a
              * RAN-INFORMATION/Stop PDU shall contain only the identity of the reporting cell.
              */
-            if (curr_offset >= len - 1) {
+            if ((curr_offset - offset) + 1 >= len) {
                 switch (g_bssgp_ran_inf_pdu_t_ext_c) {
                 case 0:
                     /* RAN-INFORMATION/Stop PDU */
@@ -2080,7 +2091,7 @@ de_bssgp_ran_app_error_cont(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo,
             /* SON Transfer Cause: This field indicates the cause why the Application Error Container IE is sent.
              * The "SON Transfer Cause" field is encoded as the SON Transfer Cause IE as defined in 3GPP TS 36.413
              */
-            new_tvb = tvb_new_subset_remaining(tvb, curr_offset);
+            new_tvb = bssgp_ie_rest_tvb(tvb, curr_offset, offset, len);
             curr_offset = curr_offset + dissect_s1ap_SONtransferCause_PDU(new_tvb, pinfo, tree, NULL);
             /* Erroneous Application Container including IEI and LI */
             proto_tree_add_expert(tree, pinfo, &ei_bssgp_erroneous_app_container, tvb, curr_offset, len-(curr_offset-offset));
@@ -2321,7 +2332,7 @@ de_bssgp_rim_routing_inf(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, ui
              */
             curr_offset = curr_offset+ de_emm_trac_area_id(tvb, tree, pinfo, curr_offset, 5, add_string, string_len);
             /* Octets 9-n contain the Global eNB ID (see 3GPP TS 36.413 [36]) of the eNodeB. */
-            new_tvb = tvb_new_subset_remaining(tvb, curr_offset);
+            new_tvb = bssgp_ie_rest_tvb(tvb, curr_offset, offset, len);
             dissect_s1ap_Global_ENB_ID_PDU(new_tvb, pinfo, tree, NULL);
             break;
         default:
@@ -2365,15 +2376,12 @@ static uint16_t
 de_bssgp_mbms_session_dur(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t offset, unsigned len, char *add_string _U_, int string_len _U_)
 {
     tvbuff_t *new_tvb;
-    uint32_t curr_offset;
-
-    curr_offset = offset;
 
     /* AVP Code: 904 MBMS-Session-Duration Registered by packet-gtp.c */
     new_tvb =tvb_new_subset_length(tvb, offset, len);
     dissector_try_uint(diameter_3gpp_avp_dissector_table, 904, new_tvb, pinfo, tree);
 
-    return curr_offset-offset;
+    return len;
 }
 /*
  * 11.3.73  MBMS Service Area Identity List
@@ -2386,15 +2394,12 @@ static uint16_t
 de_bssgp_mbms_sai_list(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t offset, unsigned len, char *add_string _U_, int string_len _U_)
 {
     tvbuff_t *new_tvb;
-    uint32_t curr_offset;
-
-    curr_offset = offset;
 
     /* AVP Code: 903 MBMS-Service-Area Registered by packet-gtp.c */
     new_tvb =tvb_new_subset_length(tvb, offset, len);
     dissector_try_uint(diameter_3gpp_avp_dissector_table, 903, new_tvb, pinfo, tree);
 
-    return curr_offset-offset;
+    return len;
 }
 /*
  * 11.3.74  MBMS Response
@@ -2472,6 +2477,7 @@ de_bssgp_mbms_ra_list(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint3
 
     /* octet 3 Number of Routing Area Identifications Spare Spare Spare Spare */
     proto_tree_add_item_ret_uint8(tree, hf_bssgp_mbms_num_ra_ids, tvb, curr_offset, 1, ENC_BIG_ENDIAN, &num_ra_ids);
+    curr_offset++;
 
     /* octet 4 - 11 Routing Area Identification 1 (etc)*/
     for (i = 0; i < num_ra_ids; i++) {
@@ -2844,14 +2850,14 @@ de_bssgp_global_tfi(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_, uin
          * TFI field defined in sub-clause 12.15.
          * This field is encoded as a binary number. Range 0 to 31
          */
-        proto_tree_add_bits_item(tree, hf_bssgp_ul_tfi, tvb, bit_offset, 1, ENC_BIG_ENDIAN);
+        proto_tree_add_bits_item(tree, hf_bssgp_ul_tfi, tvb, bit_offset, 5, ENC_BIG_ENDIAN);
     }else{
         /* DOWNLINK_TFI (5 bit field)
          * This field identifies an uplink TBF. This field is coded the same as the
          * TFI field defined in sub-clause 12.15.
          * This field is encoded as a binary number. Range 0 to 31
          */
-        proto_tree_add_bits_item(tree, hf_bssgp_dl_tfi, tvb, bit_offset, 1, ENC_BIG_ENDIAN);
+        proto_tree_add_bits_item(tree, hf_bssgp_dl_tfi, tvb, bit_offset, 5, ENC_BIG_ENDIAN);
     }
     curr_offset++;
 
@@ -2907,7 +2913,7 @@ de_bssgp_inter_rat_ho_info(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, 
 
     curr_offset = offset;
 
-    new_tvb = tvb_new_subset_remaining(tvb, curr_offset);
+    new_tvb = bssgp_ie_rest_tvb(tvb, curr_offset, offset, len);
     /*
      * Inter RAT Handover Information coded as specified in 3GPP
      * Technical Specification 25.331
@@ -3043,7 +3049,7 @@ de_bssgp_velocity_data(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint
      * identical to that for Description of Velocity defined in 3GPP TS
      * 23.032.
      */
-    curr_offset = dissect_description_of_velocity(tvb, tree, pinfo, curr_offset, len, add_string, string_len);
+    curr_offset += dissect_description_of_velocity(tvb, tree, pinfo, curr_offset, len, add_string, string_len);
 
     return curr_offset-offset;
 }
@@ -3150,7 +3156,7 @@ de_bssgp_enb_id(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t of
     curr_offset = curr_offset+ de_emm_trac_area_id(tvb, tree, pinfo, curr_offset, 5, add_string, string_len);
 
     /* Octets 8-n contain the Global eNB ID (see 3GPP TS 36.413) of the eNodeB. */
-    new_tvb = tvb_new_subset_remaining(tvb, curr_offset);
+    new_tvb = bssgp_ie_rest_tvb(tvb, curr_offset, offset, len);
     dissect_s1ap_Global_ENB_ID_PDU(new_tvb, pinfo, tree, NULL);
 
     return len;
@@ -3166,7 +3172,7 @@ de_bssgp_e_utran_inter_rat_ho_info(tvbuff_t *tvb, proto_tree *tree, packet_info 
 
     curr_offset = offset;
 
-    new_tvb = tvb_new_subset_remaining(tvb, curr_offset);
+    new_tvb = bssgp_ie_rest_tvb(tvb, curr_offset, offset, len);
     /*
      * Formatted and coded according to the UE-EUTRA-Capability IE
      * defined in 3GPP Technical Specification 36.331. The most
@@ -4916,7 +4922,7 @@ bssgp_flush_ll(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t off
     /* BVCI (new) BVCI/11.3.6 O TLV 4 */
     ELEM_OPT_TELV(BSSGP_IEI_BVCI, BSSGP_PDU_TYPE, DE_BSSGP_BVCI , " - New");
     /* NSEI (new) NSEI/11.3.48 O (note) TLV 4 */
-    ELEM_OPT_TELV(0x3e, GSM_A_PDU_TYPE_RR, DE_BSSGP_NSEI , " - New");
+    ELEM_OPT_TELV(0x3e, BSSGP_PDU_TYPE, DE_BSSGP_NSEI , " - New");
 
     EXTRANEOUS_DATA_CHECK(curr_len, 0, pinfo, &ei_bssgp_extraneous_data);
 }
@@ -4947,7 +4953,7 @@ bssgp_flush_ll_ack(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t
     /* Number of octets affected Number of octets affected/11.3.41 M TLV 5 */
     ELEM_MAND_TELV(BSSGP_IEI_NUMBER_OF_OCTETS_AFFECTED, BSSGP_PDU_TYPE, DE_BSSGP_NO_OF_OCT_AFFECTED, NULL, ei_bssgp_missing_mandatory_element);
     /* NSEI (new) NSEI/11.3.48 C (note 2) TLV 4 */
-    ELEM_OPT_TELV(0x3e, GSM_A_PDU_TYPE_RR, DE_BSSGP_NSEI , " - New");
+    ELEM_OPT_TELV(0x3e, BSSGP_PDU_TYPE, DE_BSSGP_NSEI , " - New");
 
 
     EXTRANEOUS_DATA_CHECK(curr_len, 0, pinfo, &ei_bssgp_extraneous_data);
@@ -5316,7 +5322,7 @@ bssgp_sgsn_invoke_trace(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uin
     /* Mobile Id Mobile Id/11.3.20 O TLV 3-10 */
     ELEM_OPT_TELV(0x11,GSM_A_PDU_TYPE_COMMON, DE_MID, NULL);
     /* OMC Id OMC Id/11.3.23 O TLV 4-24 */
-    ELEM_OPT_TELV(0x14,GSM_A_PDU_TYPE_COMMON, DE_BSSGP_OMC_ID, NULL);
+    ELEM_OPT_TELV(0x14, BSSGP_PDU_TYPE, DE_BSSGP_OMC_ID, NULL);
     /* TransactionId TransactionId/11.3.39 O TLV 4 */
     ELEM_OPT_TELV(0x23, BSSGP_PDU_TYPE, DE_BSSGP_TRANSACTION_ID , NULL);
 
@@ -6872,7 +6878,7 @@ dissect_bssgp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U
     ti = proto_tree_add_item(tree, proto_bssgp, tvb, 0, -1, ENC_NA);
     bssgp_tree = proto_item_add_subtree(ti, ett_bssgp);
 
-    /* Messge type IE*/
+    /* Message type IE*/
     msg_fcn_p = NULL;
     ett_tree = -1;
     hf_idx = -1;

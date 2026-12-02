@@ -16,6 +16,7 @@
 
 #include <epan/packet.h>
 #include <epan/expert.h>
+#include <epan/proto_data.h>
 #include <epan/to_str.h>
 #include <epan/sminmpec.h>
 #include <epan/addr_resolv.h>
@@ -127,6 +128,10 @@ static int ett_mip_exts;
 static int ett_mip_pmipv4_ext;
 
 static expert_field ei_mip_data_not_dissected;
+static expert_field ei_mip_nattt_too_deep;
+
+/* How deeply NAT traversal tunnel data may be nested in itself. */
+#define MIP_MAX_NATT_NESTING 4
 
 static dissector_handle_t mip_handle;
 
@@ -554,7 +559,7 @@ dissect_mip_extensions( tvbuff_t *tvb, unsigned offset, proto_tree *tree, packet
       ext_len = tvb_get_ntohs(tvb, offset + 2);
       hdrLen = 4;
     }
-    else if(ext_type==CVSE_EXT){
+    else if(ext_type==CVSE_EXT || ext_type==OLD_CVSE_EXT){
       /*
        * CVSE also breaks since it added reserved field before
        * the length field
@@ -575,7 +580,8 @@ dissect_mip_extensions( tvbuff_t *tvb, unsigned offset, proto_tree *tree, packet
     offset++;
     if (ext_type != GEN_AUTH_EXT &&
         ext_type != PMIPv4_NON_SKIP_EXT &&
-        ext_type != CVSE_EXT) {
+        ext_type != CVSE_EXT &&
+        ext_type != OLD_CVSE_EXT) {
       /* Another nasty hack since GEN_AUTH_EXT and PMIPv4_NON_SKIP_EXT broke everything */
       proto_tree_add_uint(ext_tree, hf_mip_ext_len, tvb, offset, 1, ext_len);
       offset++;
@@ -962,8 +968,19 @@ dissect_mip( tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_
       offset += 4;
     }
     /* encapsulated payload */
-    next_tvb = tvb_new_subset_remaining(tvb, offset);
-    call_dissector(ip_handle, next_tvb, pinfo, mip_tree);
+    {
+      unsigned natt_depth = p_get_proto_depth(pinfo, proto_mip);
+      if (natt_depth >= MIP_MAX_NATT_NESTING) {
+        proto_tree_add_expert_remaining(mip_tree, pinfo, &ei_mip_nattt_too_deep, tvb, offset);
+      } else {
+        p_set_proto_depth(pinfo, proto_mip, natt_depth + 1);
+        increment_dissection_depth(pinfo);
+        next_tvb = tvb_new_subset_remaining(tvb, offset);
+        call_dissector(ip_handle, next_tvb, pinfo, mip_tree);
+        decrement_dissection_depth(pinfo);
+        p_set_proto_depth(pinfo, proto_mip, natt_depth);
+      }
+    }
     offset = tvb_reported_length(tvb);
     break;
   case MIP_REGISTRATION_REVOCATION:
@@ -1536,6 +1553,7 @@ void proto_register_mip(void)
 
   static ei_register_info ei[] = {
     { &ei_mip_data_not_dissected, { "mip.data_not_dissected", PI_UNDECODED, PI_WARN, "Data not dissected yet", EXPFILL }},
+    { &ei_mip_nattt_too_deep, { "mip.nattt_too_deep", PI_PROTOCOL, PI_WARN, "NAT traversal tunnel data nested too deeply", EXPFILL }},
   };
 
   expert_module_t* expert_mip;

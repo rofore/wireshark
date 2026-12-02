@@ -35,6 +35,7 @@
 #include <epan/packet.h>
 #include <epan/prefs.h>
 #include <epan/expert.h>
+#include <epan/exceptions.h>
 #include <epan/tfs.h>
 #include <epan/unit_strings.h>
 
@@ -327,6 +328,8 @@ static bool is_request_magic(uint8_t magic) {
 #define CLIENT_OPCODE_DCP_ABORT                   0x63
 #define CLIENT_OPCODE_DCP_SEQNO_ADVANCED          0x64
 #define CLIENT_OPCODE_DCP_OSO_SNAPSHOT            0x65
+#define CLIENT_OPCODE_DCP_CACHE_TRANSFER          0x66
+#define CLIENT_OPCODE_DCP_CACHE_TRANSFER_END      0x67
 
 #define CLIENT_OPCODE_GET_FUSION_STORAGE_SNAPSHOT 0x70
 #define CLIENT_OPCODE_RELEASE_FUSION_STORAGE_SNAPSHOT 0x71
@@ -549,6 +552,9 @@ static int hf_extras_system_event_id;
 static int hf_extras_system_event_version;
 static int hf_extras_pathlen;
 static int hf_extras_dcp_oso_snapshot_flags;
+static int hf_dcp_cache_transfer;
+static int hf_dcp_cache_transfer_keylen;
+static int hf_dcp_cache_transfer_cachehint;
 static int hf_server_extras_cccp_epoch;
 static int hf_server_extras_cccp_revno;
 static int hf_server_clustermap_value;
@@ -644,6 +650,8 @@ static int hf_range_scan_item_limit;
 static int hf_range_scan_time_limit;
 static int hf_range_scan_byte_limit;
 
+static int hf_file_fragment_data;
+
 static expert_field ei_warn_shall_not_have_value;
 static expert_field ei_warn_shall_not_have_extras;
 static expert_field ei_warn_shall_not_have_key;
@@ -679,6 +687,8 @@ static int ett_xattrs;
 static int ett_xattr_pair;
 static int ett_flex_frame_extras;
 static int ett_collection_key;
+static int ett_dcp_cache_transfer;
+static int ett_dcp_cache_transfer_item;
 
 static const value_string magic_vals[] = {
   { MAGIC_CLIENT_REQUEST, "Request" },
@@ -944,6 +954,8 @@ static const value_string client_opcode_vals[] = {
   { CLIENT_OPCODE_DCP_ABORT,                  "DCP Abort"                },
   { CLIENT_OPCODE_DCP_SEQNO_ADVANCED,         "DCP Seqno Advanced"       },
   { CLIENT_OPCODE_DCP_OSO_SNAPSHOT,           "DCP Out of Sequence Order Snapshot"},
+  { CLIENT_OPCODE_DCP_CACHE_TRANSFER,         "DCP Cache Transfer"       },
+  { CLIENT_OPCODE_DCP_CACHE_TRANSFER_END,     "DCP Cache Transfer End"   },
   { CLIENT_OPCODE_GET_FUSION_STORAGE_SNAPSHOT, "Get Fusion Storage Snapshot"},
   { CLIENT_OPCODE_RELEASE_FUSION_STORAGE_SNAPSHOT, "Release Fusion Storage Snapshot"},
   { CLIENT_OPCODE_MOUNT_FUSION_VB,            "Mount Fusion VBucket"     },
@@ -1241,6 +1253,16 @@ has_json_value(bool is_request, uint8_t opcode)
     switch (opcode) {
     case CLIENT_OPCODE_AUDIT_PUT:
     case CLIENT_OPCODE_RANGE_SCAN_CREATE:
+    case CLIENT_OPCODE_DOWNLOAD_SNAPSHOT:
+    case CLIENT_OPCODE_GET_FILE_FRAGMENT:
+    case CLIENT_OPCODE_GET_FUSION_STORAGE_SNAPSHOT:
+    case CLIENT_OPCODE_RELEASE_FUSION_STORAGE_SNAPSHOT:
+    case CLIENT_OPCODE_MOUNT_FUSION_VB:
+    case CLIENT_OPCODE_START_FUSION_UPLOADER:
+    case CLIENT_OPCODE_DELETE_FUSION_NAMESPACE:
+    case CLIENT_OPCODE_GET_FUSION_NAMESPACES:
+    case CLIENT_OPCODE_SET_ACTIVE_ENCRYPTION_KEYS:
+    case CLIENT_OPCODE_PRUNE_ENCRYPTION_KEYS:
       return true;
 
     default:
@@ -1252,11 +1274,34 @@ has_json_value(bool is_request, uint8_t opcode)
     case CLIENT_OPCODE_SUBDOC_GET:
     case CLIENT_OPCODE_COLLECTIONS_GET_MANIFEST:
     case CLIENT_OPCODE_COLLECTIONS_SET_MANIFEST:
+    case CLIENT_OPCODE_PREPARE_SNAPSHOT:
+    case CLIENT_OPCODE_GET_FUSION_STORAGE_SNAPSHOT:
+    case CLIENT_OPCODE_GET_FUSION_NAMESPACES:
       return true;
 
     default:
       return false;
     }
+  }
+}
+
+/* A 32-bit length from the packet must fit in what is left. As an int,
+ * 0xFFFFFFFF would mean "to the end" and move the offset back. */
+static void
+check_value_length(tvbuff_t *tvb, unsigned offset, uint32_t length)
+{
+  if (length > (uint32_t)tvb_reported_length_remaining(tvb, offset)) {
+    THROW(ReportedBoundsError);
+  }
+}
+
+/* Each multipath result is handed to the JSON dissector, which adds a
+ * layer; stop before the layer limit. */
+static void
+call_json_dissector(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
+{
+  if (wmem_list_count(pinfo->layers) + 16 < prefs.gui_max_tree_depth) {
+    call_dissector(json_handle, tvb, pinfo, tree);
   }
 }
 
@@ -1268,19 +1313,33 @@ static void dissect_dcp_xattrs(tvbuff_t *tvb, proto_tree *tree,
   proto_tree *xattr_tree, *pair_tree;
   proto_item *ti;
 
-  proto_tree_add_item_ret_uint(tree, hf_xattr_length, tvb, offset, 4, ENC_BIG_ENDIAN, &xattr_size);
+  ti = proto_tree_add_item_ret_uint(tree, hf_xattr_length, tvb, offset, 4, ENC_BIG_ENDIAN, &xattr_size);
+  if (value_len < 4 || xattr_size > value_len - 4) {
+    expert_add_info_format(pinfo, ti, &ei_illegal_value, "XATTR length is longer than the value");
+    return;
+  }
   value_len = value_len - (xattr_size + 4);
   offset += 4;
+  check_value_length(tvb, offset, xattr_size);
 
   ti = proto_tree_add_item(tree, hf_xattrs, tvb, offset, xattr_size, ENC_NA);
   xattr_tree = proto_item_add_subtree(ti, ett_xattrs);
 
   while (xattr_size > 0) {
 
+    if (xattr_size < 4) {
+      expert_add_info_format(pinfo, ti, &ei_illegal_value, "Truncated XATTR pair length");
+      return;
+    }
     ti = proto_tree_add_item_ret_uint(xattr_tree, hf_xattr_pair_length, tvb, offset, 4, ENC_BIG_ENDIAN, &pair_len);
     pair_tree = proto_item_add_subtree(ti, ett_xattr_pair);
     offset += 4;
     xattr_size -= 4;
+
+    if (pair_len > xattr_size) {
+      expert_add_info_format(pinfo, ti, &ei_illegal_value, "XATTR pair is longer than the XATTR section");
+      return;
+    }
 
     if (!tvb_find_uint8_length(tvb, offset, pair_len, 0x00, &mark)) {
       expert_add_info_format(pinfo, ti, &ei_separator_not_found, "Null byte not found");
@@ -1430,6 +1489,8 @@ dissect_client_extras(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
   case CLIENT_OPCODE_GETQ:
   case CLIENT_OPCODE_GETK:
   case CLIENT_OPCODE_GETKQ:
+  case CLIENT_OPCODE_GET_EX:
+  case CLIENT_OPCODE_GET_EX_REPLICA:
     if (extlen) {
       if (request) {
         /* Request shall not have extras */
@@ -2112,6 +2173,47 @@ dissect_client_extras(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
       offset += 16;
     }
     break;
+
+  /* Snapshot management commands never carry extras (request or response) -
+   * any structured data lives in the JSON value instead. */
+  case CLIENT_OPCODE_PREPARE_SNAPSHOT:
+  case CLIENT_OPCODE_RELEASE_SNAPSHOT:
+  case CLIENT_OPCODE_DOWNLOAD_SNAPSHOT:
+  case CLIENT_OPCODE_GET_FILE_FRAGMENT:
+    if (extlen) {
+      illegal = true;
+    }
+    break;
+
+  /* Fusion commands never carry extras (request or response) - any
+   * structured data lives in the JSON value instead. */
+  case CLIENT_OPCODE_GET_FUSION_STORAGE_SNAPSHOT:
+  case CLIENT_OPCODE_RELEASE_FUSION_STORAGE_SNAPSHOT:
+  case CLIENT_OPCODE_MOUNT_FUSION_VB:
+  case CLIENT_OPCODE_UNMOUNT_FUSION_VB:
+  case CLIENT_OPCODE_SYNC_FUSION_LOGSTORE:
+  case CLIENT_OPCODE_START_FUSION_UPLOADER:
+  case CLIENT_OPCODE_STOP_FUSION_UPLOADER:
+  case CLIENT_OPCODE_DELETE_FUSION_NAMESPACE:
+  case CLIENT_OPCODE_GET_FUSION_NAMESPACES:
+    if (extlen) {
+      illegal = true;
+    }
+    break;
+
+  /* Encryption-key management commands never carry extras (request or
+   * response) - any structured data lives in the JSON value instead. */
+  case CLIENT_OPCODE_SET_ACTIVE_ENCRYPTION_KEYS:
+  case CLIENT_OPCODE_PRUNE_ENCRYPTION_KEYS:
+  /* DCP Cache Transfer commands never carry extras - request.extlen must be
+   * 0 (currently reserved as a possible future version indicator). */
+  case CLIENT_OPCODE_DCP_CACHE_TRANSFER:
+  case CLIENT_OPCODE_DCP_CACHE_TRANSFER_END:
+    if (extlen) {
+      illegal = true;
+    }
+    break;
+
   default:
     if (extlen) {
       /* Decode as unknown extras */
@@ -2162,7 +2264,7 @@ dissect_unsigned_leb128(tvbuff_t *tvb, int start, int end, uint32_t* value) {
             /* Ensure we are using a valid shift */
             if (shift > 32)
                 return -1;
-            *value |= (byte & 0x7f) << shift;
+            *value |= (uint32_t)(byte & 0x7f) << shift;
             if ((byte & 0x80) == 0) {
                 break;
             }
@@ -2171,6 +2273,96 @@ dissect_unsigned_leb128(tvbuff_t *tvb, int start, int end, uint32_t* value) {
         return (byte_idx == end) ? -1 : byte_idx + 1;
     }
     return start + 1;
+}
+
+/*
+  DCP Cache Transfer (opcode 0x66) value is a concatenation of one or more
+  fixed 40-byte DcpCacheTransferPayload headers, each followed by a
+  collection-encoded key and an optional value:
+
+    [DcpCacheTransferPayload][key bytes][value bytes] ... repeats ...
+
+  See docs/dcp/documentation/commands/cache-transfer.md for the full layout.
+*/
+static void
+dissect_dcp_cache_transfer_value(tvbuff_t *tvb, packet_info *pinfo,
+                                 proto_tree *tree, unsigned offset,
+                                 uint32_t value_len)
+{
+  static const unsigned payload_size = 40;
+  unsigned end = offset + value_len;
+  int item_idx = 0;
+
+  while (offset + payload_size <= end) {
+    proto_item *ti, *key_ti;
+    proto_tree *item_tree, *cid_tree;
+    unsigned start_offset = offset;
+    uint32_t item_value_len;
+    uint32_t key_len;
+
+    ti = proto_tree_add_subtree_format(tree, tvb, offset, -1,
+                                       ett_dcp_cache_transfer_item,
+                                       &item_tree, "Item [ %u ]", item_idx);
+
+    proto_tree_add_item(item_tree, hf_cas, tvb, offset, 8, ENC_BIG_ENDIAN);
+    offset += 8;
+    proto_tree_add_item(item_tree, hf_extras_by_seqno, tvb, offset, 8, ENC_BIG_ENDIAN);
+    offset += 8;
+    proto_tree_add_item(item_tree, hf_extras_rev_seqno, tvb, offset, 8, ENC_BIG_ENDIAN);
+    offset += 8;
+    proto_tree_add_item_ret_uint(item_tree, hf_value_length, tvb, offset, 4,
+                                 ENC_BIG_ENDIAN, &item_value_len);
+    offset += 4;
+    check_value_length(tvb, offset, item_value_len);
+    /* flags is stored/forwarded as opaque bytes - same as DCP mutation */
+    proto_tree_add_item(item_tree, hf_extras_flags, tvb, offset, 4, ENC_BIG_ENDIAN);
+    offset += 4;
+    proto_tree_add_item(item_tree, hf_extras_expiration, tvb, offset, 4, ENC_BIG_ENDIAN);
+    offset += 4;
+    proto_tree_add_item_ret_uint(item_tree, hf_dcp_cache_transfer_keylen, tvb,
+                                 offset, 2, ENC_BIG_ENDIAN, &key_len);
+    offset += 2;
+    proto_tree_add_bitmask(item_tree, tvb, offset, hf_datatype, ett_datatype,
+                           datatype_vals, ENC_BIG_ENDIAN);
+    offset += 1;
+    proto_tree_add_item(item_tree, hf_dcp_cache_transfer_cachehint, tvb,
+                        offset, 1, ENC_BIG_ENDIAN);
+    offset += 1;
+
+    if (key_len) {
+      uint32_t cid = 0;
+      int ok = dissect_unsigned_leb128(tvb, offset, offset + key_len, &cid);
+
+      key_ti = proto_tree_add_item(item_tree, hf_key, tvb, offset, key_len, ENC_UTF_8);
+      cid_tree = proto_item_add_subtree(key_ti, ett_collection_key);
+
+      if (ok == -1) {
+        proto_tree_add_string_format(cid_tree, hf_collection_key_logical, tvb,
+                                     offset, key_len, NULL,
+                                     "Collection ID didn't decode, maybe no CID.");
+      } else {
+        proto_tree_add_uint(cid_tree, hf_collection_key_id, tvb, offset,
+                            (ok - offset), cid);
+        proto_tree_add_item(cid_tree, hf_collection_key_logical, tvb, ok,
+                            key_len - (ok - offset), ENC_UTF_8);
+      }
+      offset += key_len;
+    }
+
+    if (item_value_len) {
+      proto_tree_add_item(item_tree, hf_value, tvb, offset, item_value_len, ENC_ASCII);
+      offset += item_value_len;
+    }
+
+    proto_item_set_len(ti, offset - start_offset);
+    item_idx++;
+  }
+
+  if (offset != end) {
+    expert_add_info_format(pinfo, tree, &ei_warn_illegal_value_length,
+                           "DCP Cache Transfer: %u trailing byte(s) did not "
+                           "form a complete item", end - offset);
+  }
 }
 
 static void dissect_server_key(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned offset, int keylen, uint8_t opcode, bool request) {
@@ -2252,6 +2444,10 @@ dissect_client_key(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
       case CLIENT_OPCODE_DELETE_BUCKET:
       case CLIENT_OPCODE_SELECT_BUCKET:
       case CLIENT_OPCODE_IFCONFIG:
+      case CLIENT_OPCODE_RELEASE_SNAPSHOT:
+      case CLIENT_OPCODE_GET_FILE_FRAGMENT:
+      case CLIENT_OPCODE_SET_ACTIVE_ENCRYPTION_KEYS:
+      case CLIENT_OPCODE_PRUNE_ENCRYPTION_KEYS:
         collection_encoded_key = false;
         break;
       default:
@@ -2286,10 +2482,8 @@ dissect_client_key(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
       }
     }
     offset += keylen;
-  }
 
-  /* inSanity check */
-  if (keylen) {
+    /* inSanity check */
     switch (opcode) {
     case CLIENT_OPCODE_QUIT:
     case CLIENT_OPCODE_QUITQ:
@@ -2333,6 +2527,35 @@ dissect_client_key(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
         illegal = true;
       }
       break;
+
+    case CLIENT_OPCODE_PREPARE_SNAPSHOT:
+    case CLIENT_OPCODE_DOWNLOAD_SNAPSHOT:
+      /* Request and Response must not have key - the vbucket (if any) comes
+       * from the header vbucket field or the JSON value instead */
+      illegal = true;
+      break;
+
+    case CLIENT_OPCODE_GET_FUSION_STORAGE_SNAPSHOT:
+    case CLIENT_OPCODE_RELEASE_FUSION_STORAGE_SNAPSHOT:
+    case CLIENT_OPCODE_MOUNT_FUSION_VB:
+    case CLIENT_OPCODE_UNMOUNT_FUSION_VB:
+    case CLIENT_OPCODE_SYNC_FUSION_LOGSTORE:
+    case CLIENT_OPCODE_START_FUSION_UPLOADER:
+    case CLIENT_OPCODE_STOP_FUSION_UPLOADER:
+    case CLIENT_OPCODE_DELETE_FUSION_NAMESPACE:
+    case CLIENT_OPCODE_GET_FUSION_NAMESPACES:
+      /* Request and Response must not have key - the vbucket (if any) comes
+       * from the header vbucket field or the JSON value instead */
+      illegal = true;
+      break;
+
+    case CLIENT_OPCODE_DCP_CACHE_TRANSFER:
+    case CLIENT_OPCODE_DCP_CACHE_TRANSFER_END:
+      /* Request and Response must not have key - the vbucket comes from the
+       * header vbucket field; per-item keys (Cache Transfer only) are
+       * embedded in the value instead */
+      illegal = true;
+      break;
     }
   } else {
     switch (opcode) {
@@ -2340,6 +2563,9 @@ dissect_client_key(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     case CLIENT_OPCODE_GETQ:
     case CLIENT_OPCODE_GETK:
     case CLIENT_OPCODE_GETKQ:
+    case CLIENT_OPCODE_GET_EX:
+    case CLIENT_OPCODE_GET_EX_REPLICA:
+    case CLIENT_OPCODE_GET_FILE_FRAGMENT:
     case CLIENT_OPCODE_SET:
     case CLIENT_OPCODE_ADD:
     case CLIENT_OPCODE_REPLACE:
@@ -2357,6 +2583,8 @@ dissect_client_key(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     case CLIENT_OPCODE_DCP_DELETION:
     case CLIENT_OPCODE_DCP_EXPIRATION:
     case CLIENT_OPCODE_DCP_SYSTEM_EVENT:
+    case CLIENT_OPCODE_SET_ACTIVE_ENCRYPTION_KEYS:
+    case CLIENT_OPCODE_PRUNE_ENCRYPTION_KEYS:
       /* Request must have key */
       if (request) {
         missing = true;
@@ -2401,12 +2629,13 @@ dissect_multipath_lookup_response(tvbuff_t *tvb, packet_info *pinfo,
     proto_tree_add_item_ret_uint(multipath_tree, hf_value_length, tvb, offset,
                                  4, ENC_BIG_ENDIAN, &result_len);
     offset += 4;
+    check_value_length(tvb, offset, result_len);
 
     proto_tree_add_item(multipath_tree, hf_value, tvb, offset, result_len,
                         ENC_ASCII);
     if (result_len > 0) {
         json_tvb = tvb_new_subset_length(tvb, offset, result_len);
-        call_dissector(json_handle, json_tvb, pinfo, multipath_tree);
+        call_json_dissector(json_tvb, pinfo, multipath_tree);
     }
     offset += result_len;
 
@@ -2451,12 +2680,13 @@ dissect_multipath_mutation_response(tvbuff_t *tvb, packet_info *pinfo,
       proto_tree_add_item_ret_uint(multipath_tree, hf_value_length, tvb,
                                    offset, 4, ENC_BIG_ENDIAN, &result_len);
       offset += 4;
+      check_value_length(tvb, offset, result_len);
 
       proto_tree_add_item(multipath_tree, hf_value, tvb, offset, result_len,
                           ENC_ASCII);
       if (result_len > 0) {
         json_tvb = tvb_new_subset_length(tvb, offset, result_len);
-        call_dissector(json_handle, json_tvb, pinfo, multipath_tree);
+        call_json_dissector(json_tvb, pinfo, multipath_tree);
       }
       offset += result_len;
     }
@@ -2509,6 +2739,7 @@ dissect_multipath_value(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
                                      tvb, offset, 4, ENC_BIG_ENDIAN,
                                      &spec_value_len);
         offset += 4;
+        check_value_length(tvb, offset, spec_value_len);
       }
 
       if (path_len) {
@@ -2555,8 +2786,7 @@ dissect_value(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
         uint16_t kl; /* keylength */
         proto_tree_add_item(observe_tree, hf_observe_vbucket, tvb, oo, 2, ENC_BIG_ENDIAN);
         oo += 2;
-        kl = tvb_get_ntohs(tvb, oo);
-        proto_tree_add_item(observe_tree, hf_observe_keylength, tvb, oo, 2, ENC_BIG_ENDIAN);
+        proto_tree_add_item_ret_uint16(observe_tree, hf_observe_keylength, tvb, oo, 2, ENC_BIG_ENDIAN, &kl);
         oo += 2;
         proto_tree_add_item(observe_tree, hf_observe_key, tvb, oo, kl, ENC_ASCII);
         oo += kl;
@@ -2684,10 +2914,9 @@ dissect_value(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
       proto_tree_add_item(tree, hf_range_scan_uuid, tvb, offset, 16, ENC_BIG_ENDIAN);
     } else if (path_len != 0) {
         ti = proto_tree_add_item(tree, hf_path, tvb, offset, path_len, ENC_ASCII);
-        value_len -= path_len;
-        if (value_len > 0) {
+        if (value_len > path_len) {
             ti = proto_tree_add_item(tree, hf_value, tvb, offset + path_len,
-                                     value_len, ENC_ASCII);
+                                     value_len - path_len, ENC_ASCII);
         }
     } else if (request && opcode == CLIENT_OPCODE_CREATE_BUCKET) {
       unsigned sep, equals_pos, sep_pos, config_len;
@@ -2702,7 +2931,7 @@ dissect_value(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
       } else {
         proto_tree_add_item(tree, hf_bucket_type, tvb, offset, sep - offset, ENC_ASCII);
         config_len = value_len - (sep - offset) - 1; //Don't include NULL byte in length
-        if(config_len <= 0) {
+        if (config_len == 0) {
           expert_add_info_format(pinfo, ti, &ei_separator_not_found, "Separator not found in expected location");
         } else {
           offset = sep + 1;// Ignore NULL byte
@@ -2722,7 +2951,7 @@ dissect_value(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
           key_tree = proto_item_add_subtree(ti, ett_config_key);
           config_len -= (equals_pos - offset + 1);
           offset = equals_pos + 1;
-          if (config_len <= 0) {
+          if (config_len == 0) {
             expert_add_info_format(pinfo, ti, &ei_illegal_value, "Corresponding value missing");
             break;//Break out of while loop
           }
@@ -2742,7 +2971,8 @@ dissect_value(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
       opcode == CLIENT_OPCODE_DCP_EXPIRATION || opcode == CLIENT_OPCODE_DCP_PREPARE ||
       opcode == CLIENT_OPCODE_DEL_WITH_META || opcode == CLIENT_OPCODE_ADD_WITH_META ||
       opcode == CLIENT_OPCODE_SETQ_WITH_META || opcode == CLIENT_OPCODE_DELQ_WITH_META ||
-      opcode == CLIENT_OPCODE_ADDQ_WITH_META )) {
+      opcode == CLIENT_OPCODE_ADDQ_WITH_META || opcode == CLIENT_OPCODE_GET_EX ||
+      opcode == CLIENT_OPCODE_GET_EX_REPLICA )) {
 
       dissect_dcp_xattrs(tvb, tree, value_len, offset, pinfo);
     } else if (request && opcode == CLIENT_OPCODE_GET_ERROR_MAP) {
@@ -2785,11 +3015,21 @@ dissect_value(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
                 proto_tree_add_item(tree, hf_extras_timestamp, tvb, offset, 8, ENC_BIG_ENDIAN);
             }
         }
+    } else if (!request && opcode == CLIENT_OPCODE_GET_FILE_FRAGMENT) {
+      /* Successful response value is a raw chunk of the requested file (not
+       * text), optionally with a 4 byte CRC32C checksum interleaved after
+       * every checksum_length bytes requested by the client. */
+      ti = proto_tree_add_item(tree, hf_file_fragment_data, tvb, offset, value_len, ENC_NA);
+    } else if (request && opcode == CLIENT_OPCODE_DCP_CACHE_TRANSFER) {
+      proto_tree *cache_transfer_tree;
+      ti = proto_tree_add_item(tree, hf_dcp_cache_transfer, tvb, offset, value_len, ENC_NA);
+      cache_transfer_tree = proto_item_add_subtree(ti, ett_dcp_cache_transfer);
+      dissect_dcp_cache_transfer_value(tvb, pinfo, cache_transfer_tree, offset, value_len);
     } else {
       ti = proto_tree_add_item(tree, hf_value, tvb, offset, value_len, ENC_ASCII);
 #ifdef HAVE_SNAPPY
       if (datatype & DT_SNAPPY) {
-        tvbuff_t* decompressed_tvb = tvb_child_uncompress_snappy(tvb, tvb, offset, tvb_captured_length_remaining(tvb, offset));
+        tvbuff_t* decompressed_tvb = tvb_child_uncompress_snappy(tvb, tvb, offset, value_len);
         if (decompressed_tvb != NULL) {
             add_new_data_source(pinfo, decompressed_tvb, "Decompressed Data");
             if (datatype & DT_JSON) {
@@ -2810,6 +3050,10 @@ dissect_value(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     case CLIENT_OPCODE_GETQ:
     case CLIENT_OPCODE_GETK:
     case CLIENT_OPCODE_GETKQ:
+    case CLIENT_OPCODE_GET_EX:
+    case CLIENT_OPCODE_GET_EX_REPLICA:
+    case CLIENT_OPCODE_PREPARE_SNAPSHOT:
+    case CLIENT_OPCODE_RELEASE_SNAPSHOT:
     case CLIENT_OPCODE_INCREMENT:
     case CLIENT_OPCODE_DECREMENT:
     case CLIENT_OPCODE_VERSION:
@@ -2836,6 +3080,10 @@ dissect_value(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     case CLIENT_OPCODE_DELETEQ:
     case CLIENT_OPCODE_QUITQ:
     case CLIENT_OPCODE_FLUSHQ:
+    case CLIENT_OPCODE_UNMOUNT_FUSION_VB:
+    case CLIENT_OPCODE_SYNC_FUSION_LOGSTORE:
+    case CLIENT_OPCODE_STOP_FUSION_UPLOADER:
+    case CLIENT_OPCODE_DCP_CACHE_TRANSFER_END:
       /* Request and Response must not have value */
       illegal = true;
       break;
@@ -2860,6 +3108,33 @@ dissect_value(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     case CLIENT_OPCODE_DCP_FAILOVER_LOG_REQUEST:
       /* Successful response must have value */
       if (!request) {
+        missing = true;
+      }
+      break;
+    case CLIENT_OPCODE_DOWNLOAD_SNAPSHOT:
+    case CLIENT_OPCODE_GET_FILE_FRAGMENT:
+      /* Request must have value (JSON metadata) */
+      if (request) {
+        missing = true;
+      }
+      break;
+    case CLIENT_OPCODE_GET_FUSION_STORAGE_SNAPSHOT:
+    case CLIENT_OPCODE_RELEASE_FUSION_STORAGE_SNAPSHOT:
+    case CLIENT_OPCODE_MOUNT_FUSION_VB:
+    case CLIENT_OPCODE_START_FUSION_UPLOADER:
+    case CLIENT_OPCODE_DELETE_FUSION_NAMESPACE:
+    case CLIENT_OPCODE_GET_FUSION_NAMESPACES:
+      /* Request must have value (JSON arguments) */
+      if (request) {
+        missing = true;
+      }
+      break;
+    case CLIENT_OPCODE_SET_ACTIVE_ENCRYPTION_KEYS:
+    case CLIENT_OPCODE_PRUNE_ENCRYPTION_KEYS:
+      /* Request must have value (JSON arguments) */
+    case CLIENT_OPCODE_DCP_CACHE_TRANSFER:
+      /* Request must have value (one or more serialized cache items) */
+      if (request) {
         missing = true;
       }
       break;
@@ -3097,23 +3372,57 @@ static void dissect_flexible_framing_extras(tvbuff_t* tvb,
     }
 
     /* extract the nibbles into u16, if the id/len nibbles are escapes, their
-       true values come from following bytes and can be larger than u8 */
+       true values come from following bytes and can be larger than u8.
+       The escape byte for the id comes first, then the one for the len. */
     uint16_t id = tag_byte >> 4;
     uint16_t len = tag_byte & 0x0F;
+    int cur_info_id = info_id;
+    int cur_info_len_id = info_len_id;
 
-    int id_size = 1;
-    /* Calculate the id/len and add to the tree */
+    unsigned id_size = 1;
+    unsigned len_size = 1;
+    unsigned header_size = 1;
     if (id == FLEX_ESCAPE) {
-      id = id + tvb_get_uint8(tvb, offset + 1);
-      id_size++;
-      info_id = info_id_esc;
+      header_size++;
+    }
+    if (len == FLEX_ESCAPE) {
+      header_size++;
+    }
+    if (header_size > bytes_remaining) {
+      proto_tree_add_expert_format(tree,
+                                   pinfo,
+                                   &ei_warn_unknown_flex_unsupported,
+                                   tvb,
+                                   offset,
+                                   bytes_remaining,
+                                   "Flexible frame header is longer than the remaining extras");
+      return;
     }
 
-    int len_size = 1;
+    unsigned esc_offset = offset + 1;
+    /* Calculate the id/len and add to the tree */
+    if (id == FLEX_ESCAPE) {
+      id = id + tvb_get_uint8(tvb, esc_offset);
+      esc_offset++;
+      id_size++;
+      cur_info_id = info_id_esc;
+    }
+
     if (len == FLEX_ESCAPE) {
-      len = len + tvb_get_uint8(tvb, offset + 1);
+      len = len + tvb_get_uint8(tvb, esc_offset);
       len_size++;
-      info_len_id = hf_flex_frame_len_esc;
+      cur_info_len_id = hf_flex_frame_len_esc;
+    }
+
+    if ((unsigned)len + header_size > bytes_remaining) {
+      proto_tree_add_expert_format(tree,
+                                   pinfo,
+                                   &ei_warn_unknown_flex_unsupported,
+                                   tvb,
+                                   offset,
+                                   bytes_remaining,
+                                   "Flexible frame is longer than the remaining extras");
+      return;
     }
 
     /* add a new sub-tree for this FrameInfo */
@@ -3121,7 +3430,7 @@ static void dissect_flexible_framing_extras(tvbuff_t* tvb,
                                                          hf_flex_extras_n,
                                                          tvb,
                                                          offset,
-                                                         1 + len,
+                                                         header_size + len,
                                                          NULL,
                                                          "Flexible Frame %d",
                                                          frame_index);
@@ -3129,14 +3438,13 @@ static void dissect_flexible_framing_extras(tvbuff_t* tvb,
     proto_tree* frame_tree = proto_item_add_subtree(flex_item,
                                                     ett_flex_frame_extras);
 
-    /* Now add the info under the sub-tree */
-    proto_tree_add_uint(frame_tree, info_id, tvb, offset, id_size, id);
-    proto_tree_add_uint(frame_tree, info_len_id, tvb, offset, len_size, len);
+    /* Now add the info under the sub-tree: the tag byte holds both nibbles,
+       each escape byte follows it */
+    proto_tree_add_uint(frame_tree, cur_info_id, tvb, offset, id_size, id);
+    proto_tree_add_uint(frame_tree, cur_info_len_id, tvb, offset, len_size, len);
 
-    /* this is broken if both len and id are escaped, but we've returned earlier
-       for that case (with a warning) */
-    offset = offset + 1 + (len_size - 1) + (id_size - 1);
-    bytes_remaining = bytes_remaining - 1 - (len_size - 1) - (id_size - 1);
+    offset += header_size;
+    bytes_remaining -= header_size;
 
     /* lookup a dissector function by id */
     int id_index = 0, found = 0;
@@ -3333,6 +3641,13 @@ static bool opcode_use_vbucket(uint8_t magic _U_, uint8_t opcode) {
     case CLIENT_OPCODE_CREATE_BUCKET:
     case CLIENT_OPCODE_DELETE_BUCKET:
     case CLIENT_OPCODE_SELECT_BUCKET:
+    case CLIENT_OPCODE_GET_FILE_FRAGMENT:
+    case CLIENT_OPCODE_GET_FUSION_STORAGE_SNAPSHOT:
+    case CLIENT_OPCODE_RELEASE_FUSION_STORAGE_SNAPSHOT:
+    case CLIENT_OPCODE_DELETE_FUSION_NAMESPACE:
+    case CLIENT_OPCODE_GET_FUSION_NAMESPACES:
+    case CLIENT_OPCODE_SET_ACTIVE_ENCRYPTION_KEYS:
+    case CLIENT_OPCODE_PRUNE_ENCRYPTION_KEYS:
       return false;
 
     default:
@@ -3680,9 +3995,9 @@ static void dissect_frame_value(tvbuff_t *tvb,
                                 uint8_t magic,
                                 uint8_t opcode,
                                 uint16_t subdoc_path_len) {
-  if (size > INT32_MAX) {
-    // The packet size isn't supported
-  }
+  /* The size is the body length minus the other sections, which can
+   * wrap when they claim more than the body. */
+  check_value_length(tvb, offset, size);
 
   switch (magic) {
     case MAGIC_CLIENT_REQUEST:
@@ -3994,7 +4309,13 @@ proto_register_couchbase(void)
     { &hf_range_scan_uuid, { "Range Scan UUID", "couchbase.range_scan.uuid", FT_GUID, BASE_NONE, NULL, 0x0, NULL, HFILL } },
     { &hf_range_scan_item_limit, { "Range Scan item limit", "couchbase.range_scan.item_limit", FT_UINT32, BASE_DEC, NULL, 0x0, NULL, HFILL } },
     { &hf_range_scan_time_limit, { "Range Scan time limit", "couchbase.range_scan.time_limit", FT_UINT32, BASE_DEC, NULL, 0x0, NULL, HFILL } },
-    { &hf_range_scan_byte_limit, { "Range Scan byte limit", "couchbase.range_scan.byte_limit", FT_UINT32, BASE_DEC, NULL, 0x0, NULL, HFILL } }
+    { &hf_range_scan_byte_limit, { "Range Scan byte limit", "couchbase.range_scan.byte_limit", FT_UINT32, BASE_DEC, NULL, 0x0, NULL, HFILL } },
+
+    { &hf_file_fragment_data, { "File Fragment Data", "couchbase.file_fragment.data", FT_BYTES, BASE_NONE, NULL, 0x0, "Raw bytes of the requested file fragment (may contain interleaved CRC32C checksums when checksumming was requested)", HFILL } },
+
+    { &hf_dcp_cache_transfer, { "DCP Cache Transfer Items", "couchbase.dcp.cache_transfer", FT_NONE, BASE_NONE, NULL, 0x0, NULL, HFILL } },
+    { &hf_dcp_cache_transfer_keylen, { "Key Length", "couchbase.dcp.cache_transfer.keylen", FT_UINT16, BASE_DEC, NULL, 0x0, NULL, HFILL } },
+    { &hf_dcp_cache_transfer_cachehint, { "Cache Hint", "couchbase.dcp.cache_transfer.cachehint", FT_UINT8, BASE_HEX, NULL, 0x0, "Opaque eviction hint (frequency-counter / MFU / NRU) to preserve across the transfer", HFILL } }
   };
 
   static ei_register_info ei[] = {
@@ -4033,7 +4354,9 @@ proto_register_couchbase(void)
     &ett_datatype,
     &ett_xattrs,
     &ett_xattr_pair,
-    &ett_collection_key
+    &ett_collection_key,
+    &ett_dcp_cache_transfer,
+    &ett_dcp_cache_transfer_item
   };
 
   module_t *couchbase_module;

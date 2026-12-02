@@ -32,6 +32,14 @@ public:
     ColoringRulesDelegate(QObject *parent = 0);
 
     /**
+     * @brief Returns the size of an item, not making rows with the lock of an inherited entry taller.
+     * @param option The style option for the item.
+     * @param index The model index of the item.
+     * @return The size of the item.
+     */
+    QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override;
+
+    /**
      * @brief Creates an editor widget for editing a coloring rule.
      * @param parent The parent widget.
      * @param option The style options for the item.
@@ -39,7 +47,7 @@ public:
      * @return A pointer to the created editor widget.
      */
     QWidget *createEditor(QWidget *parent, const QStyleOptionViewItem &option,
-                          const QModelIndex &index) const;
+                          const QModelIndex &index) const override;
 
     /**
      * @brief Paints the coloring rule item.
@@ -48,14 +56,14 @@ public:
      * @param index The model index of the item to paint.
      */
     void paint(QPainter *painter, const QStyleOptionViewItem &option,
-               const QModelIndex &index) const;
+               const QModelIndex &index) const override;
 
     /**
      * @brief Sets the data for the editor from the model.
      * @param editor The editor widget.
      * @param index The model index containing the data.
      */
-    void setEditorData(QWidget *editor, const QModelIndex &index) const;
+    void setEditorData(QWidget *editor, const QModelIndex &index) const override;
 
     /**
      * @brief Sets the data in the model from the editor.
@@ -64,7 +72,7 @@ public:
      * @param index The model index to update.
      */
     void setModelData(QWidget *editor, QAbstractItemModel *model,
-                      const QModelIndex &index) const;
+                      const QModelIndex &index) const override;
 
     /**
      * @brief Updates the geometry of the editor.
@@ -73,7 +81,7 @@ public:
      * @param index The model index being edited.
      */
     void updateEditorGeometry(QWidget *editor,
-            const QStyleOptionViewItem &option, const QModelIndex &index) const;
+            const QStyleOptionViewItem &option, const QModelIndex &index) const override;
 
 signals:
     /**

@@ -30,10 +30,10 @@
 
 #include <ui/qt/utils/color_utils.h>
 #include <ui/qt/utils/theme_manager.h>
+#include <ui/qt/utils/plot_theme.h>
 #include <ui/qt/widgets/qcustomplot.h>
 #include <ui/qt/utils/qt_ui_utils.h>
 #include "rtp_audio_stream.h"
-#include <ui/qt/utils/tango_colors.h>
 #include <widgets/rtp_audio_graph.h>
 #include "main_application.h"
 #include "ui/qt/widgets/wireshark_file_dialog.h"
@@ -55,9 +55,8 @@
 #endif // QT_MULTIMEDIA_LIB
 
 #include <QPushButton>
-#include <QToolButton>
 
-#include <ui/qt/utils/stock_icon.h>
+#include <ui/qt/utils/themes/themed_icon.h>
 #include "main_application.h"
 
 // To do:
@@ -109,7 +108,7 @@ public:
     {
     }
 
-    bool operator< (const QTreeWidgetItem &other) const
+    bool operator< (const QTreeWidgetItem &other) const override
     {
         // Handle numeric sorting
         switch (treeWidget()->sortColumn()) {
@@ -222,7 +221,6 @@ RtpPlayerDialog::RtpPlayerDialog(QWidget &parent, CaptureFile &cf, bool capture_
     cur_play_pos_->setVisible(false);
 
     start_marker_pos_ = new QCPItemStraightLine(ui->audioPlot);
-    start_marker_pos_->setPen(QPen(Qt::green,4));
     setStartPlayMarker(0);
     drawStartPlayMarker();
     start_marker_pos_->setVisible(true);
@@ -232,19 +230,22 @@ RtpPlayerDialog::RtpPlayerDialog(QWidget &parent, CaptureFile &cf, bool capture_
 
     datetime_ticker_->setDateTimeFormat("yyyy-MM-dd\nhh:mm:ss.zzz");
 
+    PlotTheme::track(ui->audioPlot, [this]() {
+        start_marker_pos_->setPen(QPen(ThemeManager::instance()->color(ThemeManager::AccentSuccess), 4));
+    });
     ui->audioPlot->xAxis->setNumberFormat("gb");
     ui->audioPlot->xAxis->setNumberPrecision(3);
     ui->audioPlot->xAxis->setTicker(datetime_ticker_);
     ui->audioPlot->yAxis->setVisible(false);
 
-    ui->playButton->setIcon(StockIcon("media-playback-start"));
+    ui->playButton->setIcon(ThemedIcon("media-playback-start"));
     ui->playButton->setEnabled(false);
-    ui->pauseButton->setIcon(StockIcon("media-playback-pause"));
+    ui->pauseButton->setIcon(ThemedIcon("media-playback-pause"));
     ui->pauseButton->setCheckable(true);
     ui->pauseButton->setVisible(false);
-    ui->stopButton->setIcon(StockIcon("media-playback-stop"));
+    ui->stopButton->setIcon(ThemedIcon("media-playback-stop"));
     ui->stopButton->setEnabled(false);
-    ui->skipSilenceButton->setIcon(StockIcon("media-seek-forward"));
+    ui->skipSilenceButton->setIcon(ThemedIcon("media-seek-forward"));
     ui->skipSilenceButton->setCheckable(true);
     ui->skipSilenceButton->setEnabled(false);
 
@@ -253,15 +254,8 @@ RtpPlayerDialog::RtpPlayerDialog(QWidget &parent, CaptureFile &cf, bool capture_
     read_btn_->setEnabled(false);
     connect(read_btn_, &QPushButton::pressed, this, &RtpPlayerDialog::on_actionReadCapture_triggered);
 
-    inaudible_btn_ = new QToolButton();
-    ui->buttonBox->addButton(inaudible_btn_, QDialogButtonBox::ActionRole);
-    inaudible_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    inaudible_btn_->setPopupMode(QToolButton::MenuButtonPopup);
-
-    connect(ui->actionInaudibleButton, &QAction::triggered, this, &RtpPlayerDialog::on_actionSelectInaudible_triggered);
-    inaudible_btn_->setDefaultAction(ui->actionInaudibleButton);
-    // Overrides text striping of shortcut undercode in QAction
-    inaudible_btn_->setText(ui->actionInaudibleButton->text());
+    inaudible_btn_ = ui->buttonBox->addButton(ui->actionInaudibleButton->text(), QDialogButtonBox::ActionRole);
+    inaudible_btn_->setToolTip(ui->actionInaudibleButton->toolTip());
     inaudible_btn_->setEnabled(false);
     inaudible_btn_->setMenu(ui->menuInaudible);
 
@@ -275,6 +269,7 @@ RtpPlayerDialog::RtpPlayerDialog(QWidget &parent, CaptureFile &cf, bool capture_
     export_btn_->setToolTip(ui->actionExportButton->toolTip());
     export_btn_->setEnabled(false);
     export_btn_->setMenu(ui->menuExport);
+    ui->buttonBox->button(QDialogButtonBox::Close)->setDefault(true);
 
     // Ordered, unique device names starting with the system default
     QMap<QString, bool> out_device_map; // true == default device
@@ -342,25 +337,16 @@ RtpPlayerDialog::RtpPlayerDialog(QWidget &parent, CaptureFile &cf, bool capture_
 }
 
 // _U_ is used when no QT_MULTIMEDIA_LIB is available
-QToolButton *RtpPlayerDialog::addPlayerButton(QDialogButtonBox *button_box, QDialog *dialog _U_)
+QPushButton *RtpPlayerDialog::addPlayerButton(QDialogButtonBox *button_box, QDialog *dialog _U_)
 {
     if (!button_box) return NULL;
 
-    QAction *ca;
-    QToolButton *player_button = new QToolButton();
-    button_box->addButton(player_button, QDialogButtonBox::ActionRole);
-    player_button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    player_button->setPopupMode(QToolButton::MenuButtonPopup);
-
-    ca = new QAction(tr("&Play Streams"), player_button);
-    ca->setToolTip(tr("Open RTP player dialog"));
-    ca->setIcon(StockIcon("media-playback-start"));
-    connect(ca, SIGNAL(triggered()), dialog, SLOT(rtpPlayerReplace()));
-    player_button->setDefaultAction(ca);
-    // Overrides text striping of shortcut undercode in QAction
-    player_button->setText(ca->text());
+    QPushButton *player_button = button_box->addButton(tr("&Play Streams"), QDialogButtonBox::ActionRole);
+    player_button->setToolTip(tr("Open RTP player dialog"));
+    player_button->setIcon(ThemedIcon("media-playback-start"));
 
 #if defined(QT_MULTIMEDIA_LIB)
+    QAction *ca;
     QMenu *button_menu = new QMenu(player_button);
     button_menu->setToolTipsVisible(true);
     ca = button_menu->addAction(tr("&Set playlist"));
@@ -526,6 +512,9 @@ void RtpPlayerDialog::createPlot(bool rescale_axes)
 
     ui->audioPlot->clearGraphs();
 
+    ThemeManager *tm = ThemeManager::instance();
+    const QColor scatter_fill = tm->color(ThemeManager::PaletteBase);
+
     if (relative_timestamps) {
         ui->audioPlot->xAxis->setTicker(number_ticker_);
     } else {
@@ -591,7 +580,7 @@ void RtpPlayerDialog::createPlot(bool rescale_axes)
             // Sequence numbers
             QCPGraph *seq_graph = ui->audioPlot->addGraph();
             seq_graph->setLineStyle(QCPGraph::lsNone);
-            seq_graph->setScatterStyle(QCPScatterStyle(QCPScatterStyle::ssSquare, tango_aluminium_6, Qt::white, mainApp->font().pointSize())); // Arbitrary
+            seq_graph->setScatterStyle(QCPScatterStyle(QCPScatterStyle::ssSquare, PlotTheme::textColor(), scatter_fill, mainApp->font().pointSize())); // Arbitrary
             seq_graph->setSelectable(QCP::stNone);
             seq_graph->setData(audio_stream->outOfSequenceTimestamps(relative_timestamps), audio_stream->outOfSequenceSamples(y_offset));
             ti->setData(graph_sequence_data_col_, Qt::UserRole, QVariant::fromValue<QCPGraph *>(seq_graph));
@@ -607,7 +596,7 @@ void RtpPlayerDialog::createPlot(bool rescale_axes)
             // Jitter drops
             QCPGraph *seq_graph = ui->audioPlot->addGraph();
             seq_graph->setLineStyle(QCPGraph::lsNone);
-            seq_graph->setScatterStyle(QCPScatterStyle(QCPScatterStyle::ssCircle, tango_scarlet_red_5, Qt::white, mainApp->font().pointSize())); // Arbitrary
+            seq_graph->setScatterStyle(QCPScatterStyle(QCPScatterStyle::ssCircle, tm->color(ThemeManager::AccentError), scatter_fill, mainApp->font().pointSize())); // Arbitrary
             seq_graph->setSelectable(QCP::stNone);
             seq_graph->setData(audio_stream->jitterDroppedTimestamps(relative_timestamps), audio_stream->jitterDroppedSamples(y_offset));
             ti->setData(graph_jitter_data_col_, Qt::UserRole, QVariant::fromValue<QCPGraph *>(seq_graph));
@@ -623,7 +612,7 @@ void RtpPlayerDialog::createPlot(bool rescale_axes)
             // Wrong timestamps
             QCPGraph *seq_graph = ui->audioPlot->addGraph();
             seq_graph->setLineStyle(QCPGraph::lsNone);
-            seq_graph->setScatterStyle(QCPScatterStyle(QCPScatterStyle::ssDiamond, tango_sky_blue_5, Qt::white, mainApp->font().pointSize())); // Arbitrary
+            seq_graph->setScatterStyle(QCPScatterStyle(QCPScatterStyle::ssDiamond, tm->color(ThemeManager::AccentInfo), scatter_fill, mainApp->font().pointSize())); // Arbitrary
             seq_graph->setSelectable(QCP::stNone);
             seq_graph->setData(audio_stream->wrongTimestampTimestamps(relative_timestamps), audio_stream->wrongTimestampSamples(y_offset));
             ti->setData(graph_timestamp_data_col_, Qt::UserRole, QVariant::fromValue<QCPGraph *>(seq_graph));
@@ -639,7 +628,7 @@ void RtpPlayerDialog::createPlot(bool rescale_axes)
             // Inserted silence
             QCPGraph *seq_graph = ui->audioPlot->addGraph();
             seq_graph->setLineStyle(QCPGraph::lsNone);
-            seq_graph->setScatterStyle(QCPScatterStyle(QCPScatterStyle::ssTriangle, tango_butter_5, Qt::white, mainApp->font().pointSize())); // Arbitrary
+            seq_graph->setScatterStyle(QCPScatterStyle(QCPScatterStyle::ssTriangle, tm->color(ThemeManager::AccentWarning), scatter_fill, mainApp->font().pointSize())); // Arbitrary
             seq_graph->setSelectable(QCP::stNone);
             seq_graph->setData(audio_stream->insertedSilenceTimestamps(relative_timestamps), audio_stream->insertedSilenceSamples(y_offset));
             ti->setData(graph_silence_data_col_, Qt::UserRole, QVariant::fromValue<QCPGraph *>(seq_graph));
@@ -958,6 +947,9 @@ bool RtpPlayerDialog::eventFilter(QObject *, QEvent *event)
                     return true;
                 } else if (keyEvent.modifiers() == Qt::ControlModifier) {
                     on_actionAudioRoutingMuteInvert_triggered();
+                    return true;
+                } else if (keyEvent.modifiers() == (Qt::ShiftModifier | Qt::ControlModifier)) {
+                    on_actionAudioRoutingSolo_triggered();
                     return true;
                 } else  {
                     on_actionAudioRoutingMute_triggered();
@@ -1287,13 +1279,13 @@ void RtpPlayerDialog::playFinished(RtpAudioStream *stream, QAudio::Error error)
     if (error != QAudio::NoError) {
 #if (QT_VERSION < QT_VERSION_CHECK(6, 11, 0))
         if (error != QAudio::UnderrunError) {
-            setPlaybackError(tr("Playback of stream %1 failed!")
+            setPlaybackError(tr("Playback of stream %1 failed.")
                 .arg(stream->getIDAsQString())
             );
         }
 #else
         if (stream->outputState() != QAudio::IdleState) {
-            setPlaybackError(tr("Playback of stream %1 failed!")
+            setPlaybackError(tr("Playback of stream %1 failed.")
                 .arg(stream->getIDAsQString())
             );
         }
@@ -1359,7 +1351,7 @@ void RtpPlayerDialog::addPacket(packet_info *pinfo, const _rtp_info *rtpinfo)
         }
     }
 
-//    qDebug() << "=ap no match!" << address_to_qstring(&pinfo->src) << address_to_qstring(&pinfo->dst);
+//    qDebug() << "=ap no match." << address_to_qstring(&pinfo->src) << address_to_qstring(&pinfo->dst);
 }
 
 void RtpPlayerDialog::zoomXAxis(bool in)
@@ -1869,6 +1861,22 @@ void RtpPlayerDialog::on_actionAudioRoutingMuteInvert_triggered()
     unlockUI();
 }
 
+// Listen to the selected streams only: unmute them and mute all the others
+void RtpPlayerDialog::on_actionAudioRoutingSolo_triggered()
+{
+    lockUI();
+
+    block_redraw_ = true;
+    for (int i = 0; i < ui->streamTreeWidget->topLevelItemCount(); i++) {
+        QTreeWidgetItem *ti = ui->streamTreeWidget->topLevelItem(i);
+        changeAudioRoutingOnItem(ti, AudioRouting(ti->isSelected() ? AUDIO_UNMUTED : AUDIO_MUTED, channel_any));
+    }
+    block_redraw_ = false;
+    ui->audioPlot->replot();
+    updateHintLabel();
+    unlockUI();
+}
+
 const QString RtpPlayerDialog::getFormatedTime(double f_time)
 {
     QString time_str;
@@ -2254,13 +2262,12 @@ qint64 RtpPlayerDialog::saveAudioHeaderWAV(QFile *save_file, quint32 channels, u
 {
     uint8_t pd[4];
     int64_t nchars;
-    int32_t subchunk2Size;
-    int32_t data32;
-    int16_t data16;
+    uint32_t subchunk2Size;
 
-    subchunk2Size = sizeof(SAMPLE) * channels * (int32_t)samples;
+    subchunk2Size = (uint32_t)(sizeof(SAMPLE) * channels * samples);
 
     /* http://soundfile.sapp.org/doc/WaveFormat/ */
+    /* The numeric fields are little-endian. */
 
     /* RIFF header, ChunkID 0x52494646 == RIFF */
     phtonu32(pd, 0x52494646);
@@ -2270,8 +2277,8 @@ qint64 RtpPlayerDialog::saveAudioHeaderWAV(QFile *save_file, quint32 channels, u
     }
 
     /* RIFF header, ChunkSize */
-    data32 = 36 + subchunk2Size;
-    nchars = save_file->write((const char *)&data32, 4);
+    phtoleu32(pd, 36 + subchunk2Size);
+    nchars = save_file->write((const char *)pd, 4);
     if (nchars != 4) {
         return -1;
     }
@@ -2291,50 +2298,50 @@ qint64 RtpPlayerDialog::saveAudioHeaderWAV(QFile *save_file, quint32 channels, u
     }
 
     /* WAVE fmt header, Subchunk1Size */
-    data32 = 16;
-    nchars = save_file->write((const char *)&data32, 4);
+    phtoleu32(pd, 16);
+    nchars = save_file->write((const char *)pd, 4);
     if (nchars != 4) {
         return -1;
     }
 
     /* WAVE fmt header, AudioFormat 1 == PCM */
-    data16 = 1;
-    nchars = save_file->write((const char *)&data16, 2);
+    phtoleu16(pd, 1);
+    nchars = save_file->write((const char *)pd, 2);
     if (nchars != 2) {
         return -1;
     }
 
     /* WAVE fmt header, NumChannels */
-    data16 = channels;
-    nchars = save_file->write((const char *)&data16, 2);
+    phtoleu16(pd, channels);
+    nchars = save_file->write((const char *)pd, 2);
     if (nchars != 2) {
         return -1;
     }
 
     /* WAVE fmt header, SampleRate */
-    data32 = audio_rate;
-    nchars = save_file->write((const char *)&data32, 4);
+    phtoleu32(pd, audio_rate);
+    nchars = save_file->write((const char *)pd, 4);
     if (nchars != 4) {
         return -1;
     }
 
     /* WAVE fmt header, ByteRate */
-    data32 = audio_rate * channels * sizeof(SAMPLE);
-    nchars = save_file->write((const char *)&data32, 4);
+    phtoleu32(pd, audio_rate * channels * sizeof(SAMPLE));
+    nchars = save_file->write((const char *)pd, 4);
     if (nchars != 4) {
         return -1;
     }
 
     /* WAVE fmt header, BlockAlign */
-    data16 = channels * (int16_t)sizeof(SAMPLE);
-    nchars = save_file->write((const char *)&data16, 2);
+    phtoleu16(pd, channels * (int16_t)sizeof(SAMPLE));
+    nchars = save_file->write((const char *)pd, 2);
     if (nchars != 2) {
         return -1;
     }
 
     /* WAVE fmt header, BitsPerSample */
-    data16 = (int16_t)sizeof(SAMPLE) * 8;
-    nchars = save_file->write((const char *)&data16, 2);
+    phtoleu16(pd, (int16_t)sizeof(SAMPLE) * 8);
+    nchars = save_file->write((const char *)pd, 2);
     if (nchars != 2) {
         return -1;
     }
@@ -2347,8 +2354,8 @@ qint64 RtpPlayerDialog::saveAudioHeaderWAV(QFile *save_file, quint32 channels, u
     }
 
     /* WAVE data header, Subchunk2Size */
-    data32 = subchunk2Size;
-    nchars = save_file->write((const char *)&data32, 4);
+    phtoleu32(pd, subchunk2Size);
+    nchars = save_file->write((const char *)pd, 4);
     if (nchars != 4) {
         return -1;
     }
@@ -2573,7 +2580,7 @@ void RtpPlayerDialog::saveAudio(save_mode_t save_mode)
     QFile file(path);
 
     if (!file.open(QIODevice::WriteOnly) || (file.error() != QFile::NoError)) {
-        QMessageBox::warning(this, tr("Warning"), tr("Save failed!"));
+        QMessageBox::warning(this, tr("Warning"), tr("Save failed."));
     } else {
         switch (format) {
             case save_audio_au:
@@ -2583,11 +2590,11 @@ void RtpPlayerDialog::saveAudio(save_mode_t save_mode)
                 }
                 if (lead_silence_samples > 0) {
                     if (!writeAudioSilenceSamples(&file, lead_silence_samples, static_cast<int>(streams.count()))) {
-                        QMessageBox::warning(this, tr("Warning"), tr("Save failed!"));
+                        QMessageBox::warning(this, tr("Warning"), tr("Save failed."));
                     }
                 }
                 if (!writeAudioStreamsSamples(&file, streams, true)) {
-                    QMessageBox::warning(this, tr("Warning"), tr("Save failed!"));
+                    QMessageBox::warning(this, tr("Warning"), tr("Save failed."));
                 }
                 break;
             case save_audio_wav:
@@ -2597,11 +2604,11 @@ void RtpPlayerDialog::saveAudio(save_mode_t save_mode)
                 }
                 if (lead_silence_samples > 0) {
                     if (!writeAudioSilenceSamples(&file, lead_silence_samples, static_cast<int>(streams.count()))) {
-                        QMessageBox::warning(this, tr("Warning"), tr("Save failed!"));
+                        QMessageBox::warning(this, tr("Warning"), tr("Save failed."));
                     }
                 }
                 if (!writeAudioStreamsSamples(&file, streams, false)) {
-                    QMessageBox::warning(this, tr("Warning"), tr("Save failed!"));
+                    QMessageBox::warning(this, tr("Warning"), tr("Save failed."));
                 }
                 break;
             case save_audio_none:
@@ -2635,9 +2642,9 @@ void RtpPlayerDialog::savePayload()
     QFile file(path);
 
     if (!file.open(QIODevice::WriteOnly) || (file.error() != QFile::NoError)) {
-        QMessageBox::warning(this, tr("Warning"), tr("Save failed!"));
+        QMessageBox::warning(this, tr("Warning"), tr("Save failed."));
     } else if (!audio_stream->savePayload(&file)) {
-        QMessageBox::warning(this, tr("Warning"), tr("Save failed!"));
+        QMessageBox::warning(this, tr("Warning"), tr("Save failed."));
     }
 
     file.close();
@@ -2700,6 +2707,7 @@ void RtpPlayerDialog::on_actionPrepareFilter_triggered()
     }
 }
 
+#ifdef QT_MULTIMEDIA_LIB
 void RtpPlayerDialog::rtpAnalysisReplace()
 {
     if (ui->streamTreeWidget->selectedItems().count() < 1) return;
@@ -2720,6 +2728,7 @@ void RtpPlayerDialog::rtpAnalysisRemove()
 
     emit rtpAnalysisDialogRemoveRtpStreams(getSelectedRtpStreamIDs());
 }
+#endif // QT_MULTIMEDIA_LIB
 
 void RtpPlayerDialog::on_actionReadCapture_triggered()
 {

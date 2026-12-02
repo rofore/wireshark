@@ -25,7 +25,7 @@
 #include "wsutil/filesystem.h"
 
 #include <ui/qt/utils/qt_ui_utils.h>
-#include <ui/qt/utils/stock_icon.h>
+#include <ui/qt/utils/themes/contrast_adapt_icon.h>
 #include "main_application.h"
 #include <ui/qt/main_window.h>
 #include <ui/qt/manager/interface_list_manager.h>
@@ -47,25 +47,11 @@ InterfaceTreeModel::InterfaceTreeModel(QObject *parent) :
     QAbstractTableModel(parent),
     interface_stats_(nullptr)
 {
-    connect(mainApp, &MainApplication::appInitialized, this, &InterfaceTreeModel::interfaceListChanged);
-
-    // Interface-list change notifications come from the window's
-    // InterfaceListManager. Runs now if the window is already up (dialog cache
-    // model), otherwise once the app finishes initializing (welcome source
-    // model) -- whenInitialized() picks the right timing for us.
-    mainApp->whenInitialized(this, [this]() { connectInterfaceListManager(); });
+    connect(mainApp, &MainApplication::interfaceListChanged, this, &InterfaceTreeModel::interfaceListChanged);
 }
 
 InterfaceTreeModel::~InterfaceTreeModel(void)
 {
-}
-
-void InterfaceTreeModel::connectInterfaceListManager()
-{
-    MainWindow *mainWindow = mainApp->mainWindow();
-    if (mainWindow && mainWindow->interfaceListManager())
-        connect(mainWindow->interfaceListManager(), &InterfaceListManager::interfaceListChanged,
-                this, &InterfaceTreeModel::interfaceListChanged, Qt::UniqueConnection);
 }
 
 QString InterfaceTreeModel::interfaceError()
@@ -226,6 +212,10 @@ QVariant InterfaceTreeModel::data(const QModelIndex &index, int role) const
             {
                 return device->monitor_mode_enabled ? Qt::Checked : Qt::Unchecked;
             }
+            else if (col == IFTREE_COL_OPTIMIZE)
+            {
+                return device->optimize ? Qt::Checked : Qt::Unchecked;
+            }
         }
         /* Used by SparkLineDelegate for loading the data for the statistics line */
         else if (role == Qt::UserRole)
@@ -256,7 +246,11 @@ QVariant InterfaceTreeModel::data(const QModelIndex &index, int role) const
             if (col == IFTREE_COL_EXTCAP)
             {
                 if (device->if_info.type == IF_EXTCAP)
-                    return QIcon(StockIcon("x-capture-options"));
+                    // Pilot: contrast-adapting SVG engine in an item view, so the
+                    // Selected-row (highlight) background path gets exercised.
+                    // QPalette::Base since the surface here is the tree, not chrome.
+                    return QIcon(ContrastAdaptIcon(QStringLiteral(":/svg_icons/capture-options.svg"),
+                                                   QPalette::Base, QSize(16, 16)));
             }
         }
         else if (role == Qt::TextAlignmentRole)
@@ -330,9 +324,21 @@ QVariant InterfaceTreeModel::headerData(int section, Qt::Orientation orientation
             {
                 return tr("Monitor Mode");
             }
+            else if (section == IFTREE_COL_OPTIMIZE)
+            {
+                return tr("Optimize");
+            }
             else if (section == IFTREE_COL_CAPTURE_FILTER)
             {
                 return tr("Capture Filter");
+            }
+            else if (section == IFTREE_COL_STATS)
+            {
+                return tr("Traffic");
+            }
+            else if (section == IFTREE_COL_EXTCAP)
+            {
+                return QString();
             }
         }
     }

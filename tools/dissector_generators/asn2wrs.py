@@ -37,27 +37,26 @@
 #   Information technology - Remote Operations: Concepts, model and notation
 #
 
-import warnings
-
-import re
-import sys
+import getopt
 import os
 import os.path
+import re
+import sys
 import time
-import getopt
-#import traceback
+import warnings
+
+
+class Asn2wrsError(Exception):
+    pass
 
 try:
-    from ply import lex
-    from ply import yacc
+    from ply import lex, yacc
 except ImportError:
     # Fallback: use lex.py and yacc from the tools directory within the
     # Wireshark source tree if python-ply is not installed.
     import lex
     import yacc
 
-if sys.version_info[0] < 3:
-    from string import maketrans
 
 
 # OID name -> number conversion table
@@ -161,15 +160,21 @@ g_conform = None
 lexer = None
 in_oid = False
 quiet = False
+# EXTENSIBILITY IMPLIED of the module being parsed (X.680 12.4)
+ext_implied = False
+# Type references "modulereference.typereference" (X.680 14.6)
+external_type_refs = []
+# The module being parsed
+parsed_module = None
 
 class LexError(Exception):
     def __init__(self, tok, filename=None):
         self.tok = tok
         self.filename = filename
-        self.msg =  "Unexpected character %r" % (self.tok.value[0])
+        self.msg =  f"Unexpected character {self.tok.value[0]}"
         Exception.__init__(self, self.msg)
     def __repr__(self):
-        return "%s:%d: %s" % (self.filename, self.tok.lineno, self.msg)
+        return f"{self.filename}:{self.tok.lineno}: {self.msg}"
     __str__ = __repr__
 
 
@@ -177,10 +182,10 @@ class ParseError(Exception):
     def __init__(self, tok, filename=None):
         self.tok = tok
         self.filename = filename
-        self.msg =  "Unexpected token %s(%r)" % (self.tok.type, self.tok.value)
+        self.msg =  f"Unexpected token {self.tok.type}({self.tok.value})"
         Exception.__init__(self, self.msg)
     def __repr__(self):
-        return "%s:%d: %s" % (self.filename, self.tok.lineno, self.msg)
+        return f"{self.filename}:{self.tok.lineno}: {self.msg}"
     __str__ = __repr__
 
 
@@ -188,7 +193,7 @@ class DuplicateError(Exception):
     def __init__(self, type, ident):
         self.type = type
         self.ident = ident
-        self.msg =  "Duplicate %s for %s" % (self.type, self.ident)
+        self.msg =  f"Duplicate {self.type} for {self.ident}"
         Exception.__init__(self, self.msg)
     def __repr__(self):
         return self.msg
@@ -204,7 +209,6 @@ class CompError(Exception):
 
 class PedanticWarning(UserWarning):
     "A warning we ignore when quiet (-q)"
-    pass
 
 states = (
   ('braceignore','exclusive'),
@@ -275,14 +279,14 @@ reserved_words = {
 #    'EXCEPT'      : 'EXCEPT',
     'EXPLICIT'    : 'EXPLICIT',
     'EXPORTS'     : 'EXPORTS',
-#    'EXTENSIBILITY' : 'EXTENSIBILITY',
+    'EXTENSIBILITY' : 'EXTENSIBILITY',
     'EXTERNAL'    : 'EXTERNAL',
     'FALSE'       : 'FALSE',
     'FROM'        : 'FROM',
     'GeneralizedTime' : 'GeneralizedTime',
     'IDENTIFIER'  : 'IDENTIFIER',
     'IMPLICIT'    : 'IMPLICIT',
-#    'IMPLIED'     : 'IMPLIED',
+    'IMPLIED'     : 'IMPLIED',
     'IMPORTS'     : 'IMPORTS',
     'INCLUDES'    : 'INCLUDES',
     'INSTANCE'    : 'INSTANCE',
@@ -375,9 +379,9 @@ def t_QSTRING (t):
 
 def t_UCASE_IDENT (t):
     r"[A-Z](-[a-zA-Z0-9]|[a-zA-Z0-9])*" # can't end w/ '-'
-    if (is_class_ident(t.value)):
+    if is_class_ident(t.value):
         t.type = 'CLASS_IDENT'
-    if (is_class_syntax(t.value)):
+    if is_class_syntax(t.value):
         t.type = t.value
     t.type = reserved_words.get(t.value, t.type)
     return t
@@ -385,7 +389,7 @@ def t_UCASE_IDENT (t):
 lcase_ident_assigned = {}
 def t_LCASE_IDENT (t):
     r"[a-z](-[a-zA-Z0-9]|[a-zA-Z0-9])*" # can't end w/ '-'
-    if (not in_oid and (t.value in lcase_ident_assigned)):
+    if not in_oid and (t.value in lcase_ident_assigned):
         t.type = 'LCASE_IDENT_ASSIGNED'
     return t
 
@@ -403,7 +407,7 @@ def t_NUMBER (t):
 pyquote_str = 'PYQUOTE'
 def t_COMMENT(t):
     r"--(-[^\-\n]|[^\-\n])*(--|\n|-\n|$|-$)"
-    if (t.value.find("\n") >= 0):
+    if t.value.find("\n") >= 0:
         t.lexer.lineno += 1
     if t.value[2:2+len (pyquote_str)] == pyquote_str:
         t.value = t.value[2+len(pyquote_str):]
@@ -419,7 +423,6 @@ def t_NEWLINE(t):
     t.lexer.lineno += t.value.count("\n")
 
 def t_error(t):
-    global input_file
     raise LexError(t, input_file)
 
 # state 'braceignore'
@@ -442,7 +445,7 @@ def t_braceignore_QSTRING (t):
 
 def t_braceignore_COMMENT(t):
     r"--(-[^\-\n]|[^\-\n])*(--|\n|-\n|$|-$)"
-    if (t.value.find("\n") >= 0):
+    if t.value.find("\n") >= 0:
         t.lexer.lineno += 1
 
 def t_braceignore_nonspace(t):
@@ -477,12 +480,12 @@ class Ctx:
         if ident in self.assignments:
             raise DuplicateError("assignment", ident)
         if ident in self.defined_dict:
-            raise Exception("cross-module duplicates for %s" % ident)
+            raise Asn2wrsError(f"cross-module duplicates for {ident}")
         self.defined_dict [ident] = 1
         self.assignments[ident] = val
         self.dependencies [ident] = dependencies
         return ""
-    #        return "#%s depends on %s" % (ident, str (dependencies))
+    #        return f"#{ident} depends on {str(dependencies)}"
     def register_pyquote (self, val):
         self.pyquotes.append (val)
         return ""
@@ -498,12 +501,11 @@ class Ctx:
                     continue
                 ok = 1
                 for d in self.dependencies [ident]:
-                    if ((d not in already_output) and
-                        (d in assign_keys)):
+                    if (d not in already_output and
+                        d in assign_keys):
                         ok = 0
                 if ok:
-                    text_list.append ("%s=%s" % (ident,
-                                                self.assignments [ident]))
+                    text_list.append (f"{ident}={self.assignments [ident]}")
                     already_output [ident] = 1
                     any_output = 1
                     to_output_count -= 1
@@ -516,12 +518,12 @@ class Ctx:
                 for ident in list(self.assignments.keys ()):
                     if ident not in already_output:
                         depend_list = [d for d in self.dependencies[ident] if d in assign_keys]
-                        cycle_list.append ("%s(%s)" % (ident, ",".join (depend_list)))
+                        cycle_list.append (f"{ident}({','.join (depend_list)})")
 
                 text_list.append ("# Cycle XXX " + ",".join (cycle_list))
                 for (ident, val) in list(self.assignments.items ()):
                     if ident not in already_output:
-                        text_list.append ("%s=%s" % (ident, self.assignments [ident]))
+                        text_list.append (f"{ident}={self.assignments [ident]}")
                 break
 
         return "\n".join (text_list)
@@ -529,7 +531,7 @@ class Ctx:
         return "\n".join (self.pyquotes)
     def make_new_name (self):
         self.name_ctr += 1
-        return "_compiler_generated_name_%d" % (self.name_ctr,)
+        return f"_compiler_generated_name_{self.name_ctr}"
 
 #--- Flags for EXPORT, USER_DEFINED, NO_EMIT, MAKE_ENUM -------------------------------
 EF_TYPE    = 0x0001
@@ -563,7 +565,7 @@ def dependency_compute(items, dependency, map_fn = lambda t: t, ignore_fn = lamb
             continue
         stack = [t]
         stackx = {t : dependency.get(t, [])[:]}
-        #print('Push: %s : %s' % (t, str(stackx[t])))
+        #print(f'Push: {t} : {str(stackx[t])}'
         while stack:
             if stackx[stack[-1]]:  # has dependencies
                 d = stackx[stack[-1]].pop(0)
@@ -658,10 +660,7 @@ class EthCtx:
         return self.group_by_prot or (self.conform.last_group > 0)
 
     def dbg(self, d):
-        if (self.dbgopt.find(d) >= 0):
-            return True
-        else:
-            return False
+        return self.dbgopt.find(d) >= 0
 
     def value_max(self, a, b):
         if (a == 'MAX') or (b == 'MAX'):
@@ -671,13 +670,13 @@ class EthCtx:
         if b == 'MIN':
             return a
         try:
-            if (int(a) > int(b)):
+            if int(a) > int(b):
                 return a
             else:
                 return b
         except (ValueError, TypeError):
             pass
-        return "MAX((%s),(%s))" % (a, b)
+        return f"MAX(({a}),({b}))"
 
     def value_min(self, a, b):
         if (a == 'MIN') or (b == 'MIN'):
@@ -687,13 +686,13 @@ class EthCtx:
         if b == 'MAX':
             return a
         try:
-            if (int(a) < int(b)):
+            if int(a) < int(b):
                 return a
             else:
                 return b
         except (ValueError, TypeError):
             pass
-        return "MIN((%s),(%s))" % (a, b)
+        return f"MIN(({a}),({b}))"
 
     def value_get_eth(self, val):
         if isinstance(val, Value):
@@ -709,7 +708,7 @@ class EthCtx:
             if self.value[nm]['import']:
                 v = self.get_val_from_all(nm, self.value[nm]['import'])
                 if v is None:
-                    msg = 'Need value of imported value identifier %s from %s (%s)' % (nm, self.value[nm]['import'], self.value[nm]['proto'])
+                    msg = 'Need value of imported value identifier {} from {} ({})'.format(nm, self.value[nm]['import'], self.value[nm]['proto'])
                     warnings.warn_explicit(msg, UserWarning, '', 0)
                 else:
                     val = v
@@ -718,7 +717,7 @@ class EthCtx:
                 if isinstance (val, Value):
                     val = val.to_str(self)
         else:
-            msg = 'Need value of unknown value identifier %s' % (nm)
+            msg = f'Need value of unknown value identifier {nm}'
             warnings.warn_explicit(msg, UserWarning, '', 0)
         return val
 
@@ -732,8 +731,8 @@ class EthCtx:
             while (val.type == 'TaggedType'):
                 val = val.val
                 ttype += '/' + UNTAG_TYPE_NAME
-            if (val.type != 'Type_Ref'):
-                if (type != ttype):
+            if val.type != 'Type_Ref':
+                if type != ttype:
                     types.append(ttype)
                 break
             type = val.val
@@ -742,10 +741,10 @@ class EthCtx:
         #print " ", types
         while len(types):
             t = types.pop()
-            if (self.type[t]['import']):
+            if self.type[t]['import']:
                 attr.update(self.type[t]['attr'])
                 attr.update(self.eth_get_type_attr_from_all(t, self.type[t]['import']))
-            elif (self.type[t]['val'].type == 'SelectionType'):
+            elif self.type[t]['val'].type == 'SelectionType':
                 val = self.type[t]['val']
                 (ftype, display) = val.eth_ftype(self)
                 attr.update({ 'TYPE' : ftype, 'DISPLAY' : display,
@@ -776,7 +775,11 @@ class EthCtx:
             val = self.all_vals[module][nm]
         return val
 
-    def get_obj_repr(self, ident, flds=[], not_flds=[]):
+    def get_obj_repr(self, ident, flds=None, not_flds=None):
+        if not_flds is None:
+            not_flds = []
+        if flds is None:
+            flds = []
         def set_type_fn(cls, field, fnfield):
             obj[fnfield + '_fn'] = 'NULL'
             obj[fnfield + '_pdu'] = 'NULL'
@@ -784,10 +787,9 @@ class EthCtx:
                 p = val[field].eth_type_default_pars(self, '')
                 obj[fnfield + '_fn'] = p['TYPE_REF_FN']
                 obj[fnfield + '_fn'] = obj[fnfield + '_fn'] % p  # one iteration
-                if (self.conform.check_item('PDU', cls + '.' + field)):
+                if self.conform.check_item('PDU', cls + '.' + field):
                     obj[fnfield + '_pdu'] = 'dissect_' + self.field[val[field].val]['ethname']
-            return
-        # end of get_type_fn()
+        # end of set_type_fn()
         obj = { '_name' : ident, '_ident' : asn2c(ident)}
         obj['_class'] = self.oassign[ident].cls
         obj['_module'] = self.oassign[ident].module
@@ -803,12 +805,12 @@ class EthCtx:
                 obj[f] = val[f].fld_obj_repr(self)
             else:
                 obj[f] = str(val[f])
-        if (obj['_class'] == 'TYPE-IDENTIFIER') or (obj['_class'] == 'ABSTRACT-SYNTAX'):
+        if obj['_class'] == 'TYPE-IDENTIFIER' or obj['_class'] == 'ABSTRACT-SYNTAX':
             set_type_fn(obj['_class'], '&Type', '_type')
-        if (obj['_class'] == 'OPERATION'):
+        if obj['_class'] == 'OPERATION':
             set_type_fn(obj['_class'], '&ArgumentType', '_argument')
             set_type_fn(obj['_class'], '&ResultType', '_result')
-        if (obj['_class'] == 'ERROR'):
+        if obj['_class'] == 'ERROR':
             set_type_fn(obj['_class'], '&ParameterType', '_parameter')
         return obj
 
@@ -829,7 +831,7 @@ class EthCtx:
     #--- eth_exports ------------------------------------------------------------
     def eth_exports(self, exports):
         self.exports_all = False
-        if ((len(exports) == 1) and (exports[0] == 'ALL')):
+        if len(exports) == 1 and exports[0] == 'ALL':
             self.exports_all = True
             return
         for e in (exports):
@@ -875,26 +877,35 @@ class EthCtx:
         self.oassign_cls.setdefault(oassign.cls, []).append(ident)
 
     #--- eth_import_type --------------------------------------------------------
-    def eth_import_type(self, ident, mod, proto):
+    def eth_import_type(self, ident, mod, proto, shadowed=False):
         #print ("eth_import_type(ident='%s', mod='%s', prot='%s')" % (ident, mod, proto))
-        if ident in self.type:
-            #print ("already defined '%s' import=%s, module=%s" % (ident, str(self.type[ident]['import']), self.type[ident].get('module', '-')))
-            if not self.type[ident]['import'] and (self.type[ident]['module'] == mod) :
+        key = ident
+        if ident in self.type or shadowed:
+            #print ("already defined '%s' import=%s, module=%s" % (ident, str(self.type.get(ident, {}).get('import')), self.type.get(ident, {}).get('module', '-')))
+            if ident in self.type and not self.type[ident]['import'] and (self.type[ident]['module'] == mod) :
                 return  # OK - already defined
-            elif self.type[ident]['import'] and (self.type[ident]['import'] == mod) :
+            elif ident in self.type and self.type[ident]['import'] and (self.type[ident]['import'] == mod) :
                 return  # OK - already imported
-            else:
+            elif (mod, ident) in external_type_ref_names():
+                # The name is imported from another module too, or the
+                # importing module defines a type with this name: the type
+                # can only be referenced as "mod.ident".
+                key = qualified_type_name(mod, ident)
+                if key in self.type:
+                    return  # OK - already imported
+            elif ident in self.type:
                 raise DuplicateError("type", ident)
-        self.type[ident] = {'import'  : mod, 'proto' : proto,
-                            'ethname' : '' }
+        self.type[key] = {'import'  : mod, 'proto' : proto,
+                          'ethname' : '', 'ident' : ident }
+        ident = key
         self.type[ident]['attr'] = { 'TYPE' : 'FT_NONE', 'DISPLAY' : 'BASE_NONE',
                                      'STRINGS' : 'NULL', 'BITMASK' : '0' }
-        mident = "$%s$%s" % (mod, ident)
-        if (self.conform.check_item('TYPE_ATTR', mident)):
+        mident = "${}${}".format(mod, self.type[ident]['ident'])
+        if self.conform.check_item('TYPE_ATTR', mident):
             self.type[ident]['attr'].update(self.conform.use_item('TYPE_ATTR', mident))
         else:
-            self.type[ident]['attr'].update(self.conform.use_item('TYPE_ATTR', ident))
-        if (self.conform.check_item('IMPORT_TAG', mident)):
+            self.type[ident]['attr'].update(self.conform.use_item('TYPE_ATTR', self.type[ident]['ident']))
+        if self.conform.check_item('IMPORT_TAG', mident):
             self.conform.copy_item('IMPORT_TAG', ident, mident)
         self.type_imp.append(ident)
 
@@ -902,14 +913,14 @@ class EthCtx:
     def dummy_import_type(self, ident):
         # dummy imported
         if ident in self.type:
-            raise Exception("Try to dummy import for existing type :%s" % ident)
+            raise Asn2wrsError(f"Try to dummy import for existing type :{ident}")
         ethtype = asn2c(ident)
         self.type[ident] = {'import'  : 'xxx', 'proto' : 'xxx',
                             'ethname' : ethtype }
         self.type[ident]['attr'] = { 'TYPE' : 'FT_NONE', 'DISPLAY' : 'BASE_NONE',
                                      'STRINGS' : 'NULL', 'BITMASK' : '0' }
         self.eth_type[ethtype] = { 'import' : 'xxx', 'proto' : 'xxx' , 'attr' : {}, 'ref' : []}
-        print("Dummy imported: %s (%s)" % (ident, ethtype))
+        print(f"Dummy imported: {ident} ({ethtype})")
         return ethtype
 
     #--- eth_import_class --------------------------------------------------------
@@ -980,7 +991,7 @@ class EthCtx:
         else:
             self.type[ident]['tname'] = asn2c(ident)
         if mod :
-            mident = "$%s$%s" % (mod, ident)
+            mident = f"${mod}${ident}"
         else:
             mident = None
         self.type[ident]['export'] = self.conform.use_item('EXPORTS', ident)
@@ -1002,7 +1013,7 @@ class EthCtx:
         self.type[ident]['attr'].update(self.conform.use_item('TYPE_ATTR', ident))
         self.type_ord.append(ident)
         # PDU
-        if (self.conform.check_item('PDU', ident)):
+        if self.conform.check_item('PDU', ident):
             self.eth_reg_field(ident, ident, impl=val.HasImplicitTag(self), pdu=self.conform.use_item('PDU', ident))
 
     #--- eth_reg_objectclass ----------------------------------------------------------
@@ -1042,7 +1053,7 @@ class EthCtx:
                               'no_emit' : False }
         self.value[ident]['export'] = self.conform.use_item('EXPORTS', ident)
         self.value[ident]['ethname'] = ''
-        if (ethname):
+        if ethname:
             self.value[ident]['ethname'] = ethname
         self.value_ord.append(ident)
 
@@ -1064,20 +1075,20 @@ class EthCtx:
         # used for the displayed NAME too, instead of the last element?)
         if len(ident.split('/')) > 1 and name == ITEM_FIELD_NAME:  # Sequence/Set of type
             if len(self.field[ident]['type'].split('/')) > 1:
-                self.field[ident]['attr']['NAME'] = '"%s item"' % ident.split('/')[-2]
+                self.field[ident]['attr']['NAME'] = '"{} item"'.format(ident.split('/')[-2])
                 nm = self.conform.use_item('FIELD_RENAME', '/'.join(ident.split('/')[0:-1]), val_dflt=ident.split('/')[-2]) + name
                 self.field[ident]['attr']['ABBREV'] = asn2c(nm)
             else:
-                self.field[ident]['attr']['NAME'] = '"%s"' % self.field[ident]['type']
+                self.field[ident]['attr']['NAME'] = '"{}"'.format(self.field[ident]['type'])
                 self.field[ident]['attr']['ABBREV'] = asn2c(self.field[ident]['type'])
         else:
-            self.field[ident]['attr']['NAME'] = '"%s"' % name
+            self.field[ident]['attr']['NAME'] = f'"{name}"'
             nm = self.conform.use_item('FIELD_RENAME', ident, val_dflt=name)
             self.field[ident]['attr']['ABBREV'] = asn2c(nm)
         if self.conform.check_item('FIELD_ATTR', ident):
             self.field[ident]['modified'] = '#' + str(id(self))
             self.field[ident]['attr'].update(self.conform.use_item('FIELD_ATTR', ident))
-        if (pdu):
+        if pdu:
             self.field[ident]['pdu']['export'] = (self.conform.use_item('EXPORTS', ident + '_PDU') != 0)
             self.pdu_ord.append(ident)
         else:
@@ -1086,7 +1097,7 @@ class EthCtx:
             self.eth_dep_add(parent, type)
 
     def eth_dummy_eag_field_required(self):
-        if (not self.dummy_eag_field):
+        if not self.dummy_eag_field:
             self.dummy_eag_field = 'eag_field'
 
     #--- eth_clean --------------------------------------------------------------
@@ -1147,9 +1158,42 @@ class EthCtx:
         self.eth_value_ord1 = []
         self.eth_vexport_ord = []
 
+    #--- eth_type_fn ------------------------------------------------------------
+    # The function of a type, and its template for TYPE_REF_FN
+    def eth_type_fn(self, t):
+        return self.eth_type[t].get('fn', 'dissect_{}_{}'.format(self.eth_type[t]['proto'], t))
+
+    def eth_type_ref_fn(self, t):
+        return self.eth_type[t].get('fn', 'dissect_%(TYPE_REF_PROTO)s_%(TYPE_REF_TNAME)s')
+
+    #--- eth_resolve_external_type_refs -----------------------------------------
+    def eth_resolve_external_type_refs(self):
+        # The references "Module.Type" of the module whose imports are
+        # registered, to a type imported under its qualified name.
+        for tr in external_type_refs:
+            if tr.ref_module == self.Module() and qualified_type_name(tr.module, tr.ident) in self.type:
+                tr.val = qualified_type_name(tr.module, tr.ident)
+
+    #--- eth_check_external_type_refs -------------------------------------------
+    def eth_check_external_type_refs(self):
+        # A reference "Module.Type" is resolved by the type name, since all
+        # the types of a dissector share one name space: Type must be defined
+        # in Module or imported from it.
+        for tr in external_type_refs:
+            t = self.type.get(tr.val)
+            if t and (t['import'] == tr.module or (not t['import'] and t.get('module') == tr.module)):
+                continue
+            if getattr(tr, 'in_constraint', False):
+                # The contents of a constraint are only informative: ignore it.
+                tr.unresolved = True
+                continue
+            raise Asn2wrsError(f"Type reference {tr.module}.{tr.ident}: {tr.ident} is not defined in {tr.module} or imported from it")
+
     #--- eth_prepare ------------------------------------------------------------
     def eth_prepare(self):
         self.eproto = asn2c(self.proto)
+
+        self.eth_check_external_type_refs()
 
         #--- dummy types/fields for PDU registration ---
         nm = 'NULL'
@@ -1209,6 +1253,9 @@ class EthCtx:
             self.eth_type[nm] = { 'import' : self.type[t]['import'],
                                   'proto' : asn2c(self.type[t]['proto']),
                                   'attr' : {}, 'ref' : []}
+            if t != self.type[t].get('ident', t):
+                # "Module.Type": the function has the name of the type
+                self.eth_type[nm]['fn'] = 'dissect_{}_{}'.format(self.eth_type[nm]['proto'], asn2c(self.type[t]['ident']))
             self.eth_type[nm]['attr'].update(self.conform.use_item('ETYPE_ATTR', nm))
             self.type[t]['ethname'] = nm
         for t in self.type_ord: # dummy import for missing type reference
@@ -1226,7 +1273,7 @@ class EthCtx:
             if ((nm.find('#') >= 0) or
                 ((len(t.split('/'))>1) and
                  (self.conform.get_fn_presence(t) or self.conform.check_item('FN_PARS', t) or
-                  self.conform.get_fn_presence('/'.join((t,ITEM_FIELD_NAME))) or self.conform.check_item('FN_PARS', '/'.join((t,ITEM_FIELD_NAME)))) and
+                  self.conform.get_fn_presence(f'{t}/{ITEM_FIELD_NAME}') or self.conform.check_item('FN_PARS', f'{t}/{ITEM_FIELD_NAME}')) and
                  not self.conform.check_item('TYPE_RENAME', t))):
                 if len(t.split('/')) == 2 and t.split('/')[1] == ITEM_FIELD_NAME:  # Sequence of type at the 1st level
                     nm = t.split('/')[0] + t.split('/')[1]
@@ -1252,7 +1299,7 @@ class EthCtx:
                                       'val' : self.type[t]['val'],
                                       'attr' : {}, 'ref' : [t]}
             self.type[t]['ethname'] = nm
-            if (not self.eth_type[nm]['export'] and self.type[t]['export']):  # new export
+            if not self.eth_type[nm]['export'] and self.type[t]['export']:  # new export
                 self.eth_export_ord.append(nm)
             self.eth_type[nm]['export'] |= self.type[t]['export']
             self.eth_type[nm]['enum'] |= self.type[t]['enum']
@@ -1261,33 +1308,33 @@ class EthCtx:
             self.eth_type[nm]['no_emit'] &= self.type[t]['no_emit']
             if self.type[t]['attr'].get('STRINGS') == '$$':
                 use_ext = self.type[t]['vals_ext']
-                if (use_ext):
-                    self.eth_type[nm]['attr']['STRINGS'] = '&%s_ext' % (self.eth_vals_nm(nm))
+                if use_ext:
+                    self.eth_type[nm]['attr']['STRINGS'] = f'&{self.eth_vals_nm(nm)}_ext'
                 else:
                     if self.eth_type[nm]['val'].type == 'IntegerType' \
                        and self.eth_type[nm]['val'].HasConstraint() \
                        and self.eth_type[nm]['val'].constr.Needs64b(self):
-                        self.eth_type[nm]['attr']['STRINGS'] = 'VALS64(%s)' % (self.eth_vals_nm(nm))
+                        self.eth_type[nm]['attr']['STRINGS'] = f'VALS64({self.eth_vals_nm(nm)})'
                     else:
-                        self.eth_type[nm]['attr']['STRINGS'] = 'VALS(%s)' % (self.eth_vals_nm(nm))
+                        self.eth_type[nm]['attr']['STRINGS'] = f'VALS({self.eth_vals_nm(nm)})'
             self.eth_type[nm]['attr'].update(self.conform.use_item('ETYPE_ATTR', nm))
         for t in self.eth_type_ord:
             bits = self.eth_type[t]['val'].eth_named_bits()
-            if (bits):
+            if bits:
                 for (val, id) in bits:
                     self.named_bit.append({'name' : id, 'val' : val,
-                                            'ethname' : 'hf_%s_%s_%s' % (self.eproto, t, asn2c(id)),
+                                            'ethname' : f'hf_{self.eproto}_{t}_{asn2c(id)}',
                                             'ftype'   : 'FT_BOOLEAN', 'display' : '8',
                                             'strings' : 'NULL',
                                             'bitmask' : '0x'+('80','40','20','10','08','04','02','01')[val%8]})
             if self.eth_type[t]['val'].eth_need_tree():
-                self.eth_type[t]['tree'] = "ett_%s_%s" % (self.eth_type[t]['proto'], t)
+                self.eth_type[t]['tree'] = "ett_{}_{}".format(self.eth_type[t]['proto'], t)
             else:
                 self.eth_type[t]['tree'] = None
 
         #--- register values from enums ------------
         for t in self.eth_type_ord:
-            if (self.eth_type[t]['val'].eth_has_enum(t, self)):
+            if self.eth_type[t]['val'].eth_has_enum(t, self):
                 self.eth_type[t]['val'].reg_enum_vals(t, self)
 
         #--- value dependencies -------------------
@@ -1319,9 +1366,9 @@ class EthCtx:
                                    'ref' : []}
             self.value[v]['ethname'] = nm
         for v in self.value_ord:
-            if (self.value[v]['ethname']):
+            if self.value[v]['ethname']:
                 continue
-            if (self.value[v]['no_emit']):
+            if self.value[v]['no_emit']:
                 continue
             nm = asn2c(v)
             self.eth_value[nm] = { 'import' : None,
@@ -1339,9 +1386,9 @@ class EthCtx:
                 nm = f.split('/')[-1]
             nm = self.conform.use_item('FIELD_RENAME', f, val_dflt=nm)
             nm = asn2c(nm)
-            if (self.field[f]['pdu']):
+            if self.field[f]['pdu']:
                 nm += '_PDU'
-                if (not self.merge_modules or self.field[f]['pdu']['export']):
+                if not self.merge_modules or self.field[f]['pdu']['export']:
                     nm = self.eproto + '_' + nm
             t = self.field[f]['type']
             if t in self.type:
@@ -1370,27 +1417,27 @@ class EthCtx:
                         self.eth_hf_dupl[nm] = {self.eth_hf[nm]['ethtype']+self.eth_hf[nm]['modified'] : nm, \
                                                 ethtypemod : nmx}
                         nm = nmx
-            if (self.field[f]['pdu']):
+            if self.field[f]['pdu']:
                 self.eth_hfpdu_ord.append(nm)
             else:
                 self.eth_hf_ord.append(nm)
-            fullname = 'hf_%s_%s' % (self.eproto, nm)
+            fullname = f'hf_{self.eproto}_{nm}'
             attr = self.eth_get_type_attr(self.field[f]['type']).copy()
             attr.update(self.field[f]['attr'])
-            if (self.NAPI() and 'NAME' in attr):
+            if self.NAPI() and 'NAME' in attr:
                 attr['NAME'] += self.field[f]['idx']
             attr.update(self.conform.use_item('EFIELD_ATTR', nm))
             use_vals_ext = self.eth_type[ethtype].get('vals_ext')
-            if (use_vals_ext):
+            if use_vals_ext:
                 attr['DISPLAY'] += '|BASE_EXT_STRING'
             self.eth_hf[nm] = {'fullname' : fullname, 'pdu' : self.field[f]['pdu'],
                                'ethtype' : ethtype, 'modified' : self.field[f]['modified'],
                                'attr' : attr.copy(),
                                'ref' : [f]}
             self.field[f]['ethname'] = nm
-        if (self.dummy_eag_field):
+        if self.dummy_eag_field:
             # Prepending "dummy_" avoids matching checkhf.pl.
-            self.dummy_eag_field = 'dummy_hf_%s_%s' % (self.eproto, self.dummy_eag_field)
+            self.dummy_eag_field = f'dummy_hf_{self.eproto}_{self.dummy_eag_field}'
         #--- type dependencies -------------------
         (self.eth_type_ord1, self.eth_dep_cycle) = dependency_compute(self.type_ord, self.type_dep, map_fn = lambda t: self.type[t]['ethname'], ignore_fn = lambda t: self.type[t]['import'])
         i = 0
@@ -1437,8 +1484,8 @@ class EthCtx:
     def eth_vals_nm(self, tname):
         out = ""
         if (not self.eth_type[tname]['export'] & EF_NO_PROT):
-            out += "%s_" % (self.eproto)
-        out += "%s_vals" % (tname)
+            out += f"{self.eproto}_"
+        out += f"{tname}_vals"
         return out
 
     #--- eth_vals ---------------------------------------------------------------
@@ -1446,7 +1493,7 @@ class EthCtx:
         out = ""
         has_enum = self.eth_type[tname]['enum'] & EF_ENUM
         use_ext = self.eth_type[tname]['vals_ext']
-        if (use_ext):
+        if use_ext:
             vals.sort(key=lambda vals_entry: int(vals_entry[0]))
         if (not self.eth_type[tname]['export'] & EF_VALS):
             out += 'static '
@@ -1454,9 +1501,9 @@ class EthCtx:
             out += 'static '
         if self.eth_type[tname]['val'].HasConstraint() and self.eth_type[tname]['val'].constr.Needs64b(self) \
            and self.eth_type[tname]['val'].type == 'IntegerType':
-            out += "const val64_string %s[] = {\n" % (self.eth_vals_nm(tname))
+            out += f"const val64_string {self.eth_vals_nm(tname)}[] = {{\n"
         else:
-            out += "const value_string %s[] = {\n" % (self.eth_vals_nm(tname))
+            out += f"const value_string {self.eth_vals_nm(tname)}[] = {{\n"
         for (val, id) in vals:
             if (has_enum):
                 vval = self.eth_enum_item(tname, id)
@@ -1464,26 +1511,26 @@ class EthCtx:
                 vval = val
             out += '  { %3s, "%s" },\n' % (vval, id)
         out += "  { 0, NULL }\n};\n"
-        if (use_ext):
-            out += "\nstatic value_string_ext %s_ext = VALUE_STRING_EXT_INIT(%s);\n" % (self.eth_vals_nm(tname), self.eth_vals_nm(tname))
+        if use_ext:
+            out += f"\nstatic value_string_ext {self.eth_vals_nm(tname)}_ext = VALUE_STRING_EXT_INIT({self.eth_vals_nm(tname)});\n"
         return out
 
     #--- eth_enum_prefix ------------------------------------------------------------
     def eth_enum_prefix(self, tname, type=False):
         out = ""
-        if (self.eth_type[tname]['export'] & EF_ENUM):
+        if self.eth_type[tname]['export'] & EF_ENUM:
             no_prot = self.eth_type[tname]['export'] & EF_NO_PROT
         else:
             no_prot = self.eth_type[tname]['enum'] & EF_NO_PROT
-        if (not no_prot):
+        if not no_prot:
             out += self.eproto
         if ((not self.eth_type[tname]['enum'] & EF_NO_TYPE) or type):
-            if (out):
+            if out:
                 out += '_'
             out += tname
-        if (self.eth_type[tname]['enum'] & EF_UCASE):
+        if self.eth_type[tname]['enum'] & EF_UCASE:
             out = out.upper()
-        if (out):
+        if out:
             out += '_'
         return out
 
@@ -1504,20 +1551,20 @@ class EthCtx:
     #--- eth_enum ---------------------------------------------------------------
     def eth_enum(self, tname, vals):
         out = ""
-        if (self.eth_type[tname]['enum'] & EF_DEFINE):
-            out += "/* enumerated values for %s */\n" % (tname)
+        if self.eth_type[tname]['enum'] & EF_DEFINE:
+            out += f"/* enumerated values for {tname} */\n"
             for (val, id) in vals:
                 out += '#define %-12s %3s\n' % (self.eth_enum_item(tname, id), val)
         else:
-            out += "typedef enum _%s {\n" % (self.eth_enum_nm(tname))
+            out += f"typedef enum _{self.eth_enum_nm(tname)} {{\n"
             first_line = 1
             for (val, id) in vals:
-                if (first_line == 1):
+                if first_line == 1:
                     first_line = 0
                 else:
                     out += ",\n"
                 out += '  %-12s = %3s' % (self.eth_enum_item(tname, id), val)
-            out += "\n} %s;\n" % (self.eth_enum_nm(tname))
+            out += f"\n}} {self.eth_enum_nm(tname)};\n"
         return out
 
     #--- eth_bits ---------------------------------------------------------------
@@ -1526,7 +1573,7 @@ class EthCtx:
         out += "static int * const "
         out += "%(TABLE)s[] = {\n"
         for (val, id) in bits:
-            out += '  &hf_%s_%s_%s,\n' % (self.eproto, tname, asn2c(id))
+            out += f'  &hf_{self.eproto}_{tname}_{asn2c(id)},\n'
         out += "  NULL\n};\n"
         return out
 
@@ -1536,28 +1583,28 @@ class EthCtx:
         if (not self.eth_type[tname]['export'] & EF_TYPE):
             out += 'static '
         out += "unsigned "
-        if (self.Ber()):
-            out += "dissect_%s_%s(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_)" % (self.eth_type[tname]['proto'], tname)
-        elif (self.Per() or self.Oer()):
-            out += "dissect_%s_%s(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_)" % (self.eth_type[tname]['proto'], tname)
+        if self.Ber():
+            out += "dissect_{}_{}(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_)".format(self.eth_type[tname]['proto'], tname)
+        elif self.Per() or self.Oer():
+            out += "dissect_{}_{}(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_)".format(self.eth_type[tname]['proto'], tname)
         out += ";\n"
         return out
 
     #--- eth_fn_call ------------------------------------------------------------
     def eth_fn_call(self, fname, ret=None, indent=2, par=None):
         out = indent * ' '
-        if (ret):
-            if (ret == 'return'):
+        if ret:
+            if ret == 'return':
                 out += 'return '
             else:
                 out += ret + ' = '
         out += fname + '('
         ind = len(out)
         for i in range(len(par)):
-            if (i>0):
+            if i>0:
                 out += ind * ' '
             out += ', '.join(par[i])
-            if (i<(len(par)-1)):
+            if i<(len(par)-1):
                 out += ',\n'
         out += ');\n'
         return out
@@ -1575,10 +1622,10 @@ class EthCtx:
         if (not self.eth_type[tname]['export'] & EF_TYPE):
             out += 'static '
         out += "unsigned\n"
-        if (self.Ber()):
-            out += "dissect_%s_%s(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {\n" % (self.eth_type[tname]['proto'], tname)
-        elif (self.Per() or self.Oer()):
-            out += "dissect_%s_%s(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {\n" % (self.eth_type[tname]['proto'], tname)
+        if self.Ber():
+            out += "dissect_{}_{}(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {{\n".format(self.eth_type[tname]['proto'], tname)
+        elif self.Per() or self.Oer():
+            out += "dissect_{}_{}(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {{\n".format(self.eth_type[tname]['proto'], tname)
         #if self.conform.get_fn_presence(tname):
         #  out += self.conform.get_fn_text(tname, 'FN_HDR')
         #el
@@ -1652,7 +1699,7 @@ class EthCtx:
     def eth_out_pdu_decl(self, f):
         #t = self.eth_hf[f]['ethtype']
         out = ''
-        if (not self.eth_hf[f]['pdu']['export']):
+        if not self.eth_hf[f]['pdu']['export']:
             out += 'static '
         out += 'int '
         out += 'dissect_'+f+'(tvbuff_t *tvb _U_, packet_info *pinfo _U_, proto_tree *tree _U_, void *data _U_);\n'
@@ -1664,13 +1711,13 @@ class EthCtx:
             return
         fx = self.output.file_open('hf')
         for f in (self.eth_hfpdu_ord + self.eth_hf_ord):
-            fx.write("%-50s/* %s */\n" % ("static int %s;  " % (self.eth_hf[f]['fullname']), self.eth_hf[f]['ethtype']))
-        if (self.named_bit):
+            fx.write("%-50s/* %s */\n" % ("static int {};  ".format(self.eth_hf[f]['fullname']), self.eth_hf[f]['ethtype']))
+        if self.named_bit:
             fx.write('/* named bits */\n')
         for nb in self.named_bit:
-            fx.write("static int %s;\n" % (nb['ethname']))
-        if (self.dummy_eag_field):
-            fx.write("static int %s; /* never registered */\n" % (self.dummy_eag_field))
+            fx.write("static int {};\n".format(nb['ethname']))
+        if self.dummy_eag_field:
+            fx.write(f"static int {self.dummy_eag_field}; /* never registered */\n")
         self.output.file_close(fx)
 
     #--- eth_output_hf_arr ------------------------------------------------------
@@ -1696,27 +1743,27 @@ class EthCtx:
                tquoted_lower.replace("t_", "") == namelower:
                 blurb = 'NULL'
             else:
-                blurb = '"%s"' % (t)
+                blurb = f'"{t}"'
             attr = self.eth_hf[f]['attr'].copy()
             if attr['TYPE'] == 'FT_NONE':
-                attr['ABBREV'] = '"%s.%s_element"' % (self.proto, attr['ABBREV'])
+                attr['ABBREV'] = '"{}.{}_element"'.format(self.proto, attr['ABBREV'])
             else:
-                attr['ABBREV'] = '"%s.%s"' % (self.proto, attr['ABBREV'])
+                attr['ABBREV'] = '"{}.{}"'.format(self.proto, attr['ABBREV'])
             if 'BLURB' not in attr:
                 attr['BLURB'] = blurb
-            fx.write('    { &%s,\n' % (self.eth_hf[f]['fullname']))
-            fx.write('      { %(NAME)s, %(ABBREV)s,\n' % attr)
-            fx.write('        %(TYPE)s, %(DISPLAY)s, %(STRINGS)s, %(BITMASK)s,\n' % attr)
-            fx.write('        %(BLURB)s, HFILL }},\n' % attr)
+            fx.write('    {{ &{},\n'.format(self.eth_hf[f]['fullname']))
+            fx.write('      {{ {NAME}, {ABBREV},\n'.format(**attr))
+            fx.write('        {TYPE}, {DISPLAY}, {STRINGS}, {BITMASK},\n'.format(**attr))
+            fx.write('        {BLURB}, HFILL }}}},\n'.format(**attr))
         for nb in self.named_bit:
             flt_str = nb['ethname']
             # cut out hf_
             flt_str = flt_str[3:]
             flt_str = flt_str.replace('_' , '.')
             #print("filter string=%s" % (flt_str))
-            fx.write('    { &%s,\n' % (nb['ethname']))
-            fx.write('      { "%s", "%s",\n' % (nb['name'], flt_str))
-            fx.write('        %s, %s, %s, %s,\n' % (nb['ftype'], nb['display'], nb['strings'], nb['bitmask']))
+            fx.write('    {{ &{},\n'.format(nb['ethname']))
+            fx.write('      {{ "{}", "{}",\n'.format(nb['name'], flt_str))
+            fx.write('        {}, {}, {}, {},\n'.format(nb['ftype'], nb['display'], nb['strings'], nb['bitmask']))
             fx.write('        NULL, HFILL }},\n')
         self.output.file_close(fx)
 
@@ -1727,7 +1774,7 @@ class EthCtx:
         #fx.write("static int ett_%s;\n" % (self.eproto))
         for t in self.eth_type_ord:
             if self.eth_type[t]['tree']:
-                fx.write("static int %s;\n" % (self.eth_type[t]['tree']))
+                fx.write("static int {};\n".format(self.eth_type[t]['tree']))
                 fempty = False
         self.output.file_close(fx, discard=fempty)
 
@@ -1738,7 +1785,7 @@ class EthCtx:
         #fx.write("    &ett_%s,\n" % (self.eproto))
         for t in self.eth_type_ord:
             if self.eth_type[t]['tree']:
-                fx.write("    &%s,\n" % (self.eth_type[t]['tree']))
+                fx.write("    &{},\n".format(self.eth_type[t]['tree']))
                 fempty = False
         self.output.file_close(fx, discard=fempty)
 
@@ -1751,9 +1798,9 @@ class EthCtx:
                 if not self.eth_type[t]['export'] & EF_TABLE:
                     if self.eth_type[t]['export'] & EF_WS_DLL:
                         if self.eth_type[t]['vals_ext']:
-                            fx.write("  register_external_value_string_ext(\"%s\", &%s);\n" % (self.eth_vals_nm(t), self.eth_vals_nm(t)))
+                            fx.write(f"  register_external_value_string_ext(\"{self.eth_vals_nm(t)}\", &{self.eth_vals_nm(t)});\n")
                         else:
-                            fx.write("  register_external_value_string(\"%s\", %s);\n" % (self.eth_vals_nm(t), self.eth_vals_nm(t)))
+                            fx.write(f"  register_external_value_string(\"{self.eth_vals_nm(t)}\", {self.eth_vals_nm(t)});\n")
                         fempty = False
 
         self.output.file_close(fx, discard=fempty)
@@ -1769,13 +1816,13 @@ class EthCtx:
                     fx.write("extern ")
                     if self.eth_type[t]['val'].HasConstraint() and self.eth_type[t]['val'].constr.Needs64b(self) \
                        and self.eth_type[t]['val'].type == 'IntegerType':
-                        fx.write("const val64_string %s[];\n" % (self.eth_vals_nm(t)))
+                        fx.write(f"const val64_string {self.eth_vals_nm(t)}[];\n")
                     else:
-                        fx.write("const value_string %s[];\n" % (self.eth_vals_nm(t)))
+                        fx.write(f"const value_string {self.eth_vals_nm(t)}[];\n")
                 else:
                     fx.write(self.eth_type[t]['val'].eth_type_vals(t, self))
         for t in self.eth_export_ord:  # functions
-            if (self.eth_type[t]['export'] & EF_TYPE):
+            if self.eth_type[t]['export'] & EF_TYPE:
                 if self.eth_type[t]['export'] & EF_EXTERN:
                     if self.eth_type[t]['export'] & EF_WS_DLL:
                         fx.write("WS_DLL_PUBLIC ")
@@ -1783,7 +1830,7 @@ class EthCtx:
                         fx.write("extern ")
                 fx.write(self.eth_type_fn_h(t))
         for f in self.eth_hfpdu_ord:  # PDUs
-            if (self.eth_hf[f]['pdu'] and self.eth_hf[f]['pdu']['export']):
+            if self.eth_hf[f]['pdu'] and self.eth_hf[f]['pdu']['export']:
                 fx.write(self.eth_out_pdu_decl(f))
         self.output.file_close(fx)
 
@@ -1793,8 +1840,7 @@ class EthCtx:
         fx.write('#.MODULE\n')
         maxw = 0
         for (m, p) in self.modules:
-            if (len(m) > maxw):
-                maxw = len(m)
+            maxw = max(maxw, len(m))
         for (m, p) in self.modules:
             fx.write("%-*s  %s\n" % (maxw, m, p))
         fx.write('#.END\n\n')
@@ -1802,13 +1848,12 @@ class EthCtx:
             if self.objectclass[cls]['export']:
                 cnm = cls
                 if self.objectclass[cls]['export'] & EF_MODULE:
-                    cnm = "$%s$%s" % (self.objectclass[cls]['module'], cnm)
-                fx.write('#.CLASS %s\n' % (cnm))
+                    cnm = "${}${}".format(self.objectclass[cls]['module'], cnm)
+                fx.write(f'#.CLASS {cnm}\n')
                 maxw = 2
                 for fld in self.objectclass[cls]['val'].fields:
                     w = len(fld.fld_repr()[0])
-                    if (w > maxw):
-                        maxw = w
+                    maxw = max(maxw, w)
                 for fld in self.objectclass[cls]['val'].fields:
                     repr = fld.fld_repr()
                     fx.write('%-*s  %s\n' % (maxw, repr[0], ' '.join(repr[1:])))
@@ -1818,14 +1863,14 @@ class EthCtx:
             for t in self.eth_export_ord:  # tags
                 if (self.eth_type[t]['export'] & EF_TYPE):
                     fx.write('%-24s ' % self.eth_type[t]['ref'][0])
-                    fx.write('%s %s\n' % self.eth_type[t]['val'].GetTag(self))
+                    fx.write('{} {}\n'.format(*self.eth_type[t]['val'].GetTag(self)))
             fx.write('#.END\n\n')
         fx.write('#.TYPE_ATTR\n')
         for t in self.eth_export_ord:  # attributes
-            if (self.eth_type[t]['export'] & EF_TYPE):
+            if self.eth_type[t]['export'] & EF_TYPE:
                 tnm = self.eth_type[t]['ref'][0]
                 if self.eth_type[t]['export'] & EF_MODULE:
-                    tnm = "$%s$%s" % (self.type[tnm]['module'], tnm)
+                    tnm = "${}${}".format(self.type[tnm]['module'], tnm)
                 fx.write('%-24s ' % tnm)
                 attr = self.eth_get_type_attr(self.eth_type[t]['ref'][0]).copy()
                 fx.write('TYPE = %(TYPE)-9s  DISPLAY = %(DISPLAY)-9s  STRINGS = %(STRINGS)s  BITMASK = %(BITMASK)s\n' % attr)
@@ -1849,7 +1894,7 @@ class EthCtx:
 
     #--- eth_output_valexp ------------------------------------------------------
     def eth_output_valexp(self):
-        if (not len(self.eth_vexport_ord)):
+        if not len(self.eth_vexport_ord):
             return
         fx = self.output.file_open('valexp', ext='h')
         for v in self.eth_vexport_ord:
@@ -1865,7 +1910,7 @@ class EthCtx:
             t = self.eth_hf[f]['ethtype']
             impl = 'false'
             out = ''
-            if (not self.eth_hf[f]['pdu']['export']):
+            if not self.eth_hf[f]['pdu']['export']:
                 out += 'static '
             out += 'int '
             out += 'dissect_'+f+'(tvbuff_t *tvb _U_, packet_info *pinfo _U_, proto_tree *tree _U_, void *data _U_) {\n'
@@ -1874,27 +1919,27 @@ class EthCtx:
             out += '  unsigned offset = 0;\n'
             off_par = 'offset'
             ret_par = 'offset'
-            if (self.Per()):
-                if (self.Aligned()):
+            if self.Per():
+                if self.Aligned():
                     aligned = 'true'
                 else:
                     aligned = 'false'
                 out += "  asn1_ctx_t asn1_ctx;\n"
                 out += self.eth_fn_call('asn1_ctx_init', par=(('&asn1_ctx', 'ASN1_ENC_PER', aligned, 'pinfo'),))
-            if (self.Ber()):
+            if self.Ber():
                 out += "  asn1_ctx_t asn1_ctx;\n"
                 out += self.eth_fn_call('asn1_ctx_init', par=(('&asn1_ctx', 'ASN1_ENC_BER', 'true', 'pinfo'),))
                 par=((impl, 'tvb', off_par,'&asn1_ctx', 'tree', self.eth_hf[f]['fullname']),)
-            elif (self.Per()):
+            elif self.Per():
                 par=(('tvb', off_par, '&asn1_ctx', 'tree', self.eth_hf[f]['fullname']),)
-            elif (self.Oer()):
+            elif self.Oer():
                 out += "  asn1_ctx_t asn1_ctx;\n"
                 out += self.eth_fn_call('asn1_ctx_init', par=(('&asn1_ctx', 'ASN1_ENC_OER', 'true', 'pinfo'),))
                 par=(('tvb', off_par,'&asn1_ctx', 'tree', self.eth_hf[f]['fullname']),)
             else:
                 par=((),)
-            out += self.eth_fn_call('dissect_%s_%s' % (self.eth_type[t]['proto'], t), ret=ret_par, par=par)
-            if (self.Per()):
+            out += self.eth_fn_call(self.eth_type_fn(t), ret=ret_par, par=par)
+            if self.Per():
                 out += '  offset += 7; offset >>= 3;\n'
             out += '  return offset;\n'
             out += '}\n'
@@ -1902,10 +1947,10 @@ class EthCtx:
         #end out_pdu()
         fx = self.output.file_open('fn')
         pos = fx.tell()
-        if (len(self.eth_hfpdu_ord)):
+        if len(self.eth_hfpdu_ord):
             first_decl = True
             for f in self.eth_hfpdu_ord:
-                if (self.eth_hf[f]['pdu'] and self.eth_hf[f]['pdu']['need_decl']):
+                if self.eth_hf[f]['pdu'] and self.eth_hf[f]['pdu']['need_decl']:
                     if first_decl:
                         fx.write('/*--- PDUs declarations ---*/\n')
                         first_decl = False
@@ -1921,7 +1966,7 @@ class EthCtx:
                 if self.dep_cycle_eth_type[t][0] != i:
                     i += 1
                     continue
-                fx.write(''.join(['/* %s */\n' % ' -> '.join(self.eth_dep_cycle[i]) for i in self.dep_cycle_eth_type[t]]))
+                fx.write(''.join(['/* {} */\n'.format(' -> '.join(self.eth_dep_cycle[i])) for i in self.dep_cycle_eth_type[t]]))
                 if not self.eth_type[t]['export'] & EF_TYPE:
                     fx.write(self.eth_type_fn_h(t))
                 else:
@@ -1938,9 +1983,9 @@ class EthCtx:
                 elif self.eth_type[t]['user_def'] & EF_VALS:
                     if self.eth_type[t]['val'].HasConstraint() and self.eth_type[t]['val'].constr.Needs64b(self) \
                        and self.eth_type[t]['val'].type == 'IntegerType':
-                        fx.write("extern const val64_string %s[];\n" % (self.eth_vals_nm(t)))
+                        fx.write(f"extern const val64_string {self.eth_vals_nm(t)}[];\n")
                     else:
-                        fx.write("extern const value_string %s[];\n" % (self.eth_vals_nm(t)))
+                        fx.write(f"extern const value_string {self.eth_vals_nm(t)}[];\n")
                 elif (self.eth_type[t]['export'] & EF_VALS) and (self.eth_type[t]['export'] & EF_TABLE):
                     pass
                 else:
@@ -1952,12 +1997,12 @@ class EthCtx:
             else:
                 fx.write(self.eth_type[t]['val'].eth_type_fn(self.eth_type[t]['proto'], t, self))
             fx.write('\n')
-        if (len(self.eth_hfpdu_ord)):
+        if len(self.eth_hfpdu_ord):
             fx.write('/*--- PDUs ---*/\n\n')
             for f in self.eth_hfpdu_ord:
-                if (self.eth_hf[f]['pdu']):
-                    if (f in self.emitted_pdu):
-                        fx.write("  /* %s already emitted */\n" % (f))
+                if self.eth_hf[f]['pdu']:
+                    if f in self.emitted_pdu:
+                        fx.write(f"  /* {f} already emitted */\n")
                     else:
                         fx.write(out_pdu(f))
                         self.emitted_pdu[f] = True
@@ -1971,11 +2016,11 @@ class EthCtx:
         fempty = True
         for f in self.eth_hfpdu_ord:
             pdu = self.eth_hf[f]['pdu']
-            if (pdu and pdu['reg'] and not pdu['hidden']):
+            if pdu and pdu['reg'] and not pdu['hidden']:
                 dis = self.proto
-                if (pdu['reg'] != '.'):
+                if pdu['reg'] != '.':
                     dis += '.' + pdu['reg']
-                fx.write('static dissector_handle_t %s_handle;\n' % (asn2c(dis)))
+                fx.write(f'static dissector_handle_t {asn2c(dis)}_handle;\n')
                 fempty = False
         fx.write('\n')
         self.output.file_close(fx, discard=fempty)
@@ -1986,16 +2031,16 @@ class EthCtx:
         fempty = True
         for f in self.eth_hfpdu_ord:
             pdu = self.eth_hf[f]['pdu']
-            if (pdu and pdu['reg']):
+            if pdu and pdu['reg']:
                 new_prefix = ''
-                if (pdu['new']):
+                if pdu['new']:
                     new_prefix = 'new_'
                 dis = self.proto
-                if (pdu['reg'] != '.'):
+                if pdu['reg'] != '.':
                     dis += '.' + pdu['reg']
-                fx.write('  %sregister_dissector("%s", dissect_%s, proto_%s);\n' % (new_prefix, dis, f, self.eproto))
-                if (not pdu['hidden']):
-                    fx.write('  %s_handle = find_dissector("%s");\n' % (asn2c(dis), dis))
+                fx.write(f'  {new_prefix}register_dissector("{dis}", dissect_{f}, proto_{self.eproto});\n')
+                if not pdu['hidden']:
+                    fx.write(f'  {asn2c(dis)}_handle = find_dissector("{dis}");\n')
                 fempty = False
         fx.write('\n')
         self.output.file_close(fx, discard=fempty)
@@ -2011,29 +2056,29 @@ class EthCtx:
             f = self.field[reg['pdu']]['ethname']
             pdu = self.eth_hf[f]['pdu']
             new_prefix = ''
-            if (pdu['new']):
+            if pdu['new']:
                 new_prefix = 'new_'
-            if (reg['rtype'] in ('NUM', 'STR')):
+            if reg['rtype'] in ('NUM', 'STR'):
                 rstr = ''
-                if (reg['rtype'] == 'STR'):
+                if reg['rtype'] == 'STR':
                     rstr = 'string'
                 else:
                     rstr = 'uint'
-                if (pdu['reg']):
+                if pdu['reg']:
                     dis = self.proto
-                    if (pdu['reg'] != '.'):
+                    if pdu['reg'] != '.':
                         dis += '.' + pdu['reg']
-                    if (not pdu['hidden']):
-                        hnd = '%s_handle' % (asn2c(dis))
+                    if not pdu['hidden']:
+                        hnd = f'{asn2c(dis)}_handle'
                     else:
-                        hnd = 'find_dissector("%s")' % (dis)
+                        hnd = f'find_dissector("{dis}")'
                 else:
-                    hnd = '%screate_dissector_handle(dissect_%s, proto_%s)' % (new_prefix, f, self.eproto)
+                    hnd = f'{new_prefix}create_dissector_handle(dissect_{f}, proto_{self.eproto})'
                 rport = self.value_get_eth(reg['rport'])
-                fx.write('  dissector_add_%s("%s", %s, %s);\n' % (rstr, reg['rtable'], rport, hnd))
-            elif (reg['rtype'] in ('BER', 'PER', 'OER')):
+                fx.write('  dissector_add_{}("{}", {}, {});\n'.format(rstr, reg['rtable'], rport, hnd))
+            elif reg['rtype'] in ('BER', 'PER', 'OER'):
                 roid = self.value_get_eth(reg['roid'])
-                fx.write('  %sregister_%s_oid_dissector(%s, dissect_%s, proto_%s, %s);\n' % (new_prefix, reg['rtype'].lower(), roid, f, self.eproto, reg['roidname']))
+                fx.write('  {}register_{}_oid_dissector({}, dissect_{}, proto_{}, {});\n'.format(new_prefix, reg['rtype'].lower(), roid, f, self.eproto, reg['roidname']))
             fempty = False
         fx.write('\n')
         self.output.file_close(fx, discard=fempty)
@@ -2050,12 +2095,12 @@ class EthCtx:
             f = self.field[reg['pdu']]['ethname']
             pdu = self.eth_hf[f]['pdu']
             new_prefix = ''
-            if (pdu['new']):
+            if pdu['new']:
                 new_prefix = 'new_'
             if first_decl:
                 fx.write('  /*--- Syntax registrations ---*/\n')
                 first_decl = False
-            fx.write('  %sregister_ber_syntax_dissector(%s, proto_%s, dissect_%s_PDU);\n' % (new_prefix, k, self.eproto, reg['pdu']))
+            fx.write('  {}register_ber_syntax_dissector({}, proto_{}, dissect_{}_PDU);\n'.format(new_prefix, k, self.eproto, reg['pdu']))
             fempty=False
         self.output.file_close(fx, discard=fempty)
 
@@ -2094,7 +2139,7 @@ class EthCtx:
                 flds.append(f)
             objs = {}
             objs_ord = []
-            if (cls in self.oassign_cls):
+            if cls in self.oassign_cls:
                 for ident in self.oassign_cls[cls]:
                     obj = self.get_obj_repr(ident, flds, not_flds)
                     if not obj:
@@ -2103,26 +2148,26 @@ class EthCtx:
                     obj['_DICT'] = str(obj)
                     objs[ident] = obj
                     objs_ord.append(ident)
-                if (sort_flds):
+                if sort_flds:
                     # Sort identifiers according to the matching object in objs.
                     # The order is determined by sort_flds, keys prefixed by a
                     # '#' are compared numerically.
                     def obj_key_fn(name):
                         obj = objs[name]
-                        return list(
+                        return [
                             int(obj[f[1:]]) if f[0] == '#' else obj[f]
                             for f in sort_flds
-                        )
+                        ]
                     objs_ord.sort(key=obj_key_fn)
                 for ident in objs_ord:
                     obj = objs[ident]
                     try:
                         text = rep['text'] % obj
                     except (KeyError):
-                        raise sys.exc_info()[0]("%s:%s invalid key %s for information object %s of %s" % (rep['fn'], rep['lineno'], sys.exc_info()[1], ident, var))
+                        raise sys.exc_info()[0]("{}:{} invalid key {} for information object {} of {}".format(rep['fn'], rep['lineno'], sys.exc_info()[1], ident, var))
                     fx.write(text)
             else:
-                fx.write("/* Unknown or empty loop list %s */\n" % (var))
+                fx.write(f"/* Unknown or empty loop list {var} */\n")
         else:
             fx.write(rep['text'])
         if rep['type'] == 'FTR':
@@ -2158,12 +2203,12 @@ class EthCtx:
             print("\n# Assignments")
             for a in self.assign_ord:
                 v = ' '
-                if (self.assign[a]['virt']):
+                if self.assign[a]['virt']:
                     v = '*'
-                print('{} {}'.format(v, a))
+                print(f'{v} {a}')
             print("\n# Value assignments")
             for a in self.vassign_ord:
-                print(' {}'.format(a))
+                print(f' {a}')
             print("\n# Information object assignments")
             for a in self.oassign_ord:
                 print(" %-12s (%s)" % (a, self.oassign[a].cls))
@@ -2246,7 +2291,7 @@ class EthCtx:
                 print(' -> '.join(c))
         self.dupl_report()
         self.output.outnm = self.outnm_opt
-        if (not self.output.outnm):
+        if not self.output.outnm:
             self.output.outnm = self.proto
             self.output.outnm = self.output.outnm.replace('.', '-')
         if not self.justexpcnf:
@@ -2376,7 +2421,7 @@ class EthCnf:
         return key in self.table[table]
 
     def copy_item(self, table, dst_key, src_key):
-        if (src_key in self.table[table]):
+        if src_key in self.table[table]:
             self.table[table][dst_key] = self.table[table][src_key]
 
     def check_item_value(self, table, key, **kw):
@@ -2394,7 +2439,7 @@ class EthCnf:
     def omit_assignment(self, type, ident, module):
         if self.ectx.conform.use_item('OMIT_ASSIGNMENT', ident):
             return True
-        mident = "$%s$%s" % (module, ident)
+        mident = f"${module}${ident}"
         if self.ectx.conform.use_item('OMIT_ASSIGNMENT', mident):
             return True
         if self.ectx.conform.use_item('OMIT_ASSIGNMENT', '*') or \
@@ -2407,7 +2452,7 @@ class EthCnf:
     def add_fn_line(self, name, ctx, line, fn, lineno):
         if name not in self.fn:
             self.fn[name] = {'FN_HDR' : None, 'FN_FTR' : None, 'FN_BODY' : None}
-        if (self.fn[name][ctx]):
+        if self.fn[name][ctx]:
             self.fn[name][ctx]['text'] += line
         else:
             self.fn[name][ctx] = {'text' : line, 'used' : False,
@@ -2419,71 +2464,69 @@ class EthCnf:
     def get_fn_body_presence(self, name):
         return name in self.fn and self.fn[name]['FN_BODY']
     def get_fn_text(self, name, ctx):
-        if (name not in self.fn):
+        if name not in self.fn:
             return ''
-        if (not self.fn[name][ctx]):
+        if not self.fn[name][ctx]:
             return ''
         self.fn[name][ctx]['used'] = True
         out = self.fn[name][ctx]['text']
-        if (not self.suppress_line):
+        if not self.suppress_line:
             out = '#line %u "%s"\n%s\n' % (self.fn[name][ctx]['lineno'], rel_dissector_path(self.fn[name][ctx]['fn']), out)
         return out
 
     def add_pdu(self, par, fn, lineno):
         #print "add_pdu(par=%s, %s, %d)" % (str(par), fn, lineno)
         (reg, hidden) = (None, False)
-        if (len(par) > 1):
+        if len(par) > 1:
             reg = par[1]
-        if (reg and reg[0]=='@'):
+        if reg and reg[0]=='@':
             (reg, hidden) = (reg[1:], True)
         attr = {'new' : False, 'reg' : reg, 'hidden' : hidden, 'need_decl' : False, 'export' : False}
         self.add_item('PDU', par[0], attr=attr, fn=fn, lineno=lineno)
-        return
 
     def add_syntax(self, par, fn, lineno):
         #print "add_syntax(par=%s, %s, %d)" % (str(par), fn, lineno)
-        if( (len(par) >=2)):
+        if len(par) >= 2:
             name = par[1]
         else:
             name = '"'+par[0]+'"'
         attr = { 'pdu' : par[0] }
         self.add_item('SYNTAX', name, attr=attr, fn=fn, lineno=lineno)
-        return
 
     def add_register(self, pdu, par, fn, lineno):
         #print "add_register(pdu=%s, par=%s, %s, %d)" % (pdu, str(par), fn, lineno)
-        if (par[0] in ('N', 'NUM')):
+        if par[0] in ('N', 'NUM'):
             rtype = 'NUM'
             (pmin, pmax) = (2, 2)
-        elif (par[0] in ('S', 'STR')):
+        elif par[0] in ('S', 'STR'):
             rtype = 'STR'
             (pmin, pmax) = (2, 2)
-        elif (par[0] in ('B', 'BER')):
+        elif par[0] in ('B', 'BER'):
             rtype = 'BER'
             (pmin, pmax) = (1, 2)
-        elif (par[0] in ('P', 'PER')):
+        elif par[0] in ('P', 'PER'):
             rtype = 'PER'
             (pmin, pmax) = (1, 2)
-        elif (par[0] in ('O', 'OER')):
+        elif par[0] in ('O', 'OER'):
             rtype = 'OER'
             (pmin, pmax) = (1, 2)
         else:
-            warnings.warn_explicit("Unknown registration type '%s'" % (par[2]), UserWarning, fn, lineno)
+            warnings.warn_explicit(f"Unknown registration type '{par[2]}'", UserWarning, fn, lineno)
             return
-        if ((len(par)-1) < pmin):
+        if (len(par)-1) < pmin:
             warnings.warn_explicit("Too few parameters for %s registration type. At least %d parameters are required" % (rtype, pmin), UserWarning, fn, lineno)
             return
-        if ((len(par)-1) > pmax):
+        if (len(par)-1) > pmax:
             warnings.warn_explicit("Too many parameters for %s registration type. Only %d parameters are allowed" % (rtype, pmax), UserWarning, fn, lineno)
         attr = {'pdu' : pdu, 'rtype' : rtype}
-        if (rtype in ('NUM', 'STR')):
+        if rtype in ('NUM', 'STR'):
             attr['rtable'] = par[1]
             attr['rport'] = par[2]
             rkey = '/'.join([rtype, attr['rtable'], attr['rport']])
-        elif (rtype in ('BER', 'PER', 'OER')):
+        elif rtype in ('BER', 'PER', 'OER'):
             attr['roid'] = par[1]
             attr['roidname'] = '""'
-            if (len(par)>=3):
+            if len(par)>=3:
                 attr['roidname'] = par[2]
             elif attr['roid'][0] != '"':
                 attr['roidname'] = '"' + attr['roid'] + '"'
@@ -2628,34 +2671,34 @@ class EthCnf:
                     if not par:
                         continue
                     p = 1
-                    if (par[0] == 'WITH_VALS'):
+                    if par[0] == 'WITH_VALS':
                         default_flags |= EF_TYPE|EF_VALS
-                    elif (par[0] == 'WITHOUT_VALS'):
+                    elif par[0] == 'WITHOUT_VALS':
                         default_flags |= EF_TYPE
                         default_flags &= ~EF_VALS
-                    elif (par[0] == 'ONLY_VALS'):
+                    elif par[0] == 'ONLY_VALS':
                         default_flags &= ~EF_TYPE
                         default_flags |= EF_VALS
-                    elif (ctx == 'EXPORTS'):
+                    elif ctx == 'EXPORTS':
                         p = 0
                     else:
-                        warnings.warn_explicit("Unknown parameter value '%s'" % (par[0]), UserWarning, fn, lineno)
+                        warnings.warn_explicit(f"Unknown parameter value '{par[0]}'", UserWarning, fn, lineno)
                     for i in range(p, len(par)):
-                        if (par[i] == 'ONLY_ENUM'):
+                        if par[i] == 'ONLY_ENUM':
                             default_flags &= ~(EF_TYPE|EF_VALS)
                             default_flags |= EF_ENUM
-                        elif (par[i] == 'WITH_ENUM'):
+                        elif par[i] == 'WITH_ENUM':
                             default_flags |= EF_ENUM
-                        elif (par[i] == 'VALS_WITH_TABLE'):
+                        elif par[i] == 'VALS_WITH_TABLE':
                             default_flags |= EF_TABLE
-                        elif (par[i] == 'WS_DLL'):
+                        elif par[i] == 'WS_DLL':
                             default_flags |= EF_WS_DLL
-                        elif (par[i] == 'EXTERN'):
+                        elif par[i] == 'EXTERN':
                             default_flags |= EF_EXTERN
-                        elif (par[i] == 'NO_PROT_PREFIX'):
+                        elif par[i] == 'NO_PROT_PREFIX':
                             default_flags |= EF_NO_PROT
                         else:
-                            warnings.warn_explicit("Unknown parameter value '%s'" % (par[i]), UserWarning, fn, lineno)
+                            warnings.warn_explicit(f"Unknown parameter value '{par[i]}'", UserWarning, fn, lineno)
                 elif result.group('name') in ('MAKE_ENUM', 'MAKE_DEFINES'):
                     ctx = result.group('name')
                     default_flags = EF_ENUM
@@ -2664,27 +2707,27 @@ class EthCnf:
                     if ctx == 'MAKE_DEFINES':
                         default_flags |= EF_DEFINE|EF_UCASE|EF_NO_TYPE
                     par = get_par(line[result.end():], 0, 3, fn=fn, lineno=lineno)
-                    for i in range(0, len(par)):
-                        if (par[i] == 'NO_PROT_PREFIX'):
+                    for i in range(len(par)):
+                        if par[i] == 'NO_PROT_PREFIX':
                             default_flags |= EF_NO_PROT
-                        elif (par[i] == 'PROT_PREFIX'):
+                        elif par[i] == 'PROT_PREFIX':
                             default_flags &= ~ EF_NO_PROT
-                        elif (par[i] == 'NO_TYPE_PREFIX'):
+                        elif par[i] == 'NO_TYPE_PREFIX':
                             default_flags |= EF_NO_TYPE
-                        elif (par[i] == 'TYPE_PREFIX'):
+                        elif par[i] == 'TYPE_PREFIX':
                             default_flags &= ~ EF_NO_TYPE
-                        elif (par[i] == 'UPPER_CASE'):
+                        elif par[i] == 'UPPER_CASE':
                             default_flags |= EF_UCASE
-                        elif (par[i] == 'NO_UPPER_CASE'):
+                        elif par[i] == 'NO_UPPER_CASE':
                             default_flags &= ~EF_UCASE
                         else:
-                            warnings.warn_explicit("Unknown parameter value '%s'" % (par[i]), UserWarning, fn, lineno)
+                            warnings.warn_explicit(f"Unknown parameter value '{par[i]}'", UserWarning, fn, lineno)
                 elif result.group('name') == 'USE_VALS_EXT':
                     ctx = result.group('name')
                     default_flags = 0xFF
                 elif result.group('name') == 'FN_HDR':
                     minp = 1
-                    if (ctx in ('FN_PARS',)) and name:
+                    if ctx in ('FN_PARS',) and name:
                         minp = 0
                     par = get_par(line[result.end():], minp, 1, fn=fn, lineno=lineno)
                     if (not par) and (minp > 0):
@@ -2694,7 +2737,7 @@ class EthCnf:
                         name = par[0]
                 elif result.group('name') == 'FN_FTR':
                     minp = 1
-                    if (ctx in ('FN_PARS','FN_HDR')) and name:
+                    if ctx in ('FN_PARS','FN_HDR') and name:
                         minp = 0
                     par = get_par(line[result.end():], minp, 1, fn=fn, lineno=lineno)
                     if (not par) and (minp > 0):
@@ -2729,7 +2772,7 @@ class EthCnf:
                     name = par[0]
                     add_class_ident(name)
                     if not name.split('$')[-1].isupper():
-                        warnings.warn_explicit("No lower-case letters shall be included in information object class name (%s)" % (name),
+                        warnings.warn_explicit(f"No lower-case letters shall be included in information object class name ({name})",
                                                 UserWarning, fn, lineno)
                 elif result.group('name') == 'ASSIGNED_OBJECT_IDENTIFIER':
                     par = get_par(line[result.end():], 1, 1, fn=fn, lineno=lineno)
@@ -2755,11 +2798,11 @@ class EthCnf:
                     is_imp = result.group('name') == 'IMPORT'
                     par = get_par(line[result.end():], 1, 1, fn=fn, lineno=lineno)
                     if not par:
-                        warnings.warn_explicit("%s requires parameter" % (result.group('name'),), UserWarning, fn, lineno)
+                        warnings.warn_explicit("{} requires parameter".format(result.group('name')), UserWarning, fn, lineno)
                         continue
                     fname = par[0]
                     #print "Try include: %s" % (fname)
-                    if (not os.path.exists(fname)):
+                    if not os.path.exists(fname):
                         fname = os.path.join(os.path.split(fn)[0], par[0])
                     #print "Try include: %s" % (fname)
                     i = 0
@@ -2767,7 +2810,7 @@ class EthCnf:
                         fname = os.path.join(self.include_path[i], par[0])
                         #print "Try include: %s" % (fname)
                         i += 1
-                    if (not os.path.exists(fname)):
+                    if not os.path.exists(fname):
                         if is_imp:
                             continue  # just ignore
                         else:
@@ -2778,7 +2821,7 @@ class EthCnf:
                 elif result.group('name') == 'END':
                     ctx = None
                 else:
-                    warnings.warn_explicit("Unknown directive '%s'" % (result.group('name')), UserWarning, fn, lineno)
+                    warnings.warn_explicit("Unknown directive '{}'".format(result.group('name')), UserWarning, fn, lineno)
                 continue
             if not ctx:
                 if not empty.match(line):
@@ -2801,35 +2844,35 @@ class EthCnf:
                     continue
                 flags = default_flags
                 p = 2
-                if (len(par)>=2):
-                    if (par[1] == 'WITH_VALS'):
+                if len(par)>=2:
+                    if par[1] == 'WITH_VALS':
                         flags |= EF_TYPE|EF_VALS
-                    elif (par[1] == 'WITHOUT_VALS'):
+                    elif par[1] == 'WITHOUT_VALS':
                         flags |= EF_TYPE
                         flags &= ~EF_VALS
-                    elif (par[1] == 'ONLY_VALS'):
+                    elif par[1] == 'ONLY_VALS':
                         flags &= ~EF_TYPE
                         flags |= EF_VALS
-                    elif (ctx == 'EXPORTS'):
+                    elif ctx == 'EXPORTS':
                         p = 1
                     else:
-                        warnings.warn_explicit("Unknown parameter value '%s'" % (par[1]), UserWarning, fn, lineno)
+                        warnings.warn_explicit(f"Unknown parameter value '{par[1]}'", UserWarning, fn, lineno)
                 for i in range(p, len(par)):
-                    if (par[i] == 'ONLY_ENUM'):
+                    if par[i] == 'ONLY_ENUM':
                         flags &= ~(EF_TYPE|EF_VALS)
                         flags |= EF_ENUM
-                    elif (par[i] == 'WITH_ENUM'):
+                    elif par[i] == 'WITH_ENUM':
                         flags |= EF_ENUM
-                    elif (par[i] == 'VALS_WITH_TABLE'):
+                    elif par[i] == 'VALS_WITH_TABLE':
                         flags |= EF_TABLE
-                    elif (par[i] == 'WS_DLL'):
+                    elif par[i] == 'WS_DLL':
                         flags |= EF_WS_DLL
-                    elif (par[i] == 'EXTERN'):
+                    elif par[i] == 'EXTERN':
                         flags |= EF_EXTERN
-                    elif (par[i] == 'NO_PROT_PREFIX'):
+                    elif par[i] == 'NO_PROT_PREFIX':
                         flags |= EF_NO_PROT
                     else:
-                        warnings.warn_explicit("Unknown parameter value '%s'" % (par[i]), UserWarning, fn, lineno)
+                        warnings.warn_explicit(f"Unknown parameter value '{par[i]}'", UserWarning, fn, lineno)
                 self.add_item(ctx, par[0], flag=flags, fn=fn, lineno=lineno)
             elif ctx in ('MAKE_ENUM', 'MAKE_DEFINES'):
                 if empty.match(line):
@@ -2839,20 +2882,20 @@ class EthCnf:
                     continue
                 flags = default_flags
                 for i in range(1, len(par)):
-                    if (par[i] == 'NO_PROT_PREFIX'):
+                    if par[i] == 'NO_PROT_PREFIX':
                         flags |= EF_NO_PROT
-                    elif (par[i] == 'PROT_PREFIX'):
+                    elif par[i] == 'PROT_PREFIX':
                         flags &= ~ EF_NO_PROT
-                    elif (par[i] == 'NO_TYPE_PREFIX'):
+                    elif par[i] == 'NO_TYPE_PREFIX':
                         flags |= EF_NO_TYPE
-                    elif (par[i] == 'TYPE_PREFIX'):
+                    elif par[i] == 'TYPE_PREFIX':
                         flags &= ~ EF_NO_TYPE
-                    elif (par[i] == 'UPPER_CASE'):
+                    elif par[i] == 'UPPER_CASE':
                         flags |= EF_UCASE
-                    elif (par[i] == 'NO_UPPER_CASE'):
+                    elif par[i] == 'NO_UPPER_CASE':
                         flags &= ~EF_UCASE
                     else:
-                        warnings.warn_explicit("Unknown parameter value '%s'" % (par[i]), UserWarning, fn, lineno)
+                        warnings.warn_explicit(f"Unknown parameter value '{par[i]}'", UserWarning, fn, lineno)
                 self.add_item('MAKE_ENUM', par[0], flag=flags, fn=fn, lineno=lineno)
             elif ctx == 'USE_VALS_EXT':
                 if empty.match(line):
@@ -2869,7 +2912,7 @@ class EthCnf:
                 if not par:
                     continue
                 self.add_pdu(par[0:2], fn, lineno)
-                if (len(par)>=3):
+                if len(par)>=3:
                     self.add_register(par[0], par[2:5], fn, lineno)
             elif ctx == 'SYNTAX':
                 if empty.match(line):
@@ -2895,6 +2938,8 @@ class EthCnf:
                 par = get_par(line, 2, 2, fn=fn, lineno=lineno)
                 if not par:
                     continue
+                if is_import and par[0] in self.table['MODULE']:
+                    continue  # given before the .IMPORT
                 self.add_item('MODULE', par[0], proto=par[1], fn=fn, lineno=lineno)
             elif ctx == 'IMPORT_TAG':
                 if empty.match(line):
@@ -2929,7 +2974,7 @@ class EthCnf:
                 for nm in par[2:]:
                     self.add_item('SET_TYPE', nm, type=par[0], fn=fn, lineno=lineno)
                 if not par[0][0].isupper():
-                    warnings.warn_explicit("Virtual assignment should have uppercase name (%s)" % (par[0]),
+                    warnings.warn_explicit(f"Virtual assignment should have uppercase name ({par[0]})",
                                             UserWarning, fn, lineno)
             elif ctx == 'SET_TYPE':
                 if empty.match(line):
@@ -2940,7 +2985,7 @@ class EthCnf:
                 if not self.check_item('VIRTUAL_ASSGN', par[0]):
                     self.add_item('SET_TYPE', par[0], type=par[1], fn=fn, lineno=lineno)
                 if not par[1][0].isupper():
-                    warnings.warn_explicit("Set type should have uppercase name (%s)" % (par[1]),
+                    warnings.warn_explicit(f"Set type should have uppercase name ({par[1]})",
                                             UserWarning, fn, lineno)
             elif ctx == 'ASSIGN_VALUE_TO_TYPE':
                 if empty.match(line):
@@ -2957,7 +3002,7 @@ class EthCnf:
                     continue
                 self.add_item('TYPE_RENAME', par[0], eth_name=par[1], fn=fn, lineno=lineno)
                 if not par[1][0].isupper():
-                    warnings.warn_explicit("Type should be renamed to uppercase name (%s)" % (par[1]),
+                    warnings.warn_explicit(f"Type should be renamed to uppercase name ({par[1]})",
                                             UserWarning, fn, lineno)
             elif ctx == 'FIELD_RENAME':
                 if empty.match(line):
@@ -2967,7 +3012,7 @@ class EthCnf:
                     continue
                 self.add_item('FIELD_RENAME', par[0], eth_name=par[1], fn=fn, lineno=lineno)
                 if not par[1][0].islower():
-                    warnings.warn_explicit("Field should be renamed to lowercase name (%s)" % (par[1]),
+                    warnings.warn_explicit(f"Field should be renamed to lowercase name ({par[1]})",
                                             UserWarning, fn, lineno)
             elif ctx == 'TF_RENAME':
                 if empty.match(line):
@@ -2979,11 +3024,11 @@ class EthCnf:
                 tmpl = par[1][0].lower() + par[1][1:]
                 self.add_item('TYPE_RENAME', par[0], eth_name=tmpu, fn=fn, lineno=lineno)
                 if not tmpu[0].isupper():
-                    warnings.warn_explicit("Type should be renamed to uppercase name (%s)" % (par[1]),
+                    warnings.warn_explicit(f"Type should be renamed to uppercase name ({par[1]})",
                                             UserWarning, fn, lineno)
                 self.add_item('FIELD_RENAME', par[0], eth_name=tmpl, fn=fn, lineno=lineno)
                 if not tmpl[0].islower():
-                    warnings.warn_explicit("Field should be renamed to lowercase name (%s)" % (par[1]),
+                    warnings.warn_explicit(f"Field should be renamed to lowercase name ({par[1]})",
                                             UserWarning, fn, lineno)
             elif ctx in ('TYPE_ATTR', 'ETYPE_ATTR', 'FIELD_ATTR', 'EFIELD_ATTR'):
                 if empty.match(line):
@@ -3017,7 +3062,7 @@ class EthCnf:
                 if not par:
                     continue
                 if not set_type_to_class(name, par[0], par[1:]):
-                    warnings.warn_explicit("Could not set type of class member %s.&%s to %s" % (name, par[0], par[1]),
+                    warnings.warn_explicit(f"Could not set type of class member {name}.&{par[0]} to {par[1]}",
                                             UserWarning, fn, lineno)
             elif ctx == 'TABLE':
                 self.report[name][-1]['text'] += line
@@ -3106,7 +3151,7 @@ class EthCnf:
                 return
             self.ectx.remove_prefix = par[0]
         else:
-            warnings.warn_explicit("Unknown option %s" % (opt),
+            warnings.warn_explicit(f"Unknown option {opt}",
                                    UserWarning, fn, lineno)
 
     def dbg_print(self):
@@ -3128,7 +3173,7 @@ class EthCnf:
             keys = sorted(self.table[t].keys())
             for k in keys:
                 if not self.table[t][k]['used']:
-                    warnings.warn_explicit("Unused %s for %s" % (t, k),
+                    warnings.warn_explicit(f"Unused {t} for {k}",
                                             UserWarning, self.table[t][k]['fn'], self.table[t][k]['lineno'])
         fnms = list(self.fn.keys())
         fnms.sort()
@@ -3138,7 +3183,7 @@ class EthCnf:
                 if not self.fn[f][k]:
                     continue
                 if not self.fn[f][k]['used']:
-                    warnings.warn_explicit("Unused %s for %s" % (k, f),
+                    warnings.warn_explicit(f"Unused {k} for {f}",
                                             UserWarning, self.fn[f][k]['fn'], self.fn[f][k]['lineno'])
 
 #--- EthOut -------------------------------------------------------------------
@@ -3154,7 +3199,7 @@ class EthOut:
 
     def outcomment(self, ln, comment=None):
         if comment:
-            return '%s %s\n' % (comment, ln)
+            return f'{comment} {ln}\n'
         else:
             return '/* %-74s */\n' % (ln)
 
@@ -3176,7 +3221,7 @@ class EthOut:
         if ext not in ('cnf',):
             fn += 'packet-'
         fn += self.outnm
-        if (ftype):
+        if ftype:
             fn += '-' + ftype
         fn += '.' + ext
         return fn
@@ -3192,19 +3237,19 @@ class EthOut:
             comment = '#'
             fx.write(self.fhdr(fn, comment = comment))
         else:
-            if (not self.single_file and not self.created_file_exists(fn)):
+            if not self.single_file and not self.created_file_exists(fn):
                 fx.write(self.fhdr(fn))
         if not self.ectx.merge_modules:
             fx.write('\n')
             mstr = "--- "
             if self.ectx.groups():
                 mstr += "Module"
-                if (len(self.ectx.modules) > 1):
+                if len(self.ectx.modules) > 1:
                     mstr += "s"
                 for (m, p) in self.ectx.modules:
-                    mstr += " %s" % (m)
+                    mstr += f" {m}"
             else:
-                mstr += "Module %s" % (self.ectx.Module())
+                mstr += f"Module {self.ectx.Module()}"
             mstr += " --- --- ---"
             fx.write(self.outcomment(mstr, comment))
             fx.write('\n')
@@ -3240,16 +3285,16 @@ class EthOut:
 
     #--- make_single_file -------------------------------------------------------
     def make_single_file(self, suppress_line):
-        if (not self.single_file):
+        if not self.single_file:
             return
         in_nm = self.single_file + '.c'
         out_nm = os.path.join(self.outdir, self.output_fname(''))
         self.do_include(out_nm, in_nm, suppress_line)
         in_nm = self.single_file + '.h'
-        if (os.path.exists(in_nm)):
+        if os.path.exists(in_nm):
             out_nm = os.path.join(self.outdir, self.output_fname('', ext='h'))
             self.do_include(out_nm, in_nm, suppress_line)
-        if (not self.keep):
+        if not self.keep:
             for fn in self.created_files_ord:
                 if not self.created_files[fn]:
                     os.unlink(fn)
@@ -3258,13 +3303,13 @@ class EthOut:
     def do_include(self, out_nm, in_nm, suppress_line):
         def check_file(fn, fnlist):
             fnfull = os.path.normcase(os.path.abspath(fn))
-            if (fnfull in fnlist and os.path.exists(fnfull)):
+            if fnfull in fnlist and os.path.exists(fnfull):
                 return os.path.normpath(fn)
             return None
         fin = open(in_nm, "r")
         fout = open(out_nm, "w")
         fout.write(self.fhdr(out_nm))
-        if (not suppress_line):
+        if not suppress_line:
             fout.write('/* Input file: ' + os.path.basename(in_nm) +' */\n')
             fout.write('\n')
             fout.write('#line %u "%s"\n' % (1, rel_dissector_path(in_nm)))
@@ -3277,37 +3322,37 @@ class EthOut:
         # So if we're writing a header file, and including a non-empty export
         # header, include asn1.h if we haven't included it already.
         asn1_fname = 'epan/asn1.h'
-        asn1_included = False if out_nm.endswith('.h') else True
+        asn1_included = not out_nm.endswith('.h')
         cont_linenum = 0
 
         while (True):
             cont_linenum = cont_linenum + 1
             line = fin.readline()
-            if (line == ''):
+            if line == '':
                 break
             ifile = None
             result = include.search(line)
-            #if (result): print(os.path.normcase(os.path.abspath(result.group('fname'))))
-            if (result):
-                if (result.group('fname') == asn1_fname):
+            #if result: print(os.path.normcase(os.path.abspath(result.group('fname'))))
+            if result:
+                if result.group('fname') == asn1_fname:
                     asn1_included = True
                 ifile = check_file(os.path.join(os.path.split(in_nm)[0], result.group('fname')), self.created_files)
-                if (not ifile):
+                if not ifile:
                     ifile = check_file(os.path.join(self.outdir, result.group('fname')), self.created_files)
-                if (not ifile):
+                if not ifile:
                     ifile = check_file(result.group('fname'), self.created_files)
-            if (ifile):
+            if ifile:
                 finc = open(ifile, "r")
                 content = finc.read()
                 if not asn1_included and result.group('fname').endswith("-exp.h") and content:
                     fout.write(f'#include <{asn1_fname}>\n\n')
                     asn1_included = True
-                if (not suppress_line):
+                if not suppress_line:
                     fout.write('\n')
                     fout.write('/*--- Included file: ' + ifile + ' ---*/\n')
                     fout.write('#line %u "%s"\n' % (1, rel_dissector_path(ifile)))
                 fout.write(content)
-                if (not suppress_line):
+                if not suppress_line:
                     fout.write('\n')
                     fout.write('/*--- End of included file: ' + ifile + ' ---*/\n')
                     fout.write('#line %u "%s"\n' % (cont_linenum+1, rel_dissector_path(in_nm)) )
@@ -3347,7 +3392,7 @@ class Node:
             return keystr + str (child) + "\n"
     def str_depth (self, depth): # ugh
         indent = " " * (2 * depth)
-        lines = ["%s%s" % (indent, self.type)]
+        lines = [f"{indent}{self.type}"]
         lines.append ("".join ([self.str_child (k_v[0], k_v[1], depth + 1) for k_v in list(self.__dict__.items ())]))
         return "\n".join (lines)
     def __repr__(self):
@@ -3359,7 +3404,7 @@ class Node:
         pass
 
     def fld_obj_repr(self, ectx):
-        return "/* TO DO %s */" % (str(self))
+        return f"/* TO DO {self!s} */"
 
 
 #--- ValueAssignment -------------------------------------------------------------
@@ -3416,10 +3461,10 @@ class ObjectAssignment (Node):
         ectx.eth_reg_oassign(self)
         if (self.cls == 'TYPE-IDENTIFIER') or (self.cls == 'ABSTRACT-SYNTAX'):
             make_virtual_type(self.cls, '&Type', 'TYPE')
-        if (self.cls == 'OPERATION'):
+        if self.cls == 'OPERATION':
             make_virtual_type(self.cls, '&ArgumentType', 'ARG')
             make_virtual_type(self.cls, '&ResultType', 'RES')
-        if (self.cls == 'ERROR'):
+        if self.cls == 'ERROR':
             make_virtual_type(self.cls, '&ParameterType', 'PAR')
 
 
@@ -3433,16 +3478,10 @@ class Type (Node):
         Node.__init__ (self,*args, **kw)
 
     def IsNamed(self):
-        if self.name is None :
-            return False
-        else:
-            return True
+        return self.name is not None
 
     def HasConstraint(self):
-        if self.constr is None :
-            return False
-        else :
-            return True
+        return self.constr is not None
 
     def HasSizeConstraint(self):
         return self.HasConstraint() and self.constr.IsSize()
@@ -3470,13 +3509,13 @@ class Type (Node):
 
     def GetTag(self, ectx):
         #print "GetTag(%s)\n" % self.name;
-        if (self.HasOwnTag()):
+        if self.HasOwnTag():
             return self.tags[0].GetTag(ectx)
         else:
             return self.GetTTag(ectx)
 
     def GetTTag(self, ectx):
-        print("#Unhandled  GetTTag() in %s" % (self.type))
+        print(f"#Unhandled  GetTTag() in {self.type}")
         print(self.str_depth(1))
         return ('BER_CLASS_unknown', 'TAG_unknown')
 
@@ -3520,12 +3559,12 @@ class Type (Node):
         pass
 
     def get_components(self, ectx):
-        print("#Unhandled  get_components() in %s" % (self.type))
+        print(f"#Unhandled  get_components() in {self.type}")
         print(self.str_depth(1))
         return []
 
     def sel_req(self, sel, ectx):
-        print("#Selection '%s' required for non-CHOICE type %s" % (sel, self.type))
+        print(f"#Selection '{sel}' required for non-CHOICE type {self.type}")
         print(self.str_depth(1))
 
     def fld_obj_eq(self, other):
@@ -3534,7 +3573,7 @@ class Type (Node):
     def eth_reg(self, ident, ectx, tstrip=0, tagflag=False, selflag=False, idx='', parent=None):
         #print "eth_reg(): %s, ident=%s, tstrip=%d, tagflag=%s, selflag=%s, parent=%s" %(self.type, ident, tstrip, str(tagflag), str(selflag), str(parent))
         #print " ", self
-        if (ectx.NeedTags() and (len(self.tags) > tstrip)):
+        if ectx.NeedTags() and (len(self.tags) > tstrip):
             tagged_type = self
             for i in range(len(self.tags)-1, tstrip-1, -1):
                 tagged_type = TaggedType(val=tagged_type, tstrip=i)
@@ -3594,7 +3633,7 @@ class Type (Node):
         if self.HasSizeConstraint():
             if self.constr.IsSize():
                 (minv, maxv, ext) = self.constr.GetSize(ectx)
-            if (self.constr.type == 'Intersection'):
+            if self.constr.type == 'Intersection':
                 if self.constr.subtype[0].IsSize():
                     (minv, maxv, ext) = self.constr.subtype[0].GetSize(ectx)
                 elif self.constr.subtype[1].IsSize():
@@ -3603,13 +3642,15 @@ class Type (Node):
             minv = 'NO_BOUND'
         if maxv == 'MAX':
             maxv = 'NO_BOUND'
-        if (ext):
+        if ext:
             ext = 'true'
         else:
             ext = 'false'
         return (minv, maxv, ext)
 
-    def eth_get_value_constr(self, ectx, named_list=[]):
+    def eth_get_value_constr(self, ectx, named_list=None):
+        if named_list is None:
+            named_list = []
         (minv, maxv, ext) = ('MIN', 'MAX', False)
         if self.HasValueConstraint():
             # If this is a subclass (Type_Ref), we may have passed in the
@@ -3626,14 +3667,14 @@ class Type (Node):
         elif (str(minv)[0] == "-") and str(minv)[1:].isdigit():
             if (int(minv) == -(2**31)):
                 minv = "INT32_MIN"
-            elif (int(minv) < -(2**31)):
-                minv = "INT64_C(%s)" % (str(minv))
+            elif int(minv) < -(2**31):
+                minv = f"INT64_C({minv!s})"
         if str(maxv).isdigit():
-            if (int(maxv) >= 2**32):
-                maxv = "UINT64_C(%s)" % (str(maxv))
+            if int(maxv) >= 2**32:
+                maxv = f"UINT64_C({maxv!s})"
             else:
                 maxv += 'U'
-        if (ext):
+        if ext:
             ext = 'true'
         else:
             ext = 'false'
@@ -3645,22 +3686,22 @@ class Type (Node):
             alph = self.constr.GetPermAlph(ectx)
             if not alph:
                 alph = 'NULL'
-            if (alph != 'NULL'):
-                if (((alph[0] + alph[-1]) == '""') and (not alph.count('"', 1, -1))):
+            if alph != 'NULL':
+                if ((alph[0] + alph[-1]) == '""') and (not alph.count('"', 1, -1)):
                     alphlen = str(len(alph) - 2)
                 else:
-                    alphlen = 'strlen(%s)' % (alph)
+                    alphlen = f'strlen({alph})'
         return (alph, alphlen)
 
     def eth_type_vals(self, tname, ectx):
         if self.eth_has_vals():
-            print("#Unhandled  eth_type_vals('%s') in %s" % (tname, self.type))
+            print(f"#Unhandled  eth_type_vals('{tname}') in {self.type}")
             print(self.str_depth(1))
         return ''
 
     def eth_type_enum(self, tname, ectx):
         if self.eth_has_enum(tname, ectx):
-            print("#Unhandled  eth_type_enum('%s') in %s" % (tname, self.type))
+            print(f"#Unhandled  eth_type_enum('{tname}') in {self.type}")
             print(self.str_depth(1))
         return ''
 
@@ -3668,7 +3709,7 @@ class Type (Node):
         return ''
 
     def eth_type_default_body(self, ectx, tname):
-        print("#Unhandled  eth_type_default_body('%s') in %s" % (tname, self.type))
+        print(f"#Unhandled  eth_type_default_body('{tname}') in {self.type}")
         print(self.str_depth(1))
         return ''
 
@@ -3685,9 +3726,9 @@ class Type (Node):
           'VAL_PTR' : 'NULL',
           'IMPLICIT_TAG' : 'implicit_tag',
         }
-        if (ectx.eth_type[tname]['tree']):
+        if ectx.eth_type[tname]['tree']:
             pars['ETT_INDEX'] = ectx.eth_type[tname]['tree']
-        if (ectx.merge_modules):
+        if ectx.merge_modules:
             pars['PROTOP'] = ''
         else:
             pars['PROTOP'] = ectx.eth_type[tname]['proto'] + '_'
@@ -3706,7 +3747,7 @@ class Type (Node):
                 try:
                     pars[k] = pars[k] % pars
                 except (ValueError,TypeError):
-                    raise sys.exc_info()[0]("%s\n%s" % (str(pars), sys.exc_info()[1]))
+                    raise sys.exc_info()[0](f"{pars!s}\n{sys.exc_info()[1]}")
         out = '\n'
         out += self.eth_type_default_table(ectx, tname) % pars
         out += ectx.eth_type_fn_hdr(tname)
@@ -3767,7 +3808,7 @@ class ObjectClassDefn (ObjectClass):
 #--- Tag ---------------------------------------------------------------
 class Tag (Node):
     def to_python (self, ctx):
-        return 'asn1.TYPE(%s,%s)' % (mk_tag_str (ctx, self.tag.cls,
+        return 'asn1.TYPE({},{})'.format(mk_tag_str (ctx, self.tag.cls,
                                                     self.tag_typ,
                                                     self.tag.num),
                                         self.typ.to_python (ctx))
@@ -3776,25 +3817,25 @@ class Tag (Node):
 
     def GetTag(self, ectx):
         tc = ''
-        if (self.cls == 'UNIVERSAL'):
+        if self.cls == 'UNIVERSAL':
             tc = 'BER_CLASS_UNI'
-        elif (self.cls == 'APPLICATION'):
+        elif self.cls == 'APPLICATION':
             tc = 'BER_CLASS_APP'
-        elif (self.cls == 'CONTEXT'):
+        elif self.cls == 'CONTEXT':
             tc = 'BER_CLASS_CON'
-        elif (self.cls == 'PRIVATE'):
+        elif self.cls == 'PRIVATE':
             tc = 'BER_CLASS_PRI'
         return (tc, self.num)
 
     def eth_tname(self):
         n = ''
-        if (self.cls == 'UNIVERSAL'):
+        if self.cls == 'UNIVERSAL':
             n = 'U'
-        elif (self.cls == 'APPLICATION'):
+        elif self.cls == 'APPLICATION':
             n = 'A'
-        elif (self.cls == 'CONTEXT'):
+        elif self.cls == 'CONTEXT':
             n = 'C'
-        elif (self.cls == 'PRIVATE'):
+        elif self.cls == 'PRIVATE':
             n = 'P'
         return n + str(self.num)
 
@@ -3805,7 +3846,7 @@ class Constraint (Node):
         print("Ignoring constraint:", self.type)
         return self.subtype.typ.to_python (ctx)
     def __str__ (self):
-        return "Constraint: type=%s, subtype=%s" % (self.type, self.subtype)
+        return f"Constraint: type={self.type}, subtype={self.subtype}"
 
     def eth_tname(self):
         return '#' + self.type + '_' + str(id(self))
@@ -3833,7 +3874,9 @@ class Constraint (Node):
                or (self.type == 'Intersection' and (self.subtype[0].IsValue() or self.subtype[1].IsValue())) \
                or (self.type == 'Union' and (self.subtype[0].IsValue() and self.subtype[1].IsValue()))
 
-    def GetValue(self, ectx, named_list=[]):
+    def GetValue(self, ectx, named_list=None):
+        if named_list is None:
+            named_list = []
         (minv, maxv, ext) = ('MIN', 'MAX', False)
         if self.IsValue():
             if self.type == 'SingleValue':
@@ -3922,9 +3965,13 @@ class Constraint (Node):
 
     def GetContents(self, ectx):
         contents = None
+        if ectx.Ber():
+            # The BER functions of BIT and OCTET STRING do not dissect
+            # their contents (see the default bodies).
+            return None
         if self.IsContents():
             if self.type == 'Contents':
-                if self.subtype.type == 'Type_Ref':
+                if self.subtype.type == 'Type_Ref' and not getattr(self.subtype, 'unresolved', False):
                     contents = self.subtype.val
             elif self.type == 'Intersection':
                 if self.subtype[0].IsContents() and not self.subtype[1].IsContents():
@@ -3949,7 +3996,7 @@ class Constraint (Node):
             if isinstance(val, Value_Ref):
                 return asn2c(val.val)
             try:
-                if (int(val) < 0):
+                if int(val) < 0:
                     return 'M' + str(-int(val))
                 else:
                     return str(int(val))
@@ -3966,40 +4013,41 @@ class Constraint (Node):
         elif self.type == 'Size':
             return 'SIZE_' + self.subtype.eth_constrname() + ext
         else:
-            if (not hasattr(self, 'constr_num')):
+            if not hasattr(self, 'constr_num'):
                 global constr_cnt
                 constr_cnt += 1
                 self.constr_num = constr_cnt
             return 'CONSTR%03d%s' % (self.constr_num, ext)
 
     def Needs64b(self, ectx):
-        (minv, maxv, ext) = self.GetValue(ectx)
-        if ((str(minv).isdigit() or ((str(minv)[0] == "-") and str(minv)[1:].isdigit())) \
-        and (str(maxv).isdigit() or ((str(maxv)[0] == "-") and str(maxv)[1:].isdigit())) \
-        and ((abs(int(maxv) - int(minv)) >= 2**32) or (int(minv) < -2**31) or (int(maxv) >= 2**32))) \
-        or (maxv == 'MAX') or (minv == 'MIN'):
-            return True
-        return False
+        (minv, maxv, _ext) = self.GetValue(ectx)
+        return bool((str(minv).isdigit() or str(minv)[0] == "-" and str(minv)[1:].isdigit()) and (str(maxv).isdigit() or str(maxv)[0] == "-" and str(maxv)[1:].isdigit()) and (abs(int(maxv) - int(minv)) >= 2 ** 32 or int(minv) < -2 ** 31 or int(maxv) >= 2 ** 32) or maxv == 'MAX' or minv == 'MIN')
 
 class Module (Node):
     def to_python (self, ctx):
         ctx.tag_def = self.tag_def.dfl_tag
-        return """#%s
-    %s""" % (self.ident, self.body.to_python (ctx))
+        return f"""#{self.ident}
+    {self.body.to_python (ctx)}"""
 
     def get_name(self):
         return self.ident.val
 
     def get_proto(self, ectx):
-        if (ectx.proto):
-            prot = ectx.proto
-        else:
-            prot = ectx.conform.use_item('MODULE', self.get_name(), val_dflt=self.get_name())
-        return prot
+        if ectx.conform.check_item('MODULE', self.get_name()):
+            return ectx.conform.use_item('MODULE', self.get_name(), val_dflt=self.get_name())
+        if ectx.proto:
+            return ectx.proto
+        return ectx.conform.use_item('MODULE', self.get_name(), val_dflt=self.get_name())
 
     def to_eth(self, ectx):
         ectx.tags_def = 'EXPLICIT' # default = explicit
-        ectx.proto = self.get_proto(ectx)
+        prot = self.get_proto(ectx)
+        # With merge_modules, keep the main dissector proto (e.g. -p inap) when a
+        # #.MODULE entry maps a submodule (e.g. ROS) to a different proto name.
+        if ectx.merge_modules and ectx.conform.check_item('MODULE', self.get_name()):
+            pass
+        else:
+            ectx.proto = prot
         ectx.tag_def = self.tag_def.dfl_tag
         ectx.eth_reg_module(self)
         self.body.to_eth(ectx)
@@ -4015,20 +4063,23 @@ class Module_Body (Node):
         # Exports
         ectx.eth_exports(self.exports)
         # Imports
+        # (the types of the module shadow imported types with the same name)
+        local_types = {a.name for a in self.assign_list if isinstance(a, Type) and a.IsNamed()}
         for i in self.imports:
             mod = i.module.val
             proto = ectx.conform.use_item('MODULE', mod, val_dflt=mod)
             ectx.eth_module_dep_add(ectx.Module(), mod)
             for s in i.symbol_list:
                 if isinstance(s, Type_Ref):
-                    ectx.eth_import_type(s.val, mod, proto)
+                    ectx.eth_import_type(s.val, mod, proto, shadowed=s.val in local_types)
                 elif isinstance(s, Value_Ref):
                     ectx.eth_import_value(s.val, mod, proto)
                 elif isinstance(s, Class_Ref):
                     ectx.eth_import_class(s.val, mod, proto)
                 else:
-                    msg = 'Unknown kind of imported symbol %s from %s' % (str(s), mod)
+                    msg = f'Unknown kind of imported symbol {s!s} from {mod}'
                     warnings.warn_explicit(msg, UserWarning, '', 0)
+        ectx.eth_resolve_external_type_refs()
         # AssignmentList
         for a in self.assign_list:
             a.eth_reg('', ectx)
@@ -4104,7 +4155,7 @@ class Type_Ref (Type):
 
     def get_components(self, ectx):
         if self.val not in ectx.type or ectx.type[self.val]['import']:
-            msg = "Can not get COMPONENTS OF %s which is imported type" % (self.val)
+            msg = f"Can not get COMPONENTS OF {self.val} which is imported type"
             warnings.warn_explicit(msg, UserWarning, '', 0)
             return []
         else:
@@ -4112,20 +4163,23 @@ class Type_Ref (Type):
 
     def GetTTag(self, ectx):
         #print "GetTTag(%s)\n" % self.val;
-        if (ectx.type[self.val]['import']):
+        if ectx.type[self.val]['import']:
             if 'ttag' not in ectx.type[self.val]:
-                ttag = ectx.get_ttag_from_all(self.val, ectx.type[self.val]['import'])
-                if not ttag and not ectx.conform.check_item('IMPORT_TAG', self.val):
-                    msg = 'Missing tag information for imported type %s from %s (%s)' % (self.val, ectx.type[self.val]['import'], ectx.type[self.val]['proto'])
+                ident = ectx.type[self.val].get('ident', self.val)
+                ttag = ectx.get_ttag_from_all(ident, ectx.type[self.val]['import'])
+                if ident != self.val and ectx.conform.check_item('IMPORT_TAG', self.val):
+                    ident = self.val    # from "$Module$Type"
+                if not ttag and not ectx.conform.check_item('IMPORT_TAG', ident):
+                    msg = 'Missing tag information for imported type {} from {} ({})'.format(ident, ectx.type[self.val]['import'], ectx.type[self.val]['proto'])
                     warnings.warn_explicit(msg, UserWarning, '', 0)
                     ttag = ('-1/*imported*/', '-1/*imported*/')
-                ectx.type[self.val]['ttag'] = ectx.conform.use_item('IMPORT_TAG', self.val, val_dflt=ttag)
+                ectx.type[self.val]['ttag'] = ectx.conform.use_item('IMPORT_TAG', ident, val_dflt=ttag)
             return ectx.type[self.val]['ttag']
         else:
             return ectx.type[self.val]['val'].GetTag(ectx)
 
     def IndetermTag(self, ectx):
-        if (ectx.type[self.val]['import']):
+        if ectx.type[self.val]['import']:
             return False
         else:
             return ectx.type[self.val]['val'].IndetermTag(ectx)
@@ -4133,7 +4187,7 @@ class Type_Ref (Type):
     def eth_get_value_constr(self, ectx):
         # NamedNumberList of the parent type
         named_list = ectx.type[self.val]['val'].named_list
-        return super(Type_Ref, self).eth_get_value_constr(ectx, named_list)
+        return super().eth_get_value_constr(ectx, named_list)
 
     def eth_type_default_pars(self, ectx, tname):
         if tname:
@@ -4143,7 +4197,7 @@ class Type_Ref (Type):
         t = ectx.type[self.val]['ethname']
         pars['TYPE_REF_PROTO'] = ectx.eth_type[t]['proto']
         pars['TYPE_REF_TNAME'] = t
-        pars['TYPE_REF_FN'] = 'dissect_%(TYPE_REF_PROTO)s_%(TYPE_REF_TNAME)s'
+        pars['TYPE_REF_FN'] = ectx.eth_type_ref_fn(t)
         if self.HasSizeConstraint():
             (pars['MIN_VAL'], pars['MAX_VAL'], pars['EXT']) = self.eth_get_size_constr(ectx)
         elif self.HasValueConstraint():
@@ -4154,10 +4208,10 @@ class Type_Ref (Type):
         return pars
 
     def eth_type_default_body(self, ectx, tname):
-        if (ectx.Ber()):
+        if ectx.Ber():
             body = ectx.eth_fn_call('%(TYPE_REF_FN)s', ret='offset',
                                     par=(('%(IMPLICIT_TAG)s', '%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s'),))
-        elif (ectx.Per() or ectx.Oer()):
+        elif ectx.Per() or ectx.Oer():
             if self.HasSizeConstraint():
                 body = ectx.eth_fn_call('dissect_%(ER)s_size_constrained_type', ret='offset',
                                         par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s', '%(TYPE_REF_FN)s',),
@@ -4170,7 +4224,7 @@ class Type_Ref (Type):
                 body = ectx.eth_fn_call('%(TYPE_REF_FN)s', ret='offset',
                                         par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s'),))
         else:
-            body = '#error Can not decode %s' % (tname)
+            body = f'#error Can not decode {tname}'
         return body
 
 #--- SelectionType ------------------------------------------------------------
@@ -4196,10 +4250,10 @@ class SelectionType (Type):
 
     def GetTTag(self, ectx):
         #print "GetTTag(%s)\n" % self.seltype;
-        if (ectx.type[self.seltype]['import']):
+        if ectx.type[self.seltype]['import']:
             if 'ttag' not in ectx.type[self.seltype]:
                 if not ectx.conform.check_item('IMPORT_TAG', self.seltype):
-                    msg = 'Missing tag information for imported type %s from %s (%s)' % (self.seltype, ectx.type[self.seltype]['import'], ectx.type[self.seltype]['proto'])
+                    msg = 'Missing tag information for imported type {} from {} ({})'.format(self.seltype, ectx.type[self.seltype]['import'], ectx.type[self.seltype]['proto'])
                     warnings.warn_explicit(msg, UserWarning, '', 0)
                 ectx.type[self.seltype]['ttag'] = ectx.conform.use_item('IMPORT_TAG', self.seltype, val_dflt=('-1 /*imported*/', '-1 /*imported*/'))
             return ectx.type[self.seltype]['ttag']
@@ -4212,20 +4266,20 @@ class SelectionType (Type):
             t = ectx.type[self.seltype]['ethname']
             pars['TYPE_REF_PROTO'] = ectx.eth_type[t]['proto']
             pars['TYPE_REF_TNAME'] = t
-            pars['TYPE_REF_FN'] = 'dissect_%(TYPE_REF_PROTO)s_%(TYPE_REF_TNAME)s'
+            pars['TYPE_REF_FN'] = ectx.eth_type_ref_fn(t)
         return pars
 
     def eth_type_default_body(self, ectx, tname):
         if not self.sel_of_typeref():
-            body = '#error Can not decode %s' % (tname)
-        elif (ectx.Ber()):
+            body = f'#error Can not decode {tname}'
+        elif ectx.Ber():
             body = ectx.eth_fn_call('%(TYPE_REF_FN)s', ret='offset',
                                     par=(('%(IMPLICIT_TAG)s', '%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s'),))
-        elif (ectx.Per() or ectx.Oer()):
+        elif ectx.Per() or ectx.Oer():
             body = ectx.eth_fn_call('%(TYPE_REF_FN)s', ret='offset',
                                     par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s'),))
         else:
-            body = '#error Can not decode %s' % (tname)
+            body = f'#error Can not decode {tname}'
         return body
 
 #--- TaggedType -----------------------------------------------------------------
@@ -4259,7 +4313,7 @@ class TaggedType (Type):
         t = ectx.type[self.val_name]['ethname']
         pars['TYPE_REF_PROTO'] = ectx.eth_type[t]['proto']
         pars['TYPE_REF_TNAME'] = t
-        pars['TYPE_REF_FN'] = 'dissect_%(TYPE_REF_PROTO)s_%(TYPE_REF_TNAME)s'
+        pars['TYPE_REF_FN'] = ectx.eth_type_ref_fn(t)
         (pars['TAG_CLS'], pars['TAG_TAG']) = self.GetTag(ectx)
         if self.HasImplicitTag(ectx):
             pars['TAG_IMPL'] = 'true'
@@ -4268,56 +4322,56 @@ class TaggedType (Type):
         return pars
 
     def eth_type_default_body(self, ectx, tname):
-        if (ectx.Ber()):
+        if ectx.Ber():
             body = ectx.eth_fn_call('dissect_%(ER)s_tagged_type', ret='offset',
                                     par=(('%(IMPLICIT_TAG)s', '%(ACTX)s', '%(TREE)s', '%(TVB)s', '%(OFFSET)s'),
                                          ('%(HF_INDEX)s', '%(TAG_CLS)s', '%(TAG_TAG)s', '%(TAG_IMPL)s', '%(TYPE_REF_FN)s',),))
         else:
-            body = '#error Can not decode tagged_type %s' % (tname)
+            body = f'#error Can not decode tagged_type {tname}'
         return body
 
 #--- SqType -----------------------------------------------------------
 class SqType (Type):
     def out_item(self, f, val, optional, ext, ectx):
-        if (val.eth_omit_field()):
+        if val.eth_omit_field():
             t = ectx.type[val.ident]['ethname']
             fullname = ectx.dummy_eag_field
         else:
             ef = ectx.field[f]['ethname']
             t = ectx.eth_hf[ef]['ethtype']
             fullname = ectx.eth_hf[ef]['fullname']
-        if (ectx.Ber()):
+        if ectx.Ber():
             #print "optional=%s, e.val.HasOwnTag()=%s, e.val.IndetermTag()=%s" % (str(e.optional), str(e.val.HasOwnTag()), str(e.val.IndetermTag(ectx)))
             #print val.str_depth(1)
             opt = ''
-            if (optional):
+            if optional:
                 opt = 'BER_FLAGS_OPTIONAL'
-            if (not val.HasOwnTag()):
-                if (opt):
+            if not val.HasOwnTag():
+                if opt:
                     opt += '|'
                 opt += 'BER_FLAGS_NOOWNTAG'
-            elif (val.HasImplicitTag(ectx)):
-                if (opt):
+            elif val.HasImplicitTag(ectx):
+                if opt:
                     opt += '|'
                 opt += 'BER_FLAGS_IMPLTAG'
-            if (val.IndetermTag(ectx)):
-                if (opt):
+            if val.IndetermTag(ectx):
+                if opt:
                     opt += '|'
                 opt += 'BER_FLAGS_NOTCHKTAG'
-            if (not opt):
+            if not opt:
                 opt = '0'
         else:
             if optional:
                 opt = 'ASN1_OPTIONAL'
             else:
                 opt = 'ASN1_NOT_OPTIONAL'
-        if (ectx.Ber()):
+        if ectx.Ber():
             (tc, tn) = val.GetTag(ectx)
-            out = '  { %-24s, %-13s, %s, %s, dissect_%s_%s },\n' \
-                  % ('&'+fullname, tc, tn, opt, ectx.eth_type[t]['proto'], t)
-        elif (ectx.Per() or ectx.Oer()):
-            out = '  { %-24s, %-23s, %-17s, dissect_%s_%s },\n' \
-                  % ('&'+fullname, ext, opt, ectx.eth_type[t]['proto'], t)
+            out = '  { %-24s, %-13s, %s, %s, %s },\n' \
+                  % ('&'+fullname, tc, tn, opt, ectx.eth_type_fn(t))
+        elif ectx.Per() or ectx.Oer():
+            out = '  { %-24s, %-23s, %-17s, %s },\n' \
+                  % ('&'+fullname, ext, opt, ectx.eth_type_fn(t))
         else:
             out = ''
         return out
@@ -4369,7 +4423,7 @@ class SeqType (SqType):
     def eth_reg_sub(self, ident, ectx, components_available=False):
         # check if autotag is required
         autotag = False
-        if (ectx.NeedTags() and (ectx.tag_def == 'AUTOMATIC')):
+        if ectx.NeedTags() and (ectx.tag_def == 'AUTOMATIC'):
             autotag = True
             # lst = self.all_components()
             for e in (self.elt_list):
@@ -4385,14 +4439,14 @@ class SeqType (SqType):
                 return
         # extension addition groups
         if hasattr(self, 'ext_list'):
-            if (ectx.Per() or ectx.Oer()):  # add names
+            if ectx.Per() or ectx.Oer():  # add names
                 eag_num = 1
                 for e in (self.ext_list):
                     if isinstance(e.val, ExtensionAdditionGroup):
                         e.val.parent_ident = ident
                         e.val.parent_tname = ectx.type[ident]['tname']
-                        if (e.val.ver):
-                            e.val.SetName("eag_v%s" % (e.val.ver))
+                        if e.val.ver:
+                            e.val.SetName(f"eag_v{e.val.ver}")
                         else:
                             e.val.SetName("eag_%d" % (eag_num))
                             eag_num += 1
@@ -4450,10 +4504,10 @@ class SeqType (SqType):
             for e in (self.elt_list2):
                 f = fname + '/' + e.val.name
                 table += self.out_item(f, e.val, e.optional, ext, ectx)
-        if (ectx.Ber()):
+        if ectx.Ber():
             table += "  { NULL, 0, 0, 0, NULL }\n};\n"
         else:
-            table += "  { NULL, %s, 0, NULL }\n};\n" % (empty_ext_flag)
+            table += f"  {{ NULL, {empty_ext_flag}, 0, NULL }}\n}};\n"
         return table
 
 #--- SeqOfType -----------------------------------------------------------
@@ -4478,9 +4532,7 @@ class SequenceOfType (SeqOfType):
         sizestr = ''
         if self.size_constr is not None:
             print("#Ignoring size constraint:", self.size_constr.subtype)
-        return "%sasn1.SEQUENCE_OF (%s%s)" % (ctx.spaces (),
-                                              self.val.to_python (ctx),
-                                              sizestr)
+        return f"{ctx.spaces ()}asn1.SEQUENCE_OF ({self.val.to_python (ctx)}{sizestr})"
 
     def eth_reg_sub(self, ident, ectx):
         itmnm = ident
@@ -4514,7 +4566,7 @@ class SequenceOfType (SeqOfType):
         return pars
 
     def eth_type_default_body(self, ectx, tname):
-        if (ectx.Ber()):
+        if ectx.Ber():
             if (ectx.constraints_check and self.HasSizeConstraint()):
                 body = ectx.eth_fn_call('dissect_%(ER)s_constrained_sequence_of', ret='offset',
                                         par=(('%(IMPLICIT_TAG)s', '%(ACTX)s', '%(TREE)s', '%(TVB)s', '%(OFFSET)s'),
@@ -4523,17 +4575,17 @@ class SequenceOfType (SeqOfType):
                 body = ectx.eth_fn_call('dissect_%(ER)s_sequence_of', ret='offset',
                                         par=(('%(IMPLICIT_TAG)s', '%(ACTX)s', '%(TREE)s', '%(TVB)s', '%(OFFSET)s'),
                                              ('%(TABLE)s', '%(HF_INDEX)s', '%(ETT_INDEX)s',),))
-        elif ((ectx.Per() or ectx.Oer()) and not self.HasConstraint()):
+        elif (ectx.Per() or ectx.Oer()) and not self.HasConstraint():
             body = ectx.eth_fn_call('dissect_%(ER)s_sequence_of', ret='offset',
                                     par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s'),
                                          ('%(ETT_INDEX)s', '%(TABLE)s',),))
-        elif ((ectx.Per() or ectx.Oer()) and self.constr.type == 'Size'):
+        elif (ectx.Per() or ectx.Oer()) and self.constr.type == 'Size':
             body = ectx.eth_fn_call('dissect_%(ER)s_constrained_sequence_of', ret='offset',
                                     par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s'),
                                          ('%(ETT_INDEX)s', '%(TABLE)s',),
                                          ('%(MIN_VAL)s', '%(MAX_VAL)s','%(EXT)s'),))
         else:
-            body = '#error Can not decode SequenceOfType %s' % (tname)
+            body = f'#error Can not decode SequenceOfType {tname}'
         return body
 
 
@@ -4571,8 +4623,8 @@ class SetOfType (SeqOfType):
         return pars
 
     def eth_type_default_body(self, ectx, tname):
-        if (ectx.Ber()):
-            if (ectx.constraints_check and self.HasSizeConstraint()):
+        if ectx.Ber():
+            if ectx.constraints_check and self.HasSizeConstraint():
                 body = ectx.eth_fn_call('dissect_%(ER)s_constrained_set_of', ret='offset',
                                         par=(('%(IMPLICIT_TAG)s', '%(ACTX)s', '%(TREE)s', '%(TVB)s', '%(OFFSET)s'),
                                              ('%(MIN_VAL)s', '%(MAX_VAL)s', '%(TABLE)s', '%(HF_INDEX)s', '%(ETT_INDEX)s',),))
@@ -4580,17 +4632,17 @@ class SetOfType (SeqOfType):
                 body = ectx.eth_fn_call('dissect_%(ER)s_set_of', ret='offset',
                                         par=(('%(IMPLICIT_TAG)s', '%(ACTX)s', '%(TREE)s', '%(TVB)s', '%(OFFSET)s'),
                                              ('%(TABLE)s', '%(HF_INDEX)s', '%(ETT_INDEX)s',),))
-        elif (ectx.Per() and not self.HasConstraint()):
+        elif ectx.Per() and not self.HasConstraint():
             body = ectx.eth_fn_call('dissect_%(ER)s_set_of', ret='offset',
                                     par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s'),
                                          ('%(ETT_INDEX)s', '%(TABLE)s',),))
-        elif (ectx.Per() and self.constr.type == 'Size'):
+        elif ectx.Per() and self.constr.type == 'Size':
             body = ectx.eth_fn_call('dissect_%(ER)s_constrained_set_of', ret='offset',
                                     par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s'),
                                          ('%(ETT_INDEX)s', '%(TABLE)s',),
                                          ('%(MIN_VAL)s', '%(MAX_VAL)s','%(EXT)s',),))
         else:
-            body = '#error Can not decode SetOfType %s' % (tname)
+            body = f'#error Can not decode SetOfType {tname}'
         return body
 
 def mk_tag_str (ctx, cls, typ, num):
@@ -4616,12 +4668,9 @@ class SequenceType (SeqType):
         else:
             seq_name = "'" + seq_name + "'"
         if 'ext_list' in self.__dict__:
-            return "%sasn1.SEQUENCE ([%s], ext=[%s], seq_name = %s)" % (ctx.spaces (),
-                                     self.elts_to_py (self.elt_list, ctx),
-                                     self.elts_to_py (self.ext_list, ctx), seq_name)
+            return f"{ctx.spaces ()}asn1.SEQUENCE ([{self.elts_to_py (self.elt_list, ctx)}], ext=[{self.elts_to_py (self.ext_list, ctx)}], seq_name = {seq_name})"
         else:
-            return "%sasn1.SEQUENCE ([%s]), seq_name = %s" % (ctx.spaces (),
-                                     self.elts_to_py (self.elt_list, ctx), seq_name)
+            return f"{ctx.spaces ()}asn1.SEQUENCE ([{self.elts_to_py (self.elt_list, ctx)}]), seq_name = {seq_name}"
     def elts_to_py (self, list, ctx):
         # we have elt_type, val= named_type, maybe default=, optional=
         # named_type node: either ident = or typ =
@@ -4660,16 +4709,16 @@ class SequenceType (SeqType):
         return pars
 
     def eth_type_default_body(self, ectx, tname):
-        if (ectx.Ber()):
+        if ectx.Ber():
             body = ectx.eth_fn_call('dissect_%(ER)s_sequence', ret='offset',
                                   par=(('%(IMPLICIT_TAG)s', '%(ACTX)s', '%(TREE)s', '%(TVB)s', '%(OFFSET)s'),
                                        ('%(TABLE)s', '%(HF_INDEX)s', '%(ETT_INDEX)s',),))
-        elif (ectx.Per() or ectx.Oer()):
+        elif ectx.Per() or ectx.Oer():
             body = ectx.eth_fn_call('dissect_%(ER)s_sequence', ret='offset',
                                     par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s'),
                                          ('%(ETT_INDEX)s', '%(TABLE)s',),))
         else:
-            body = '#error Can not decode SequenceType %s' % (tname)
+            body = f'#error Can not decode SequenceType {tname}'
         return body
 
 #--- ExtensionAdditionGroup ---------------------------------------------------
@@ -4683,7 +4732,7 @@ class ExtensionAdditionGroup (SeqType):
         return True
 
     def eth_tname(self):
-        if (self.parent_tname and self.IsNamed()):
+        if self.parent_tname and self.IsNamed():
             return self.parent_tname + "_" + self.name
         else:
             return SeqType.eth_tname(self)
@@ -4699,11 +4748,11 @@ class ExtensionAdditionGroup (SeqType):
         return pars
 
     def eth_type_default_body(self, ectx, tname):
-        if (ectx.Per()):
+        if ectx.Per():
             body = ectx.eth_fn_call('dissect_%(ER)s_sequence_eag', ret='offset',
                                     par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(TABLE)s',),))
         else:
-            body = '#error Can not decode ExtensionAdditionGroup %s' % (tname)
+            body = f'#error Can not decode ExtensionAdditionGroup {tname}'
         return body
 
 
@@ -4722,16 +4771,16 @@ class SetType (SeqType):
         return pars
 
     def eth_type_default_body(self, ectx, tname):
-        if (ectx.Ber()):
+        if ectx.Ber():
             body = ectx.eth_fn_call('dissect_%(ER)s_set', ret='offset',
                                     par=(('%(IMPLICIT_TAG)s', '%(ACTX)s', '%(TREE)s', '%(TVB)s', '%(OFFSET)s'),
                                          ('%(TABLE)s', '%(HF_INDEX)s', '%(ETT_INDEX)s',),))
-        elif (ectx.Per()):
+        elif ectx.Per():
             body = ectx.eth_fn_call('dissect_%(ER)s_set', ret='offset',
                                     par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s'),
                                          ('%(ETT_INDEX)s', '%(TABLE)s',),))
         else:
-            body = '#error Can not decode SetType %s' % (tname)
+            body = f'#error Can not decode SetType {tname}'
         return body
 
 #--- ChoiceType ---------------------------------------------------------------
@@ -4740,11 +4789,9 @@ class ChoiceType (Type):
             # name, tag (None for no tag, EXPLICIT() for explicit), typ)
             # or '' + (1,) for optional
         if 'ext_list' in self.__dict__:
-            return "%sasn1.CHOICE ([%s], ext=[%s])" % (ctx.spaces (),
-                                   self.elts_to_py (self.elt_list, ctx),
-                                   self.elts_to_py (self.ext_list, ctx))
+            return f"{ctx.spaces ()}asn1.CHOICE ([{self.elts_to_py (self.elt_list, ctx)}], ext=[{self.elts_to_py (self.ext_list, ctx)}])"
         else:
-            return "%sasn1.CHOICE ([%s])" % (ctx.spaces (), self.elts_to_py (self.elt_list, ctx))
+            return f"{ctx.spaces ()}asn1.CHOICE ([{self.elts_to_py (self.elt_list, ctx)}])"
     def elts_to_py (self, list, ctx):
         ctx.indent ()
         def elt_to_py (nt):
@@ -4766,8 +4813,7 @@ class ChoiceType (Type):
 
 
                 nt = nt.typ
-            return "('%s',%s,%s)" % (identstr, tagstr,
-                                      nt.typ.to_python (ctx))
+            return f"('{identstr}',{tagstr},{nt.typ.to_python (ctx)})"
         indentstr = ",\n" + ctx.spaces ()
         rv =  indentstr.join ([elt_to_py (e) for e in list])
         ctx.outdent ()
@@ -4777,7 +4823,7 @@ class ChoiceType (Type):
         #print "eth_reg_sub(ident='%s')" % (ident)
         # check if autotag is required
         autotag = False
-        if (ectx.NeedTags() and (ectx.tag_def == 'AUTOMATIC')):
+        if ectx.NeedTags() and (ectx.tag_def == 'AUTOMATIC'):
             autotag = True
             for e in (self.elt_list):
                 if e.HasOwnTag():
@@ -4818,7 +4864,7 @@ class ChoiceType (Type):
                 ee = e
                 break
         if not ee:
-            print("#CHOICE %s does not contain item %s" % (ident, sel))
+            print(f"#CHOICE {ident} does not contain item {sel}")
         return ee
 
     def sel_req(self, ident, sel, ectx):
@@ -4964,11 +5010,11 @@ class ChoiceType (Type):
                     opt = '0'
             if (ectx.Ber()):
                 (tc, tn) = e.GetTag(ectx)
-                out = '  { %3s, %-24s, %-13s, %s, %s, dissect_%s_%s },\n' \
-                      % (vval, '&'+ectx.eth_hf[ef]['fullname'], tc, tn, opt, ectx.eth_type[t]['proto'], t)
+                out = '  { %3s, %-24s, %-13s, %s, %s, %s },\n' \
+                      % (vval, '&'+ectx.eth_hf[ef]['fullname'], tc, tn, opt, ectx.eth_type_fn(t))
             elif (ectx.Per() or ectx.Oer()):
-                out = '  { %3s, %-24s, %-23s, dissect_%s_%s },\n' \
-                      % (vval, '&'+ectx.eth_hf[ef]['fullname'], ext, ectx.eth_type[t]['proto'], t)
+                out = '  { %3s, %-24s, %-23s, %s },\n' \
+                      % (vval, '&'+ectx.eth_hf[ef]['fullname'], ext, ectx.eth_type_fn(t))
             else:
                 out = ''
             return out
@@ -5003,7 +5049,7 @@ class ChoiceType (Type):
         if (ectx.Ber()):
             table += "  { 0, NULL, 0, 0, 0, NULL }\n};\n"
         else:
-            table += "  { 0, NULL, %s, NULL }\n};\n" % (empty_ext_flag)
+            table += f"  {{ 0, NULL, {empty_ext_flag}, NULL }}\n}};\n"
         return table
 
     def eth_type_default_body(self, ectx, tname):
@@ -5018,7 +5064,7 @@ class ChoiceType (Type):
                                          ('%(ETT_INDEX)s', '%(TABLE)s',),
                                          ('%(VAL_PTR)s',),))
         else:
-            body = '#error Can not decode ChoiceType %s' % (tname)
+            body = f'#error Can not decode ChoiceType {tname}'
         return body
 
 #--- ChoiceValue ----------------------------------------------------
@@ -5033,8 +5079,8 @@ class ChoiceValue (Value):
 class EnumeratedType (Type):
     def to_python (self, ctx):
         def strify_one (named_num):
-            return "%s=%s" % (named_num.ident, named_num.val)
-        return "asn1.ENUM(%s)" % ",".join (map (strify_one, self.val))
+            return f"{named_num.ident}={named_num.val}"
+        return "asn1.ENUM({})".format(",".join (map (strify_one, self.val)))
 
     def eth_ftype(self, ectx):
         return ('FT_UINT32', 'BASE_DEC')
@@ -5070,8 +5116,7 @@ class EnumeratedType (Type):
             vals.append((val, e.ident))
             map_table.append(val)
             root_num += 1
-            if val > maxv:
-                maxv = val
+            maxv = max(maxv, val)
         if self.ext is not None:
             for e in (self.ext):
                 if e.type == 'NamedNumber':
@@ -5087,8 +5132,7 @@ class EnumeratedType (Type):
                 vals.append((val, e.ident))
                 map_table.append(val)
                 ext_num += 1
-                if val > maxv:
-                    maxv = val
+                maxv = max(maxv, val)
         need_map = False
         for i in range(len(map_table)):
             need_map = need_map or (map_table[i] != i)
@@ -5155,7 +5199,7 @@ class EnumeratedType (Type):
                                     par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s'),
                                          ('%(ROOT_NUM)s', '%(VAL_PTR)s', '%(EXT)s', '%(EXT_NUM)s', '%(TABLE)s',),))
         else:
-            body = '#error Can not decode EnumeratedType %s' % (tname)
+            body = f'#error Can not decode EnumeratedType {tname}'
         return body
 
 #--- EmbeddedPDVType -----------------------------------------------------------
@@ -5185,7 +5229,7 @@ class EmbeddedPDVType (Type):
             body = ectx.eth_fn_call('dissect_%(ER)s_embedded_pdv', ret='offset',
                                     par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s', '%(TYPE_REF_FN)s',),))
         else:
-            body = '#error Can not decode EmbeddedPDVType %s' % (tname)
+            body = f'#error Can not decode EmbeddedPDVType {tname}'
         return body
 
 #--- ExternalType -----------------------------------------------------------
@@ -5215,7 +5259,7 @@ class ExternalType (Type):
             body = ectx.eth_fn_call('dissect_%(ER)s_external_type', ret='offset',
                                     par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s', '%(TYPE_REF_FN)s',),))
         else:
-            body = '#error Can not decode ExternalType %s' % (tname)
+            body = f'#error Can not decode ExternalType {tname}'
         return body
 
 #--- OpenType -----------------------------------------------------------
@@ -5270,7 +5314,7 @@ class OpenType (Type):
             t = ectx.type[t]['ethname']
             pars['TYPE_REF_PROTO'] = ectx.eth_type[t]['proto']
             pars['TYPE_REF_TNAME'] = t
-            pars['TYPE_REF_FN'] = 'dissect_%(TYPE_REF_PROTO)s_%(TYPE_REF_TNAME)s'
+            pars['TYPE_REF_FN'] = ectx.eth_type_ref_fn(t)
         else:
             pars['TYPE_REF_FN'] = 'NULL'
         return pars
@@ -5280,7 +5324,7 @@ class OpenType (Type):
             body = ectx.eth_fn_call('dissect_%(ER)s_open_type%(FN_VARIANT)s', ret='offset',
                                     par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s', '%(TYPE_REF_FN)s',),))
         else:
-            body = '#error Can not decode OpenType %s' % (tname)
+            body = f'#error Can not decode OpenType {tname}'
         return body
 
 #--- InstanceOfType -----------------------------------------------------------
@@ -5307,7 +5351,7 @@ class InstanceOfType (Type):
             body = ectx.eth_fn_call('dissect_%(ER)s_external_type', ret='offset',
                                     par=(('%(IMPLICIT_TAG)s', '%(TREE)s', '%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(HF_INDEX)s', '%(TYPE_REF_FN)s',),))
         else:
-            body = '#error Can not decode %s' % (tname)
+            body = f'#error Can not decode {tname}'
         return body
 
 #--- AnyType -----------------------------------------------------------
@@ -5322,7 +5366,7 @@ class AnyType (Type):
         return ('BER_CLASS_ANY', '0')
 
     def eth_type_default_body(self, ectx, tname):
-        body = '#error Can not decode %s' % (tname)
+        body = f'#error Can not decode {tname}'
         return body
 
 class Literal (Node):
@@ -5348,7 +5392,7 @@ class NullType (Type):
             body = ectx.eth_fn_call('dissect_%(ER)s_null', ret='offset',
                                     par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s'),))
         else:
-            body = '#error Can not decode %s' % (tname)
+            body = f'#error Can not decode {tname}'
         return body
 
 #--- NullValue ----------------------------------------------------
@@ -5379,7 +5423,7 @@ class RealType (Type):
             body = ectx.eth_fn_call('dissect_%(ER)s_real', ret='offset',
                                     par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s', '%(VAL_PTR)s',),))
         else:
-            body = '#error Can not decode %s' % (tname)
+            body = f'#error Can not decode {tname}'
         return body
 
 #--- BooleanType --------------------------------------------------------------
@@ -5400,14 +5444,11 @@ class BooleanType (Type):
         if (ectx.Ber()):
             body = ectx.eth_fn_call('dissect_%(ER)s_boolean', ret='offset',
                                     par=(('%(IMPLICIT_TAG)s', '%(ACTX)s', '%(TREE)s', '%(TVB)s', '%(OFFSET)s', '%(HF_INDEX)s', '%(VAL_PTR)s'),))
-        elif (ectx.Per()):
-            body = ectx.eth_fn_call('dissect_%(ER)s_boolean', ret='offset',
-                                    par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s', '%(VAL_PTR)s',),))
-        elif (ectx.Oer()):
+        elif (ectx.Per()) or (ectx.Oer()):
             body = ectx.eth_fn_call('dissect_%(ER)s_boolean', ret='offset',
                                     par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s', '%(VAL_PTR)s',),))
         else:
-            body = '#error Can not decode %s' % (tname)
+            body = f'#error Can not decode {tname}'
         return body
 
 #--- OctetStringType ----------------------------------------------------------
@@ -5454,7 +5495,7 @@ class OctetStringType (Type):
                     t = ectx.type[t]['ethname']
                     pars['TYPE_REF_PROTO'] = ectx.eth_type[t]['proto']
                     pars['TYPE_REF_TNAME'] = t
-                    pars['TYPE_REF_FN'] = 'dissect_%(TYPE_REF_PROTO)s_%(TYPE_REF_TNAME)s'
+                    pars['TYPE_REF_FN'] = ectx.eth_type_ref_fn(t)
             else:
                 pars['TYPE_REF_FN'] = 'NULL'
         return pars
@@ -5479,7 +5520,7 @@ class OctetStringType (Type):
                                         par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s'),
                                              ('%(MIN_VAL)s', '%(MAX_VAL)s', '%(EXT)s', '%(VAL_PTR)s',),))
         else:
-            body = '#error Can not decode %s' % (tname)
+            body = f'#error Can not decode {tname}'
         return body
 
 #--- CharacterStringType ------------------------------------------------------
@@ -5553,7 +5594,7 @@ class RestrictedCharacterStringType (CharacterStringType):
                                     par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s'),
                                             ('%(MIN_VAL)s', '%(MAX_VAL)s', '%(EXT)s',),))
         else:
-            body = '#error Can not decode %s' % (tname)
+            body = f'#error Can not decode {tname}'
         return body
 
 class BMPStringType (RestrictedCharacterStringType):
@@ -5660,7 +5701,7 @@ class ObjectDescriptor (RestrictedCharacterStringType):
             body = ectx.eth_fn_call('dissect_%(ER)s_object_descriptor', ret='offset',
                                     par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s', '%(VAL_PTR)s',),))
         else:
-            body = '#error Can not decode %s' % (tname)
+            body = f'#error Can not decode {tname}'
         return body
 
 #--- ObjectIdentifierType -----------------------------------------------------
@@ -5686,14 +5727,11 @@ class ObjectIdentifierType (Type):
         if (ectx.Ber()):
             body = ectx.eth_fn_call('dissect_%(ER)s_object_identifier%(FN_VARIANT)s', ret='offset',
                                     par=(('%(IMPLICIT_TAG)s', '%(ACTX)s', '%(TREE)s', '%(TVB)s', '%(OFFSET)s', '%(HF_INDEX)s', '%(VAL_PTR)s',),))
-        elif (ectx.Per()):
-            body = ectx.eth_fn_call('dissect_%(ER)s_object_identifier%(FN_VARIANT)s', ret='offset',
-                                    par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s', '%(VAL_PTR)s',),))
-        elif (ectx.Oer()):
+        elif (ectx.Per()) or (ectx.Oer()):
             body = ectx.eth_fn_call('dissect_%(ER)s_object_identifier%(FN_VARIANT)s', ret='offset',
                                     par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s', '%(VAL_PTR)s',),))
         else:
-            body = '#error Can not decode %s' % (tname)
+            body = f'#error Can not decode {tname}'
         return body
 
 #--- ObjectIdentifierValue ----------------------------------------------------
@@ -5730,9 +5768,7 @@ class ObjectIdentifierValue (Value):
 
     def get_dep(self):
         v = self.comp_list[0]
-        if isinstance(v, Node) and (v.type == 'name_and_number'):
-            return None
-        elif v.isdigit():
+        if isinstance(v, Node) and (v.type == 'name_and_number') or v.isdigit():
             return None
         else:
             vstr = self.get_num('', v)
@@ -5743,13 +5779,13 @@ class ObjectIdentifierValue (Value):
 
 class NamedNumber(Node):
     def to_python (self, ctx):
-        return "('%s',%s)" % (self.ident, self.val)
+        return f"('{self.ident}',{self.val})"
     def __lt__(self, other):
         return int(self.val) < int(other.val)
 
 class NamedNumListBase(Node):
     def to_python (self, ctx):
-        return "asn1.%s_class ([%s])" % (self.asn1_typ,",".join (
+        return "asn1.{}_class ([{}])".format(self.asn1_typ,",".join (
             [x.to_python (ctx) for x in self.named_list]))
 
 #--- RelativeOIDType ----------------------------------------------------------
@@ -5777,14 +5813,14 @@ class RelativeOIDType (Type):
             body = ectx.eth_fn_call('dissect_%(ER)s_relative_oid%(FN_VARIANT)s', ret='offset',
                                     par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s', '%(VAL_PTR)s',),))
         else:
-            body = '#error Can not decode relative_oid %s' % (tname)
+            body = f'#error Can not decode relative_oid {tname}'
         return body
 
 
 #--- IntegerType --------------------------------------------------------------
 class IntegerType (Type):
     def to_python (self, ctx):
-        return "asn1.INTEGER_class ([%s])" % (",".join (
+        return "asn1.INTEGER_class ([{}])".format(",".join (
             [x.to_python (ctx) for x in self.named_list]))
 
     def add_named_value(self, ident, val):
@@ -5825,10 +5861,7 @@ class IntegerType (Type):
             return 'NULL'
 
     def eth_has_vals(self):
-        if (self.named_list):
-            return True
-        else:
-            return False
+        return bool(self.named_list)
 
     def get_vals(self, ectx):
         vals = []
@@ -5890,13 +5923,13 @@ class IntegerType (Type):
                 body = ectx.eth_fn_call('dissect_%(ER)s_integer%(FN_VARIANT)s', ret='offset',
                                         par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s', '%(VAL_PTR)s'),))
         else:
-            body = '#error Can not decode %s' % (tname)
+            body = f'#error Can not decode {tname}'
         return body
 
 #--- BitStringType ------------------------------------------------------------
 class BitStringType (Type):
     def to_python (self, ctx):
-        return "asn1.BITSTRING_class ([%s])" % (",".join (
+        return "asn1.BITSTRING_class ([{}])".format(",".join (
             [x.to_python (ctx) for x in self.named_list]))
 
     def eth_tname(self):
@@ -5969,7 +6002,7 @@ class BitStringType (Type):
                     t = ectx.type[t]['ethname']
                     pars['TYPE_REF_PROTO'] = ectx.eth_type[t]['proto']
                     pars['TYPE_REF_TNAME'] = t
-                    pars['TYPE_REF_FN'] = 'dissect_%(TYPE_REF_PROTO)s_%(TYPE_REF_TNAME)s'
+                    pars['TYPE_REF_FN'] = ectx.eth_type_ref_fn(t)
             else:
                 pars['TYPE_REF_FN'] = 'NULL'
         return pars
@@ -5988,12 +6021,12 @@ class BitStringType (Type):
             if (ectx.constraints_check and self.HasSizeConstraint()):
                 body = ectx.eth_fn_call('dissect_%(ER)s_constrained_bitstring', ret='offset',
                                         par=(('%(IMPLICIT_TAG)s', '%(ACTX)s', '%(TREE)s', '%(TVB)s', '%(OFFSET)s'),
-                                             ('%(MIN_VAL)s', '%(MAX_VAL)s', '%(TABLE)s', '%s' %  len(bits),'%(HF_INDEX)s', '%(ETT_INDEX)s',),
+                                             ('%(MIN_VAL)s', '%(MAX_VAL)s', '%(TABLE)s', f'{len(bits)}','%(HF_INDEX)s', '%(ETT_INDEX)s',),
                                              ('%(VAL_PTR)s',),))
             else:
                 body = ectx.eth_fn_call('dissect_%(ER)s_bitstring', ret='offset',
                                         par=(('%(IMPLICIT_TAG)s', '%(ACTX)s', '%(TREE)s', '%(TVB)s', '%(OFFSET)s'),
-                                             ('%(TABLE)s', '%s' % len(bits), '%(HF_INDEX)s', '%(ETT_INDEX)s',),
+                                             ('%(TABLE)s', f'{len(bits)}', '%(HF_INDEX)s', '%(ETT_INDEX)s',),
                                              ('%(VAL_PTR)s',),))
         elif (ectx.Per() or ectx.Oer()):
             if self.HasContentsConstraint():
@@ -6003,9 +6036,9 @@ class BitStringType (Type):
             else:
                 body = ectx.eth_fn_call('dissect_%(ER)s_bit_string', ret='offset',
                                         par=(('%(TVB)s', '%(OFFSET)s', '%(ACTX)s', '%(TREE)s', '%(HF_INDEX)s'),
-                                             ('%(MIN_VAL)s', '%(MAX_VAL)s', '%(EXT)s','%(TABLE)s', '%s' %  len(bits), '%(VAL_PTR)s', '%(LEN_PTR)s'),))
+                                             ('%(MIN_VAL)s', '%(MAX_VAL)s', '%(EXT)s','%(TABLE)s', f'{len(bits)}', '%(VAL_PTR)s', '%(LEN_PTR)s'),))
         else:
-            body = '#error Can not decode %s' % (tname)
+            body = f'#error Can not decode {tname}'
         return body
 
 #--- BStringValue ------------------------------------------------------------
@@ -6133,12 +6166,14 @@ def p_modulereference (t):
 
 # 12.1
 def p_ModuleDefinition (t):
-    'ModuleDefinition : ModuleIdentifier DEFINITIONS TagDefault ASSIGNMENT ModuleBegin BEGIN ModuleBody END'
-    t[0] = Module (ident = t[1], tag_def = t[3], body = t[7])
+    'ModuleDefinition : ModuleIdentifier DEFINITIONS TagDefault ExtensionDefault ASSIGNMENT ModuleBegin BEGIN ModuleBody END'
+    t[0] = Module (ident = t[1], tag_def = t[3], body = t[8])
 
 def p_ModuleBegin (t):
     'ModuleBegin : '
-    if t[-4].val == 'Remote-Operations-Information-Objects':
+    global parsed_module
+    parsed_module = t[-5].val
+    if t[-5].val == 'Remote-Operations-Information-Objects':
         x880_module_begin()
 
 def p_TagDefault_1 (t):
@@ -6151,6 +6186,18 @@ def p_TagDefault_2 (t):
     'TagDefault : '
     # 12.2 The "TagDefault" is taken as EXPLICIT TAGS if it is "empty".
     t[0] = Default_Tags (dfl_tag = 'EXPLICIT')
+
+# 12.4 With EXTENSIBILITY IMPLIED, the SEQUENCE, SET, CHOICE and ENUMERATED
+# types of the module have an extension marker.
+def p_ExtensionDefault_1 (t):
+    'ExtensionDefault : EXTENSIBILITY IMPLIED'
+    global ext_implied
+    ext_implied = True
+
+def p_ExtensionDefault_2 (t):
+    'ExtensionDefault : '
+    global ext_implied
+    ext_implied = False
 
 def p_ModuleIdentifier_1 (t):
     'ModuleIdentifier : modulereference DefinitiveIdentifier' # name, oid
@@ -6214,7 +6261,6 @@ def p_Imports_1 (t):
 def p_importsbegin (t):
     'importsbegin : '
     global lcase_ident_assigned
-    global g_conform
     lcase_ident_assigned = {}
     lcase_ident_assigned.update(g_conform.use_item('ASSIGNED_ID', 'OBJECT_IDENTIFIER'))
 
@@ -6251,14 +6297,14 @@ def import_symbols_from_module(module, symbol_list):
     if module.val == 'Remote-Operations-Information-Objects':
         for i in range(len(symbol_list)):
             s = symbol_list[i]
-            if isinstance(s, Type_Ref) or isinstance(s, Class_Ref):
+            if isinstance(s, (Type_Ref, Class_Ref)):
                 x880_import(s.val)
                 if isinstance(s, Type_Ref) and is_class_ident(s.val):
                     symbol_list[i] = Class_Ref (val = s.val)
         return
     for i in range(len(symbol_list)):
         s = symbol_list[i]
-        if isinstance(s, Type_Ref) and is_class_ident("$%s$%s" % (module.val, s.val)):
+        if isinstance(s, Type_Ref) and is_class_ident(f"${module.val}${s.val}"):
             import_class_from_module(module.val, s.val)
         if isinstance(s, Type_Ref) and is_class_ident(s.val):
             symbol_list[i] = Class_Ref (val = s.val)
@@ -6277,7 +6323,6 @@ def p_AssignedIdentifier_2 (t):
 
 def p_AssignedIdentifier_3 (t):
     'AssignedIdentifier : '
-    pass
 
 def p_SymbolList_1 (t):
     'SymbolList : Symbol'
@@ -6346,7 +6391,19 @@ def p_DefinedValue_2(t):
 # 13.6
 def p_ExternalTypeReference (t):
     'ExternalTypeReference : modulereference DOT type_ref'
-    t[0] = Node ('ExternalTypeReference', module = t[1], typ = t[3])
+    # A reference to the type, resolved by eth_resolve_external_type_refs()
+    # and checked by eth_check_external_type_refs()
+    t[0] = t[3]
+    t[0].module = t[1]
+    t[0].ident = t[3].val
+    t[0].ref_module = parsed_module
+    external_type_refs.append(t[0])
+
+def external_type_ref_names():
+    return {(tr.module, tr.ident) for tr in external_type_refs}
+
+def qualified_type_name(module, ident):
+    return module + '.' + ident
 
 def p_ExternalValueReference (t):
     'ExternalValueReference : modulereference DOT identifier'
@@ -6372,6 +6429,7 @@ def p_ValueType (t):
                  | BooleanType
                  | IntegerType
                  | ObjectIdentifierType
+                 | RelativeOIDType
                  | OctetStringType
                  | RealType '''
 
@@ -6527,7 +6585,7 @@ def p_EnumeratedType (t):
 
 def p_Enumerations_1 (t):
     'Enumerations : Enumeration'
-    t[0] = { 'val' : t[1], 'ext' : None }
+    t[0] = { 'val' : t[1], 'ext' : [] if ext_implied else None }
 
 def p_Enumerations_2 (t):
     'Enumerations : Enumeration COMMA ELLIPSIS ExceptionSpec'
@@ -6626,12 +6684,16 @@ def p_NullValue (t):
 def p_SequenceType_1 (t):
     'SequenceType : SEQUENCE LBRACE RBRACE'
     t[0] = SequenceType (elt_list = [])
+    if ext_implied:
+        t[0].ext_list = []
 
 def p_SequenceType_2 (t):
     'SequenceType : SEQUENCE LBRACE ComponentTypeLists RBRACE'
     t[0] = SequenceType (elt_list = t[3]['elt_list'])
     if 'ext_list' in t[3]:
         t[0].ext_list = t[3]['ext_list']
+    elif ext_implied:
+        t[0].ext_list = []
     if 'elt_list2' in t[3]:
         t[0].elt_list2 = t[3]['elt_list2']
 
@@ -6677,7 +6739,6 @@ def p_ComponentTypeLists_7 (t):
 
 def p_ExtensionEndMarker (t):
     'ExtensionEndMarker : COMMA ELLIPSIS'
-    pass
 
 def p_ExtensionAdditionList_1 (t):
     'ExtensionAdditionList : COMMA ExtensionAddition'
@@ -6780,12 +6841,16 @@ def p_SequenceOfType (t):
 def p_SetType_1 (t):
     'SetType : SET LBRACE RBRACE'
     t[0] = SetType (elt_list = [])
+    if ext_implied:
+        t[0].ext_list = []
 
 def p_SetType_2 (t):
     'SetType : SET LBRACE ComponentTypeLists RBRACE'
     t[0] = SetType (elt_list = t[3]['elt_list'])
     if 'ext_list' in t[3]:
         t[0].ext_list = t[3]['ext_list']
+    elif ext_implied:
+        t[0].ext_list = []
     if 'elt_list2' in t[3]:
         t[0].elt_list2 = t[3]['elt_list2']
 
@@ -6805,6 +6870,8 @@ def p_ChoiceType (t):
     'ChoiceType : CHOICE LBRACE AlternativeTypeLists RBRACE'
     if 'ext_list' in t[3]:
         t[0] = ChoiceType (elt_list = t[3]['elt_list'], ext_list = t[3]['ext_list'])
+    elif ext_implied:
+        t[0] = ChoiceType (elt_list = t[3]['elt_list'], ext_list = [])
     else:
         t[0] = ChoiceType (elt_list = t[3]['elt_list'])
 
@@ -6864,7 +6931,7 @@ def p_ChoiceValue_1 (t):
 # 29 Notation for selection types
 
 # 29.1
-def p_SelectionType (t): #
+def p_SelectionType (t):
     'SelectionType : identifier LT Type'
     t[0] = SelectionType (typ = t[3], sel = t[1])
 
@@ -7262,7 +7329,7 @@ def p_PermittedAlphabet (t):
 def p_InnerTypeConstraints (t):
     '''InnerTypeConstraints : WITH COMPONENT SingleTypeConstraint
                             | WITH COMPONENTS MultipleTypeConstraints'''
-    pass # ignore PER invisible constraint
+    # ignore PER invisible constraint
 
 # 47.8.3
 def p_SingleTypeConstraint (t):
@@ -7309,7 +7376,6 @@ def p_value_constraint_1 (t):
 
 def p_value_constraint_2 (t):
     'value_constraint : '
-    pass
 
 def p_presence_constraint_1 (t):
     '''presence_constraint : PRESENT
@@ -7319,7 +7385,6 @@ def p_presence_constraint_1 (t):
 
 def p_presence_constraint_2 (t):
     '''presence_constraint : '''
-    pass
 
 # 47.9 Pattern constraint
 # 47.9.1
@@ -7332,17 +7397,14 @@ def p_PatternConstraint (t):
 # 49.4
 def p_ExceptionSpec_1 (t):
     'ExceptionSpec : EXCLAMATION ExceptionIdentification'
-    pass
 
 def p_ExceptionSpec_2 (t):
     'ExceptionSpec : '
-    pass
 
 def p_ExceptionIdentification (t):
     '''ExceptionIdentification : SignedNumber
                                | DefinedValue
                                | Type COLON Value '''
-    pass
 
 #  /*-----------------------------------------------------------------------*/
 #  /* Value Notation Productions */
@@ -7493,11 +7555,9 @@ def p_TypeFieldSpec (t):
 
 def p_TypeOptionalitySpec_1 (t):
     'TypeOptionalitySpec ::= OPTIONAL'
-    pass
 
 def p_TypeOptionalitySpec_2 (t):
     'TypeOptionalitySpec ::= DEFAULT Type'
-    pass
 
 # 9.6
 def p_FixedTypeValueFieldSpec (t):
@@ -7510,11 +7570,9 @@ def p_FixedTypeValueFieldSpec (t):
 
 def p_ValueOptionalitySpec_1 (t):
     'ValueOptionalitySpec ::= OPTIONAL'
-    pass
 
 def p_ValueOptionalitySpec_2 (t):
     'ValueOptionalitySpec ::= DEFAULT Value'
-    pass
 
 # 9.8
 
@@ -7533,11 +7591,9 @@ def p_FixedTypeValueSetFieldSpec (t):
 
 def p_ValueSetOptionalitySpec_1 (t):
     'ValueSetOptionalitySpec ::= OPTIONAL'
-    pass
 
 def p_ValueSetOptionalitySpec_2 (t):
     'ValueSetOptionalitySpec ::= DEFAULT ValueSet'
-    pass
 
 # 9.11
 def p_ObjectFieldSpec (t):
@@ -7550,11 +7606,9 @@ def p_ObjectFieldSpec (t):
 
 def p_ObjectOptionalitySpec_1 (t):
     'ObjectOptionalitySpec ::= OPTIONAL'
-    pass
 
 def p_ObjectOptionalitySpec_2 (t):
     'ObjectOptionalitySpec ::= DEFAULT Object'
-    pass
 
 # 9.12
 def p_ObjectSetFieldSpec (t):
@@ -7565,11 +7619,9 @@ def p_ObjectSetFieldSpec (t):
 
 def p_ObjectSetOptionalitySpec_1 (t):
     'ObjectSetOptionalitySpec ::= OPTIONAL'
-    pass
 
 def p_ObjectSetOptionalitySpec_2 (t):
     'ObjectSetOptionalitySpec ::= DEFAULT ObjectSet'
-    pass
 
 # 9.13
 def p_PrimitiveFieldName (t):
@@ -7614,8 +7666,6 @@ def p_lbraceobject(t):
 
 def p_braceobjectbegin(t):
     'braceobjectbegin : '
-    global lexer
-    global obj_class
     if set_class_syntax(obj_class):
         state = 'INITIAL'
     else:
@@ -7629,7 +7679,6 @@ def p_rbraceobject(t):
 
 def p_braceobjectend(t):
     'braceobjectend : '
-    global lexer
     lexer.pop_state()
     set_class_syntax(None)
 
@@ -7818,9 +7867,8 @@ def get_syntax_tokens(syntaxes):
 tokens = tokens + get_syntax_tokens(x681_syntaxes)
 
 def set_class_syntax(syntax):
-    global class_syntaxes_enabled
     global class_current_syntax
-    #print "set_class_syntax", syntax, class_current_syntax
+    #print("set_class_syntax", syntax, class_current_syntax)
     if class_syntaxes_enabled.get(syntax, False):
         class_current_syntax = syntax
         return True
@@ -7829,9 +7877,7 @@ def set_class_syntax(syntax):
         return False
 
 def is_class_syntax(name):
-    global class_syntaxes
-    global class_current_syntax
-    #print "is_class_syntax", name, class_current_syntax
+    #print("is_class_syntax", name, class_current_syntax)
     if not class_current_syntax:
         return False
     return name in class_syntaxes[class_current_syntax]
@@ -7894,8 +7940,8 @@ def set_type_to_class(cls, fld, pars):
         msg = None
 
     if msg:
-        msg0 = "Can not define CLASS field %s as '%s'\n" % (key, ' '.join(pars))
-        msg1 = "Already defined as '%s'" % (msg)
+        msg0 = f"Can not define CLASS field {key} as '{' '.join(pars)}'\n"
+        msg1 = f"Already defined as '{msg}'"
         raise CompError(msg0 + msg1)
 
     if (typename == 'ClassReference'):
@@ -7919,7 +7965,7 @@ def set_type_to_class(cls, fld, pars):
 
 def import_class_from_module(mod, cls):
     add_class_ident(cls)
-    mcls = "$%s$%s" % (mod, cls)
+    mcls = f"${mod}${cls}"
     for k in list(object_class_classrefs.keys()):
         kk = k.split('.', 1)
         if kk[0] == mcls:
@@ -8021,8 +8067,10 @@ def p_ComponentIdList_2 (t):
 
 # 11.1
 def p_ContentsConstraint (t):
-    'ContentsConstraint : CONTAINING type_ref'
+    '''ContentsConstraint : CONTAINING type_ref
+                          | CONTAINING ExternalTypeReference'''
     t[0] = Constraint(type = 'Contents', subtype = t[2])
+    t[2].in_constraint = True
 
 
 #--- ITU-T Recommendation X.683 -----------------------------------------------
@@ -8265,7 +8313,6 @@ def p_lbraceignore(t):
 
 def p_braceignorebegin(t):
     'braceignorebegin : '
-    global lexer
     lexer.level = 1
     lexer.push_state('braceignore')
 
@@ -8275,11 +8322,9 @@ def p_rbraceignore(t):
 
 def p_braceignoreend(t):
     'braceignoreend : '
-    global lexer
     lexer.pop_state()
 
 def p_error(t):
-    global input_file
     raise ParseError(t, input_file)
 
 def p_pyquote (t):
@@ -8312,9 +8357,9 @@ def eth_do_module (ast, ectx):
 def testyacc(s, fn, defined_dict):
     ast = yacc.parse(s, debug=0)
     time_str = time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime())
-    print("""#!/usr/bin/env python
-# Auto-generated from %s at %s
-from PyZ3950 import asn1""" % (fn, time_str))
+    print(f"""#!/usr/bin/env python
+# Auto-generated from {fn} at {time_str}
+from PyZ3950 import asn1""")
     for module in ast:
         eth_do_module (module, defined_dict)
 
@@ -8557,9 +8602,6 @@ def asn2wrs_main():
 
 # Python compiler
 def main():
-    if sys.version_info[0] < 3:
-        print("This requires Python 3")
-        sys.exit(2)
 
     testfn = testyacc
     if len (sys.argv) == 1:

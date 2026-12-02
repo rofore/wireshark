@@ -22,7 +22,7 @@
 #include <ui/qt/main_application.h>
 #include <ui/qt/main_window.h>
 #include <ui/qt/models/pref_models.h>
-#include <ui/qt/utils/themes/themed_icon.h>
+#include <ui/qt/utils/themes/contrast_adapt_icon.h>
 #include <ui/qt/utils/wireshark_mime_data.h>
 
 #include <wsutil/utf8_entities.h>
@@ -47,7 +47,6 @@
 DisplayFilterEntry::DisplayFilterEntry(QWidget *parent) :
     FilterExpressionEdit(parent)
 {
-    setAccessibleName(tr("Display filter entry"));
     setAcceptDrops(true);
 
     // Backends. setValidator/setCompleter/setBookmarkModel are widget-owned; the
@@ -66,11 +65,10 @@ DisplayFilterEntry::DisplayFilterEntry(QWidget *parent) :
     completionModel()->addSourceModel(completer->fieldsModel());
     completer->setModel(completionModel());
 
-    // Display chrome and mode. Blue bookmark; yellow when the filter is saved.
-    setBookmarkIcon(ThemedIcon(":/svg_icons/x-display-filter-bookmark.svg",
-                               ThemeManager::FilterBookmark),
-                    ThemedIcon(":/svg_icons/x-display-filter-bookmark.svg",
-                               ThemeManager::FilterBookmarkMatch));
+    // Display chrome and mode: FilterBookmarkDisplay, FilterBookmarkMatch when the
+    // filter is saved.
+    setBookmarkIcon(ContrastAdaptIcon(QStringLiteral(":/svg_icons/bookmark-display.svg"), QPalette::Base),
+                    ContrastAdaptIcon(QStringLiteral(":/svg_icons/bookmark-match.svg"), QPalette::Base));
     setBookmarkMenuLabels(tr("Saved Display Filters"),
                           tr("Save this filter"),
                           tr("Remove this filter"),
@@ -79,8 +77,7 @@ DisplayFilterEntry::DisplayFilterEntry(QWidget *parent) :
     setApplyActionVisible(true);        // explicit apply
     setPreferencesActionVisible(true);  // display has a filter-button prefs pane
 
-    setPlaceholderText(tr("Apply a display filter %1 <%2/>")
-                           .arg(UTF8_HORIZONTAL_ELLIPSIS).arg(DEFAULT_MODIFIER));
+    updateTranslations();
 
     // Generic base signals -> display vocabulary.
     connect(this, &FilterExpressionEdit::applied, this, [this](const QString &expr) {
@@ -89,6 +86,7 @@ DisplayFilterEntry::DisplayFilterEntry(QWidget *parent) :
     });
     connect(this, &FilterExpressionEdit::cleared, this, [this]() {
         last_applied_.clear();
+        setAppliedExpression(QString());
         emit filterPackets(QString(), true);
     });
     connect(this, &FilterEdit::syntaxStateChanged, this, [this](FilterEdit::SyntaxState s) {
@@ -164,6 +162,7 @@ void DisplayFilterEntry::displayFilterSuccess(bool success)
     // base re-enables the apply action on the next edit or state change.
     if (success)
         last_applied_ = text();
+    setAppliedExpression(success ? text() : QString());
 }
 
 void DisplayFilterEntry::updateStatus(SyntaxState state)
@@ -302,6 +301,20 @@ void DisplayFilterEntry::contextMenuEvent(QContextMenuEvent *event)
     menu->addAction(la);
 
     menu->popup(event->globalPos());
+}
+
+void DisplayFilterEntry::updateTranslations()
+{
+    setAccessibleName(tr("Display filter entry"));
+    setBookmarkMenuLabels(tr("Saved Display Filters"),
+                          tr("Save this filter"),
+                          tr("Remove this filter"),
+                          tr("Manage Display Filters"),
+                          tr("Filter Button Preferences…"));
+
+    setPlaceholderText(tr("Apply a display filter %1 <%2/>")
+                           .arg(UTF8_HORIZONTAL_ELLIPSIS).arg(DEFAULT_MODIFIER));
+    updateButtonTranslations();
 }
 
 void DisplayFilterEntry::displayFilterExpression()

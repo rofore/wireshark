@@ -17,6 +17,7 @@
 #include <epan/to_str.h>
 #include <epan/oui.h>
 #include <epan/expert.h>
+#include <epan/exceptions.h>
 #include <epan/tfs.h>
 #include <epan/iana-info.h>
 #include <wsutil/array.h>
@@ -493,7 +494,7 @@ static const value_string oui_vals[] = {
 };
 
 static int
-get_lcaf_data(tvbuff_t *tvb, int offset, uint8_t *lcaf_type, uint16_t *len)
+get_lcaf_data(tvbuff_t *tvb, int offset, uint8_t *lcaf_type, unsigned *len)
 {
     /* Jump over Rsvd1 and Flags (16 bits) */
     offset += 2;
@@ -515,15 +516,17 @@ get_lcaf_data(tvbuff_t *tvb, int offset, uint8_t *lcaf_type, uint16_t *len)
     return offset;
 }
 
-const char *
+#define MAX_ADDR_STR_LEVEL 4
+
+static const char *
 // NOLINTNEXTLINE(misc-no-recursion)
-get_addr_str(tvbuff_t *tvb, packet_info *pinfo, int offset, uint16_t afi, uint16_t *addr_len)
+get_addr_str_level(tvbuff_t *tvb, packet_info *pinfo, int offset, uint16_t afi, unsigned *addr_len, unsigned level)
 {
     const char        *notset_str = "not set";
     const char        *addr_str;
     uint8_t            lcaf_type;
     uint32_t           iid, asn;
-    uint16_t           cur_len;
+    unsigned           cur_len;
 
     switch (afi) {
         case AFNUM_RESERVED_0:
@@ -543,17 +546,21 @@ get_addr_str(tvbuff_t *tvb, packet_info *pinfo, int offset, uint16_t afi, uint16
             if (lcaf_type == LCAF_IID) {
                 iid = tvb_get_ntohl(tvb, offset + LCAF_HEADER_LEN);
                 afi = tvb_get_ntohs(tvb, offset + LCAF_HEADER_LEN + 4);
-                increment_dissection_depth(pinfo);
-                addr_str = get_addr_str(tvb, pinfo, offset + LCAF_HEADER_LEN + 6, afi, &cur_len);
-                decrement_dissection_depth(pinfo);
+                if (level >= MAX_ADDR_STR_LEVEL)
+                    return "(nested too deeply)";
+                addr_str = get_addr_str_level(tvb, pinfo, offset + LCAF_HEADER_LEN + 6, afi, &cur_len, level + 1);
+                if (addr_str == NULL)
+                    addr_str = "(unknown)";
                 return wmem_strdup_printf(pinfo->pool, "[%d] %s", iid, addr_str);
             }
             if (lcaf_type == LCAF_ASN) {
                 asn = tvb_get_ntohl(tvb, offset + LCAF_HEADER_LEN);
                 afi = tvb_get_ntohs(tvb, offset + LCAF_HEADER_LEN + 4);
-                increment_dissection_depth(pinfo);
-                addr_str = get_addr_str(tvb, pinfo, offset + LCAF_HEADER_LEN + 6, afi, &cur_len);
-                decrement_dissection_depth(pinfo);
+                if (level >= MAX_ADDR_STR_LEVEL)
+                    return "(nested too deeply)";
+                addr_str = get_addr_str_level(tvb, pinfo, offset + LCAF_HEADER_LEN + 6, afi, &cur_len, level + 1);
+                if (addr_str == NULL)
+                    addr_str = "(unknown)";
                 return wmem_strdup_printf(pinfo->pool, "%s (ASN %d)", addr_str, asn);
             }
             return addr_str;
@@ -571,12 +578,24 @@ get_addr_str(tvbuff_t *tvb, packet_info *pinfo, int offset, uint16_t afi, uint16
     }
 }
 
+const char *
+get_addr_str(tvbuff_t *tvb, packet_info *pinfo, int offset, uint16_t afi, unsigned *addr_len)
+{
+    return get_addr_str_level(tvb, pinfo, offset, afi, addr_len, 0);
+}
+
+static const char *
+str_or_unk(const char *str)
+{
+    return str ? str : "(unknown)";
+}
+
 static int
 // NOLINTNEXTLINE(misc-no-recursion)
 dissect_lcaf_natt_rloc(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
         int offset, const char *str, int idx)
 {
-    uint16_t     addr_len = 0;
+    unsigned     addr_len = 0;
     uint16_t     rloc_afi;
     const char *rloc_str;
     proto_item  *ti;
@@ -612,9 +631,9 @@ dissect_lcaf_natt_rloc(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     }
 
     if (idx) {
-        proto_item_append_text(ti, str, idx, rloc_str);
+        proto_item_append_text(ti, str, idx, str_or_unk(rloc_str));
     } else {
-        proto_item_append_text(ti, str, rloc_str);
+        proto_item_append_text(ti, str, str_or_unk(rloc_str));
     }
     proto_item_set_len(ti, 2 + addr_len);
 
@@ -626,7 +645,7 @@ static int
 dissect_lcaf_elp_hop(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
         int offset, int idx, proto_item *tip)
 {
-    uint16_t     addr_len = 0;
+    unsigned     addr_len = 0;
     uint16_t     hop_afi;
     uint16_t     hop_flags;
     const char *hop_str;
@@ -677,7 +696,7 @@ dissect_lcaf_elp_hop(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
         proto_item_append_text(ti, ":");
     }
 
-    proto_item_append_text(ti, " %s", hop_str);
+    proto_item_append_text(ti, " %s", str_or_unk(hop_str));
     proto_item_set_len(ti, 4 + addr_len);
 
     if (hop_flags & 0x04)
@@ -687,7 +706,7 @@ dissect_lcaf_elp_hop(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     if (hop_flags & 0x01)
         proto_item_append_text(ti, ", Strict");
 
-    proto_item_append_text(tip, ", %s", hop_str);
+    proto_item_append_text(tip, ", %s", str_or_unk(hop_str));
 
     return addr_len + 4;
 }
@@ -699,7 +718,7 @@ dissect_lcaf_rle_entry(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
         int offset, int idx, proto_item *tip)
 {
     uint8_t      level;
-    uint16_t     addr_len = 0;
+    unsigned     addr_len = 0;
     uint16_t     entry_afi;
     const char *entry_str;
     proto_item  *ti;
@@ -746,10 +765,10 @@ dissect_lcaf_rle_entry(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
         proto_item_append_text(ti, ":");
     }
 
-    proto_item_append_text(ti, " %s, level %d", entry_str, level);
+    proto_item_append_text(ti, " %s, level %d", str_or_unk(entry_str), level);
     proto_item_set_len(ti, 6 + addr_len);
 
-    proto_item_append_text(tip, ", %s (%d)", entry_str, level);
+    proto_item_append_text(tip, ", %s (%d)", str_or_unk(entry_str), level);
 
     return addr_len + 6;
 }
@@ -770,7 +789,7 @@ dissect_lcaf_afi_list(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     int i = 1;
     int str_len;
 
-    uint16_t           addr_len = 0;
+    unsigned           addr_len = 0;
     uint16_t           afi;
     const char        *lcaf_str;
     char              *disp_str;
@@ -827,7 +846,7 @@ dissect_lcaf_afi_list(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
             default:
                 expert_add_info_format(pinfo, tree, &ei_lisp_unexpected_field,
                         "Unexpected AFI (%d), cannot decode", afi);
-                return -1;
+                return offset;
         }
         i++;
     }
@@ -858,7 +877,8 @@ static int
 dissect_lcaf_iid(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, proto_item *tip)
 {
     const char *ip_address;
-    uint16_t afi, addr_len = 0;
+    uint16_t afi;
+    unsigned addr_len = 0;
     int str_len;
 
     /* Instance ID (4 bytes) */
@@ -932,7 +952,8 @@ static int
 dissect_lcaf_asn(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, proto_item *tip)
 {
     const char *addr;
-    uint16_t afi, addr_len = 0;
+    uint16_t afi;
+    unsigned addr_len = 0;
     int str_len;
 
     /* AS Number (4 bytes) */
@@ -1009,15 +1030,14 @@ static int
 // NOLINTNEXTLINE(misc-no-recursion)
 dissect_lcaf_geo(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, proto_item *tir)
 {
-    uint16_t addr_len = 0;
+    unsigned addr_len = 0;
     bool north, east;
-    uint16_t deg;
+    uint16_t deg, hemisphere;
     uint8_t min, sec;
     uint32_t alt;
     uint16_t afi;
     int str_len;
     const char *ip_address;
-    const uint16_t mask = 0x7FFF;   /* prepare mask for N or E bit */
     proto_item *ti_lat, *ti_lon, *ti_alt;
     proto_tree *lat_tree, *lon_tree;
 
@@ -1027,11 +1047,9 @@ dissect_lcaf_geo(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset
     lat_tree = proto_item_add_subtree(ti_lat, ett_lisp_lcaf_geo_lat);
 
     /* Hemisphere and degrees (2 bytes) */
-    proto_tree_add_item(lat_tree, hf_lisp_lcaf_geo_lat_hemisphere, tvb, offset, 2, ENC_BIG_ENDIAN);
-    proto_tree_add_item(lat_tree, hf_lisp_lcaf_geo_lat_deg, tvb, offset, 2, ENC_BIG_ENDIAN);
-    deg = tvb_get_ntohs(tvb, offset);
-    north = deg >> 15;
-    deg &= mask;
+    proto_tree_add_item_ret_uint16(lat_tree, hf_lisp_lcaf_geo_lat_hemisphere, tvb, offset, 2, ENC_BIG_ENDIAN, &hemisphere);
+    proto_tree_add_item_ret_uint16(lat_tree, hf_lisp_lcaf_geo_lat_deg, tvb, offset, 2, ENC_BIG_ENDIAN, &deg);
+    north = (bool)hemisphere;
     if (deg > 90)
         expert_add_info_format(pinfo, tree, &ei_lisp_invalid_field,
                 "Invalid latitude degrees value (%d)", deg);
@@ -1062,11 +1080,9 @@ dissect_lcaf_geo(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset
     lon_tree = proto_item_add_subtree(ti_lon, ett_lisp_lcaf_geo_lon);
 
     /* Hemisphere and degrees (2 bytes) */
-    proto_tree_add_item(lon_tree, hf_lisp_lcaf_geo_lon_hemisphere, tvb, offset, 2, ENC_BIG_ENDIAN);
-    proto_tree_add_item(lon_tree, hf_lisp_lcaf_geo_lon_deg, tvb, offset, 2, ENC_BIG_ENDIAN);
-    deg = tvb_get_ntohs(tvb, offset);
-    east = deg >> 15;
-    deg &= mask;
+    proto_tree_add_item_ret_uint16(lon_tree, hf_lisp_lcaf_geo_lon_hemisphere, tvb, offset, 2, ENC_BIG_ENDIAN, &hemisphere);
+    proto_tree_add_item_ret_uint16(lon_tree, hf_lisp_lcaf_geo_lon_deg, tvb, offset, 2, ENC_BIG_ENDIAN, &deg);
+    east = (bool)hemisphere;
     if (deg > 180)
         expert_add_info_format(pinfo, tree, &ei_lisp_invalid_field,
                 "Invalid longitude degrees value (%d)", deg);
@@ -1241,17 +1257,18 @@ static int
 dissect_lcaf_nonce_loc(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, proto_item *tip)
 {
     const char *addr;
-    uint16_t afi, addr_len = 0;
+    uint16_t afi;
+    unsigned addr_len = 0;
     int str_len;
 
     /* Reserved (1 byte) */
     proto_tree_add_item(tree, hf_lisp_lcaf_nonce_loc_res, tvb, offset, 1, ENC_BIG_ENDIAN);
-    proto_item_append_text(tip, ": %d", tvb_get_ntohl(tvb, offset));
+    proto_item_append_text(tip, ": %d", tvb_get_uint8(tvb, offset));
     offset += 1;
 
     /* Nonce (3 bytes) */
     proto_tree_add_item(tree, hf_lisp_lcaf_nonce_loc, tvb, offset, 3, ENC_BIG_ENDIAN);
-    proto_item_append_text(tip, ": %d", tvb_get_ntohl(tvb, offset));
+    proto_item_append_text(tip, ": %d", tvb_get_ntoh24(tvb, offset));
     offset += 3;
 
     /* AFI (2 bytes) */
@@ -1325,7 +1342,8 @@ dissect_lcaf_mcast_info(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
         int offset, proto_item *tir)
 {
     uint8_t      src_masklen, grp_masklen;
-    uint16_t     afi, addr_len = 0;
+    uint16_t     afi;
+    unsigned     addr_len = 0;
     uint32_t     iid;
     const char *src_str, *grp_str;
     proto_item  *ti_src, *ti_grp;
@@ -1376,7 +1394,7 @@ dissect_lcaf_mcast_info(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
                     "Unexpected Source Prefix AFI (%d), cannot decode", afi);
     }
 
-    proto_item_append_text(ti_src, ": %s", src_str);
+    proto_item_append_text(ti_src, ": %s", str_or_unk(src_str));
     proto_item_set_len(ti_src, 2 + addr_len);
 
     ti_grp = proto_tree_add_item(tree, hf_lisp_lcaf_mcinfo_grp, tvb, offset, 2, ENC_NA);
@@ -1408,10 +1426,10 @@ dissect_lcaf_mcast_info(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
                     "Unexpected Destination Prefix AFI (%d), cannot decode", afi);
     }
 
-    proto_item_append_text(ti_grp, ": %s", grp_str);
+    proto_item_append_text(ti_grp, ": %s", str_or_unk(grp_str));
     proto_item_set_len(ti_grp, 2 + addr_len);
 
-    proto_item_append_text(tir, " ([%d], %s/%d, %s/%d)", iid, src_str, src_masklen, grp_str, grp_masklen);
+    proto_item_append_text(tir, " ([%d], %s/%d, %s/%d)", iid, str_or_unk(src_str), src_masklen, str_or_unk(grp_str), grp_masklen);
     return offset;
 }
 
@@ -1483,7 +1501,8 @@ dissect_lcaf_src_dst_key(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
         int offset, proto_item *tir)
 {
     uint8_t      src_masklen, dst_masklen;
-    uint16_t     afi, addr_len = 0;
+    uint16_t     afi;
+    unsigned     addr_len = 0;
     const char *src_str, *dst_str;
     proto_item  *ti_src, *ti_dst;
     proto_tree  *src_tree, *dst_tree;
@@ -1535,7 +1554,7 @@ dissect_lcaf_src_dst_key(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
                     "Unexpected Source Prefix AFI (%d), cannot decode", afi);
     }
 
-    proto_item_append_text(ti_src, ": %s", src_str);
+    proto_item_append_text(ti_src, ": %s", str_or_unk(src_str));
     proto_item_set_len(ti_src, 2 + addr_len);
 
     ti_dst = proto_tree_add_item(tree, hf_lisp_lcaf_srcdst_dst, tvb, offset, 2, ENC_NA);
@@ -1573,10 +1592,10 @@ dissect_lcaf_src_dst_key(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
                     "Unexpected Destination Prefix AFI (%d), cannot decode", afi);
     }
 
-    proto_item_append_text(ti_dst, ": %s", dst_str);
+    proto_item_append_text(ti_dst, ": %s", str_or_unk(dst_str));
     proto_item_set_len(ti_dst, 2 + addr_len);
 
-    proto_item_append_text(tir, " (%s/%d, %s/%d)", src_str, src_masklen, dst_str, dst_masklen);
+    proto_item_append_text(tir, " (%s/%d, %s/%d)", str_or_unk(src_str), src_masklen, str_or_unk(dst_str), dst_masklen);
     return offset;
 }
 
@@ -1644,7 +1663,8 @@ static int
 dissect_lcaf_kv_addr_pair(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
         int offset)
 {
-    uint16_t     afi, addr_len = 0;
+    uint16_t     afi;
+    unsigned     addr_len = 0;
     const char *key_str, *value_str;
     proto_item  *ti_key, *ti_value;
     proto_tree  *key_tree, *value_tree;
@@ -1690,7 +1710,7 @@ dissect_lcaf_kv_addr_pair(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
                     "Unexpected Key AFI (%d), cannot decode", afi);
     }
 
-    proto_item_append_text(ti_key, ": %s", key_str);
+    proto_item_append_text(ti_key, ": %s", str_or_unk(key_str));
     proto_item_set_len(ti_key, 2 + addr_len);
 
     ti_value = proto_tree_add_item(tree, hf_lisp_lcaf_kv_value, tvb, offset, 2, ENC_NA);
@@ -1733,7 +1753,7 @@ dissect_lcaf_kv_addr_pair(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
                     "Unexpected Value AFI (%d), cannot decode", afi);
     }
 
-    proto_item_append_text(ti_value, ": %s", value_str);
+    proto_item_append_text(ti_value, ": %s", str_or_unk(value_str));
     proto_item_set_len(ti_value, 2 + addr_len);
 
     return offset;
@@ -1913,7 +1933,8 @@ dissect_lcaf(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, pr
             break;
         default:
             proto_tree_add_expert(tree, pinfo, &ei_lisp_undecoded, tvb, offset, len);
-            return offset + len;
+            offset += len;
+            break;
     }
     decrement_dissection_depth(pinfo);
     return offset;
@@ -1939,7 +1960,7 @@ static int
 dissect_lisp_locator(tvbuff_t *tvb, packet_info *pinfo, proto_tree *lisp_mapping_tree, int rec)
 {
     int          offset   = 0;
-    uint16_t     addr_len = 0;
+    unsigned     addr_len = 0;
     uint8_t      prio;
     uint8_t      weight;
     uint8_t      m_prio;
@@ -2034,7 +2055,7 @@ dissect_lisp_mapping(tvbuff_t *tvb, packet_info *pinfo, proto_tree *lisp_tree,
 {
     int          i;
     int          str_len;
-    uint16_t     addr_len      = 0;
+    unsigned     addr_len      = 0;
     uint8_t      prefix_mask, loc_cnt;
     uint16_t     flags;
     uint16_t     act;
@@ -2202,7 +2223,7 @@ static void
 dissect_lisp_map_request(tvbuff_t *tvb, packet_info *pinfo, proto_tree *lisp_tree)
 {
     int                i;
-    uint16_t           addr_len    = 0;
+    unsigned           addr_len    = 0;
     int                offset      = 0;
     uint16_t           flags;
     bool               mrep;
@@ -2818,7 +2839,7 @@ dissect_lisp_info(tvbuff_t *tvb, packet_info *pinfo, proto_tree *lisp_tree)
     uint8_t      prefix_mask;
     uint16_t     prefix_afi, afi;
     const char *prefix;
-    uint16_t     addr_len = 0;
+    unsigned     addr_len = 0;
     proto_item  *tir, *ti_prefix;
     proto_tree  *prefix_tree;
 
@@ -2974,7 +2995,7 @@ dissect_lisp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_
 {
     uint8_t type;
 
-    proto_tree *lisp_tree = NULL;
+    proto_tree * volatile lisp_tree = NULL;
 
     /* Clear Info column before fetching data in case an exception is thrown */
     col_clear(pinfo->cinfo, COL_INFO);
@@ -3034,7 +3055,16 @@ dissect_lisp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_
         break;
     case LISP_ECM:
         encapsulated = true;
-        dissect_lisp_ecm(tvb, pinfo, tree, lisp_tree);
+        /* The flags must not leak into the next packet if the
+           inner dissection throws. */
+        TRY {
+            dissect_lisp_ecm(tvb, pinfo, tree, lisp_tree);
+        }
+        FINALLY {
+            encapsulated = false;
+            ddt_originated = false;
+        }
+        ENDTRY;
         break;
     default:
         call_data_dissector(tvb, pinfo, tree);

@@ -17,19 +17,21 @@
 
 import os
 import sys
+
 from pyclibrary import CParser
+
 
 def parse_files(infiles, outfile):
 
-    print("Input: {}".format(infiles))
-    print("Output: '{}'".format(outfile))
+    print(f"Input: {infiles}")
+    print(f"Output: '{outfile}'")
     pre_line_count = 0
     with open(outfile, 'r') as out_f:
         pre_line_count = len(out_f.read().splitlines())
 
     parser = CParser(infiles)
 
-    source = """\
+    source = f"""\
 /*
  * Wireshark - Network traffic analyzer
  * By Gerald Combs <gerald@wireshark.org>
@@ -37,7 +39,7 @@ def parse_files(infiles, outfile):
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * Generated automatically from %s. It can be re-created by running
+ * Generated automatically from {os.path.basename(sys.argv[0])}. It can be re-created by running
  * "tools/make-enums.py" from the top source directory.
  *
  * It is fine to edit this file by hand. Particularly if a symbol
@@ -45,10 +47,10 @@ def parse_files(infiles, outfile):
  * requirement to re-run the generator script.
  *
  */
-""" % (os.path.basename(sys.argv[0]))
+"""
 
     for f in infiles:
-        source += '#include <{}>\n'.format(f)
+        source += f'#include <{f}>\n'
 
     source += """
 #define ENUM(arg) { #arg, arg }
@@ -62,7 +64,7 @@ static ws_enum_t const all_enums[] = {
 
     for s in symbols:
         if isinstance(definitions[s], int):
-            source += '    ENUM({}),\n'.format(s)
+            source += f'    ENUM({s}),\n'
 
     source += """\
     { NULL, 0 },
@@ -75,18 +77,17 @@ static ws_enum_t const all_enums[] = {
         sys.exit(1)
 
     try:
-        fh = open(outfile, 'w')
+        with open(outfile, 'w') as fh:
+            fh.write(source)
     except OSError:
         sys.exit('Unable to write ' + outfile + '.\n')
-
-    fh.write(source)
-    fh.close()
 
 epan_files = [
     "epan/address.h",
     "epan/iana-info.h",
     "epan/ftypes/ftypes.h",
     "epan/proto.h",         # PyClibrary 0.3.0 needs this after ftypes.h
+    "epan/register.h",      # protocol_group_t (PyClibrary does not follow #includes)
     "epan/stat_groups.h",
 ]
 parse_files(epan_files, "epan/introspection-enums.c")

@@ -263,6 +263,10 @@ dissect_darwin_dpib_id(tvbuff_t* tvb _U_, packet_info* pinfo, proto_tree* tree _
 {
     wtap_optval_t* optval = (wtap_optval_t*)data;
 
+    if (!optval) {
+        return 0;
+    }
+
     struct darwin_md* darwin = get_darwin_proto_data(pinfo);
     darwin->dpib_id = optval->uint32val;
     darwin->present_opts |= PINFO_DARWIN_MD_HAS_DPIB_ID;
@@ -274,6 +278,10 @@ static int
 dissect_darwin_effective_dpib_id(tvbuff_t* tvb _U_, packet_info* pinfo, proto_tree* tree _U_, void* data)
 {
     wtap_optval_t* optval = (wtap_optval_t*)data;
+
+    if (!optval) {
+        return 0;
+    }
 
     struct darwin_md* darwin = get_darwin_proto_data(pinfo);
     darwin->effective_dpib_id = optval->uint32val;
@@ -287,6 +295,10 @@ dissect_darwin_svc_code(tvbuff_t* tvb _U_, packet_info* pinfo, proto_tree* tree 
 {
     wtap_optval_t* optval = (wtap_optval_t*)data;
 
+    if (!optval) {
+        return 0;
+    }
+
     struct darwin_md* darwin = get_darwin_proto_data(pinfo);
     darwin->svc_code = optval->uint32val;
     darwin->present_opts |= PINFO_DARWIN_MD_HAS_SVC_CODE;
@@ -298,6 +310,10 @@ static int
 dissect_darwin_md_flags(tvbuff_t* tvb _U_, packet_info* pinfo, proto_tree* tree _U_, void* data)
 {
     wtap_optval_t* optval = (wtap_optval_t*)data;
+
+    if (!optval) {
+        return 0;
+    }
 
     struct darwin_md* darwin = get_darwin_proto_data(pinfo);
     darwin->md_flags = optval->uint32val;
@@ -311,6 +327,10 @@ dissect_darwin_flow_id(tvbuff_t* tvb _U_, packet_info* pinfo, proto_tree* tree _
 {
     wtap_optval_t* optval = (wtap_optval_t*)data;
 
+    if (!optval) {
+        return 0;
+    }
+
     struct darwin_md* darwin = get_darwin_proto_data(pinfo);
     darwin->flow_id = optval->uint32val;
     darwin->present_opts |= PINFO_DARWIN_MD_HAS_FLOW_ID;
@@ -323,6 +343,10 @@ dissect_darwin_trace_tag(tvbuff_t* tvb _U_, packet_info* pinfo, proto_tree* tree
 {
     wtap_optval_t* optval = (wtap_optval_t*)data;
 
+    if (!optval) {
+        return 0;
+    }
+
     struct darwin_md* darwin = get_darwin_proto_data(pinfo);
     darwin->trace_tag = optval->uint32val;
     darwin->present_opts |= PINFO_DARWIN_MD_HAS_TRACE_TAG;
@@ -334,6 +358,10 @@ static int
 dissect_darwin_drop_reason(tvbuff_t* tvb _U_, packet_info* pinfo, proto_tree* tree _U_, void* data)
 {
     wtap_optval_t* optval = (wtap_optval_t*)data;
+
+    if (!optval) {
+        return 0;
+    }
 
     const value_string *domain_vals = NULL;
 
@@ -376,6 +404,10 @@ dissect_darwin_drop_line(tvbuff_t* tvb _U_, packet_info* pinfo, proto_tree* tree
 {
     wtap_optval_t* optval = (wtap_optval_t*)data;
 
+    if (!optval) {
+        return 0;
+    }
+
     struct darwin_md* darwin = get_darwin_proto_data(pinfo);
     darwin->drop_line = optval->uint32val;
     darwin->present_opts |= PINFO_DARWIN_MD_HAS_DROP_LINE;
@@ -388,6 +420,10 @@ dissect_darwin_drop_func(tvbuff_t* tvb _U_, packet_info* pinfo, proto_tree* tree
 {
     wtap_optval_t* optval = (wtap_optval_t*)data;
 
+    if (!optval) {
+        return 0;
+    }
+
     struct darwin_md* darwin = get_darwin_proto_data(pinfo);
     darwin->drop_func = optval->stringval;
     darwin->present_opts |= PINFO_DARWIN_MD_HAS_DROP_FUNC;
@@ -399,6 +435,10 @@ static int
 dissect_darwin_comp_gencnt(tvbuff_t* tvb _U_, packet_info* pinfo, proto_tree* tree _U_, void* data)
 {
     wtap_optval_t* optval = (wtap_optval_t*)data;
+
+    if (!optval) {
+        return 0;
+    }
 
     struct darwin_md* darwin = get_darwin_proto_data(pinfo);
     darwin->comp_gencnt = optval->uint32val;
@@ -427,6 +467,9 @@ dissect_darwin_data(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree, void* d
 
         proc_id = epan_get_process_id(pinfo->epan, darwin->dpib_id, section_number);
         proc_name = epan_get_process_name(pinfo->epan, darwin->dpib_id, section_number);
+        col_add_fstr(pinfo->cinfo, COL_PROCESS_ID, "%u", proc_id);
+        if (proc_name)
+            col_add_str(pinfo->cinfo, COL_PROCESS_NAME, proc_name);
 
         /* If the effective dpib id is not present, or is equal to the primary dpib id,
          * set the eproc_id to proc_id.
@@ -441,45 +484,45 @@ dissect_darwin_data(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree, void* d
             eproc_name = epan_get_process_name(pinfo->epan, darwin->effective_dpib_id, section_number);
         }
 
+        proto_item* proc_info_item;
+        proto_tree* proc_info_tree;
+
+        proc_info_item = proto_tree_add_item(tree, hf_process_info, tvb, 0, 0, ENC_NA);
+        proc_info_tree = proto_item_add_subtree(proc_info_item, ett_proc_info);
+        PROTO_ITEM_SET_GENERATED(proc_info_item);
         if (proc_name) {
-            proto_item* proc_info_item;
-            proto_tree* proc_info_tree;
-
-            if (proc_id == eproc_id) {
-                proc_info_item = proto_tree_add_item(tree, hf_process_info, tvb, 0, 0, ENC_NA);
-                proc_info_tree = proto_item_add_subtree(proc_info_item, ett_proc_info);
-                PROTO_ITEM_SET_GENERATED(proc_info_item);
-                proto_item_append_text(proc_info_item, ": %s(%u)", proc_name, proc_id);
-                ti = proto_tree_add_uint(proc_info_tree, hf_process_info_pid, tvb, 0, 0, proc_id);
-                PROTO_ITEM_SET_GENERATED(ti);
-                ti = proto_tree_add_string(proc_info_tree, hf_process_info_pname, tvb, 0, 0, proc_name);
-                PROTO_ITEM_SET_GENERATED(ti);
-            }
-            else {
-                proc_info_item = proto_tree_add_item(tree, hf_process_info, tvb, 0, 0, ENC_NA);
-                proc_info_tree = proto_item_add_subtree(proc_info_item, ett_proc_info);
-                PROTO_ITEM_SET_GENERATED(proc_info_item);
-                proto_item_append_text(proc_info_item, ": %s(%u) [%s(%u)]", proc_name, proc_id, eproc_name, eproc_id);
-                ti = proto_tree_add_uint(proc_info_tree, hf_process_info_pid, tvb, 0, 0, proc_id);
-                PROTO_ITEM_SET_GENERATED(ti);
-                ti = proto_tree_add_string(proc_info_tree, hf_process_info_pname, tvb, 0, 0, proc_name);
-                PROTO_ITEM_SET_GENERATED(ti);
-            }
-
+            proto_item_append_text(proc_info_item, ": %s(%u)", proc_name, proc_id);
             proto_item_append_text(tree, " proc: %s(%u)", proc_name, proc_id);
         }
         else {
+            proto_item_append_text(proc_info_item, ": %u", proc_id);
             proto_item_append_text(tree, " pid: %u", proc_id);
+        }
+        ti = proto_tree_add_uint(proc_info_tree, hf_process_info_pid, tvb, 0, 0, proc_id);
+        PROTO_ITEM_SET_GENERATED(ti);
+        if (proc_name) {
+            ti = proto_tree_add_string(proc_info_tree, hf_process_info_pname, tvb, 0, 0, proc_name);
+            PROTO_ITEM_SET_GENERATED(ti);
         }
 
         /* This extra scrutiny is to ensure that the effective process id
          * is _actually_ different from the primary process id.
          */
-        if ((proc_id != eproc_id) && (eproc_name != NULL)) {
+        if (proc_id != eproc_id) {
+            if (eproc_name) {
+                proto_item_append_text(proc_info_item, " [%s(%u)]", eproc_name, eproc_id);
                 proto_item_append_text(tree, " [%s(%u)]", eproc_name, eproc_id);
-        }
-        else {
-            proto_item_append_text(tree, " [%u]", eproc_id);
+            }
+            else {
+                proto_item_append_text(proc_info_item, " [%u]", eproc_id);
+                proto_item_append_text(tree, " [%u]", eproc_id);
+            }
+            ti = proto_tree_add_uint(proc_info_tree, hf_process_info_epid, tvb, 0, 0, eproc_id);
+            PROTO_ITEM_SET_GENERATED(ti);
+            if (eproc_name) {
+                ti = proto_tree_add_string(proc_info_tree, hf_process_info_epname, tvb, 0, 0, eproc_name);
+                PROTO_ITEM_SET_GENERATED(ti);
+            }
         }
     }
 

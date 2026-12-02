@@ -21,12 +21,14 @@
 
 #include <epan/prefs-int.h>
 
+#include <wsutil/profile_inherit.h>
 #include <wsutil/utf8_entities.h>
 
 #include <QAbstractButton>
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -124,6 +126,13 @@ pref_show(pref_t *pref, void *user_data)
         QCheckBox *bool_cb = new QCheckBox(title_to_shortcut(prefs_get_title(pref)));
         bool_cb->setToolTip(tooltip);
         bool_cb->setProperty(pref_prop_, VariantPointer<pref_t>::asQVariant(pref));
+        if (name == QStringLiteral("nameres.include_parent") && !profile_has_parent(NULL)) {
+            // The Default profile has no parent to inherit from
+            bool_cb->setEnabled(false);
+            bool_cb->setToolTip(QStringLiteral("<span>%1</span><br/><br/>%2")
+                                .arg(QObject::tr("The Default profile has no parent profile."))
+                                .arg(name));
+        }
         vb->addWidget(bool_cb);
         break;
     }
@@ -349,19 +358,18 @@ ModulePreferencesScrollArea::ModulePreferencesScrollArea(module_t *module, QWidg
 
     if (!module) return;
 
-    /* Show the preference's description at the top of the page */
-    QFont font;
-    font.setBold(true);
-    QLabel *label = new QLabel(module->description);
-    label->setFont(font);
-    ui->verticalLayout->addWidget(label);
+    /* Show the preference's description as the title of the page */
+    QGroupBox *box = new QGroupBox(title_to_shortcut(module->description));
+    QVBoxLayout *box_layout = new QVBoxLayout(box);
+    ui->verticalLayout->addWidget(box);
 
     prefSearchData searchData;
-    searchData.layout = ui->verticalLayout;
+    searchData.layout = box_layout;
     searchData.moduleName = module->name;
 
     /* Add items for each of the preferences */
     prefs_pref_foreach(module, pref_show, &searchData);
+    set_section_title_font(box);
 
     foreach (QLineEdit *le, findChildren<QLineEdit *>()) {
         pref_t *pref = VariantPointer<pref_t>::asPtr(le->property(pref_prop_));
@@ -535,11 +543,9 @@ void ModulePreferencesScrollArea::updateWidgets()
                 MainWindow* topWidget = mainApp->mainWindow();
                 /* Ensure there is one unique or multiple selections. See issue 18642 */
                 if (topWidget->hasSelection() || topWidget->hasUniqueSelection()) {
-                    frame_data * fdata = topWidget->frameDataForRow((topWidget->selectedRows()).at(0));
-                    enum_cb->setCurrentIndex(enum_cb->findData(fdata->tcp_snd_manual_analysis));
-                    QList<int> rows = topWidget->selectedRows();
-                    foreach (int row, rows) {
-                        frame_data * fdata = topWidget->frameDataForRow(row);
+                    QList<frame_data *> frames = topWidget->selectedFrames();
+                    enum_cb->setCurrentIndex(enum_cb->findData(frames.at(0)->tcp_snd_manual_analysis));
+                    foreach (frame_data * fdata, frames) {
                         prefs_add_list_value(pref, fdata, pref_stashed);
                     }
                 }

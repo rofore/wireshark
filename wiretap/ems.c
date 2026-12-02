@@ -58,7 +58,7 @@ static bool parse(ems_line *line, ems_msg_t *msg) {
     int i;
 
     // try to parse for L1
-    i = sscanf((char *)line, "%03u %02u %02u %02u %02u %02u %02u %u %64c",
+    i = sscanf((char *)line, "%03u %02u %02u %02u %02u %02u %02u %2u %64c",
                 &msg->prn,
                 &msg->year,
                 &msg->month,
@@ -116,15 +116,18 @@ wtap_open_return_val ems_open(wtap *wth, int *err, char **err_info) {
     ws_debug("opening file");
 
     // read complete EMS line
-    if (!file_gets((char *)line, MAX_EMS_LINE_LEN, wth->fh)) {
-        return WTAP_OPEN_ERROR;
+    if (!wtap_read_line_or_eof(wth->fh, (char *)line, MAX_EMS_LINE_LEN, NULL, err, err_info)) {
+        // empty file, or a read error
+        if (*err != 0 && *err != WTAP_ERR_SHORT_READ) {
+            return WTAP_OPEN_ERROR;
+        }
+        return WTAP_OPEN_NOT_MINE;
     }
 
     // Check whether the current line can be parsed.
     if (parse(&line, &msg)) {
         /* return to the beginning of the file */
         if (file_seek(wth->fh, 0, SEEK_SET, err) == -1) {
-            *err = file_error(wth->fh, err_info);
             return WTAP_OPEN_ERROR;
         }
 
@@ -149,9 +152,7 @@ static bool ems_read_message(wtap *wth, FILE_T fh, wtap_rec *rec,
     char *end;
 
     // get complete EMS line
-    end = file_getsp((char *)line, MAX_EMS_LINE_LEN, fh);
-    if (!end) {
-        *err = file_error(fh, err_info);
+    if (!wtap_read_line_or_eof(fh, (char *)line, MAX_EMS_LINE_LEN, &end, err, err_info)) {
         return false;
     }
 

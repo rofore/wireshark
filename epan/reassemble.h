@@ -97,6 +97,18 @@ typedef struct _fragment_head {
     tvbuff_t* tvb_data;                   /**< Tvbuff containing the reassembled payload once reassembly is complete. */
     const char* error;                    /**< NULL if reassembly completed without error; otherwise a string
                                                describing the reassembly error that occurred. */
+    struct _fragment_item* link_hint;     /**< Last fragment linked into the sorted list, used as a starting point
+                                               for the next insertion; NULL when unknown (reset whenever fragments
+                                               are removed or merged). */
+    uint32_t  seq_max;                    /**< For FD_BLOCKSEQUENCE: number of consecutive distinct fragment
+                                               numbers present from 0 (cached completeness scan); valid only
+                                               when seq_max_invalid is false. */
+    bool      seq_max_invalid;            /**< True when the fragment list was changed in a way that makes
+                                               seq_max stale; the next completeness check rescans the list. */
+    struct _fragment_item* link_hints[4]; /**< Fragments linked earlier than link_hint, used as additional
+                                               starting points for interleaved offset streams; NULL when
+                                               unknown (reset together with link_hint). */
+    uint8_t   link_hint_next;             /**< Next slot of link_hints to replace. */
 } fragment_head;
 
 /*
@@ -399,6 +411,38 @@ fragment_add_check_with_fallback(reassembly_table *table, tvbuff_t *tvb, const i
 		   const uint32_t fallback_frame);
 
 /**
+ * @brief Adds a fragment to a reassembly table for protocols where the total
+ * reassembled length in octets is known, but not each fragment offset.
+ *
+ * Like fragment_add_check, but without explicit fragment offset. Fragments
+ * are simply appended until "more_frags" is false. Equivalently, like
+ * fragment_add_seq_next, but where the value given to fragment_set_tot_len
+ * is treated as a length in octets instead of the number of fragments;
+ * otherwise the behavior is the same.
+ *
+ * @note Out of order fragments will not be reassembled correctly.
+ * Dissectors atop a reliable protocol like TCP may rely on the lower
+ * level dissector reordering out or order segments (if the appropriate
+ * out of order reassembly preference is enabled), but other dissectors
+ * will have to handle out of order fragments themselves, if possible.
+ *
+ * @param table The reassembly table.
+ * @param tvb The TV buffer containing the fragment data.
+ * @param offset The offset of the fragment within the TV buffer.
+ * @param pinfo Packet information.
+ * @param id The reassembly ID.
+ * @param data Pointer to the fragment data.
+ * @param frag_data_len Length of the fragment data.
+ * @param more_frags Indicates if there are more fragments to come.
+ * @return A pointer to the reassembled data or NULL if not fully reassembled.
+ */
+WS_DLL_PUBLIC fragment_head *
+fragment_add_check_next(reassembly_table *table, tvbuff_t *tvb, const int offset,
+		   const packet_info *pinfo, const uint32_t id,
+		   const void *data, const uint32_t frag_data_len,
+		   const bool more_frags);
+
+/**
  * @brief Adds a fragment to the reassembly table and handles sequence-based reassembly.
  *
  * Like fragment_add, but fragments have a block sequence number starting from
@@ -509,10 +553,11 @@ fragment_add_seq_802_11(reassembly_table *table, tvbuff_t *tvb,
 			const bool more_frags);
 
 /**
- * @brief Adds a fragment to a reassembly table for protocols with a single sequence number.
+ * @brief Adds a fragment to a reassembly table for protocols with no individual
+ * fragment numbers.
  *
  * Like fragment_add_seq_check, but without explicit fragment number. Fragments
- * are simply appended until no "more_frags" is false.
+ * are simply appended until "more_frags" is false.
  *
  * @note Out of order fragments will not be reassembled correctly.
  * Dissectors atop a reliable protocol like TCP may rely on the lower

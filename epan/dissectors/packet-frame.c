@@ -36,10 +36,13 @@
 #include <epan/addr_resolv.h>
 #include <epan/wmem_scopes.h>
 #include <epan/column-info.h>
+#include <epan/conversation_filter.h>
+#include <wsutil/pint.h>
 
 #include "packet-frame.h"
 
 #include <epan/color_filters.h>
+#include <epan/tag_rules.h>
 
 void proto_register_frame(void);
 void event_register_frame(void);
@@ -48,7 +51,7 @@ void event_reg_handoff_frame(void);
 
 static int proto_frame;
 static int proto_pkt_comment;
-static int proto_syscall;
+//static int proto_syscall;
 static int proto_darwin;
 
 static int hf_frame_arrival_time_local;
@@ -70,6 +73,17 @@ static int hf_frame_marked;
 static int hf_frame_ignored;
 static int hf_frame_link_number;
 static int hf_frame_packet_id;
+static int hf_frame_process;
+static int hf_frame_process_pid;
+static int hf_frame_process_tid;
+static int hf_frame_process_name;
+static int hf_frame_process_path;
+static int hf_frame_process_cmdline;
+static int hf_frame_process_ppid;
+static int hf_frame_process_uid;
+static int hf_frame_process_user;
+static int hf_frame_process_uuid;
+static int hf_frame_process_start_time;
 static int hf_frame_hash;
 static int hf_frame_hash_bytes;
 static int hf_frame_verdict;
@@ -79,8 +93,10 @@ static int hf_frame_verdict_xdp;
 static int hf_frame_verdict_unknown;
 static int hf_frame_drop_count;
 static int hf_frame_protocols;
+static int hf_frame_color_filter_count;
 static int hf_frame_color_filter_name;
 static int hf_frame_color_filter_text;
+static int hf_frame_color_filter_disabled;
 static int hf_frame_section_number;
 static int hf_frame_interface_id;
 static int hf_frame_interface_name;
@@ -103,6 +119,8 @@ static int hf_frame_wtap_encap;
 static int hf_frame_cb_pen;
 static int hf_frame_cb_copy_allowed;
 static int hf_frame_comment;
+static int hf_frame_tags;
+static int hf_frame_tag;
 static int hf_frame_encoding;
 static int hf_frame_cust_opt;
 static int hf_frame_cust_opt_pen;
@@ -116,11 +134,16 @@ static int ett_flags;
 static int ett_comments;
 static int ett_hash;
 static int ett_verdict;
+static int ett_process;
+static int ett_frame_tags;
+static int ett_frame_color_filters;
+static int ett_frame_color_filter;
 
 static expert_field ei_comments_text;
 static expert_field ei_arrive_time_out_of_range;
 static expert_field ei_incomplete;
 static expert_field ei_len_lt_caplen;
+static expert_field ei_too_many_processes;
 
 static int frame_tap;
 
@@ -545,23 +568,236 @@ handle_packet_option(wtap_block_t block _U_, unsigned option_id,
 	return true;
 }
 
-static void
-add_color_filter_to_tree(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo,
-                         const color_filter_t *colorf)
+/* Conversation (temporary) coloring rules are never listed. With "details"
+ * every other matching rule is listed; otherwise the rule that colors the
+ * frame and the disabled matches, which exist only while
+ * gui.coloring_rules_include_disabled is set. */
+static bool
+color_filter_entry_shown(const color_filter_t *colorf,
+                         const color_filter_t *primary, bool details)
 {
+	if (color_filter_is_tmp(colorf))
+		return false;
+	return details || colorf == primary || !colorf->enabled;
+}
+
+/* A single listed rule keeps the flat items directly under the Frame item. */
+static void
+add_color_filter_flat(proto_tree *tree, tvbuff_t *tvb, const color_filter_t *colorf)
+{
+	proto_item *item;
+
 	ensure_tree_item(tree, 1);
-	const char *display_name = colorf->filter_name;
-	if (color_filter_is_session_disabled(colorf->filter_name)) {
-		display_name = wmem_strdup_printf(pinfo->pool, "[PAUSED] %s", colorf->filter_name);
-	}
-	proto_item *item = proto_tree_add_string(tree, hf_frame_color_filter_name, tvb,
-	                                         0, 0, display_name);
+	item = proto_tree_add_string(tree, hf_frame_color_filter_name, tvb,
+	                             0, 0, colorf->filter_name);
 	proto_item_set_generated(item);
 
 	ensure_tree_item(tree, 1);
 	item = proto_tree_add_string(tree, hf_frame_color_filter_text, tvb,
 	                             0, 0, colorf->filter_text);
 	proto_item_set_generated(item);
+
+	if (!colorf->enabled) {
+		ensure_tree_item(tree, 1);
+		item = proto_tree_add_boolean(tree, hf_frame_color_filter_disabled, tvb,
+		                              0, 0, true);
+		proto_item_set_generated(item);
+	}
+}
+
+/* One of several listed rules: the name item shows only the rule name and
+ * holds the filter string and, for a disabled rule, the disabled flag. */
+static void
+add_color_filter_nested(proto_tree *tree, tvbuff_t *tvb, const color_filter_t *colorf)
+{
+	proto_item *item;
+	proto_tree *rule_tree;
+
+	ensure_tree_item(tree, 1);
+	item = proto_tree_add_string_format(tree, hf_frame_color_filter_name, tvb,
+	                                    0, 0, colorf->filter_name, "%s",
+	                                    colorf->filter_name);
+	proto_item_set_generated(item);
+	rule_tree = proto_item_add_subtree(item, ett_frame_color_filter);
+
+	ensure_tree_item(rule_tree, 1);
+	item = proto_tree_add_string_format(rule_tree, hf_frame_color_filter_text, tvb,
+	                                    0, 0, colorf->filter_text,
+	                                    "Filter String: %s", colorf->filter_text);
+	proto_item_set_generated(item);
+
+	if (!colorf->enabled) {
+		ensure_tree_item(rule_tree, 1);
+		item = proto_tree_add_boolean_format(rule_tree, hf_frame_color_filter_disabled,
+		                                     tvb, 0, 0, true, "Disabled: %s",
+		                                     tfs_get_true_false(true));
+		proto_item_set_generated(item);
+	}
+}
+
+/* Key of the per-packet data holding the process ID, for the conversation filter. */
+#define FRAME_PROCESS_ID_KEY 1
+
+/*
+ * Add the process and thread IDs from one pcapng epb_processid_threadid
+ * option, and what the file's process information says about the
+ * process.  wiretap stores the option as a 64-bit value with the process
+ * ID in the upper 32 bits and the thread ID in the lower 32 bits; an ID
+ * of 0 means that it is not available.
+ *
+ * The tree may be NULL; if this is the packet's first process, its ID is
+ * remembered for the conversation filter, and its user name is set for
+ * the user name column, regardless.
+ */
+static void
+frame_add_process(proto_tree *fh_tree, tvbuff_t *tvb, packet_info *pinfo, uint64_t procid_threadid, bool first)
+{
+	uint32_t pid, tid, process_info_id, ppid, uid;
+	unsigned section_number;
+	bool have_info = false;
+	const char *name = NULL, *path, *user;
+	const uint8_t *cmdline, *uuid;
+	size_t cmdline_size, uuid_size;
+	nstime_t start_time;
+	proto_item *process_item, *item;
+	proto_tree *process_tree;
+
+	pid = (uint32_t)(procid_threadid >> 32);
+	tid = (uint32_t)procid_threadid;
+	section_number = pinfo->rec->presence_flags & WTAP_HAS_SECTION_NUMBER ? pinfo->rec->section_number : 0;
+
+	if (pid != 0) {
+		if (first)
+			p_add_proto_data(pinfo->pool, pinfo, proto_frame, FRAME_PROCESS_ID_KEY, GUINT_TO_POINTER(pid));
+
+		/*
+		 * Look the process up, using the time stamp of the packet
+		 * to tell apart processes that reused the ID.
+		 */
+		have_info = epan_find_process_info(pinfo->epan, pid, section_number,
+		    (pinfo->presence_flags & PINFO_HAS_TS) ? &pinfo->abs_ts : NULL,
+		    pinfo->fd->file_off, &process_info_id);
+		if (have_info) {
+			name = epan_get_process_name(pinfo->epan, process_info_id, section_number);
+			if (first)
+				pinfo->user_name = epan_get_process_user_name(pinfo->epan, process_info_id, section_number);
+		}
+		col_append_sep_fstr(pinfo->cinfo, COL_PROCESS_ID, ",", "%u", pid);
+		if (name != NULL)
+			col_append_sep_str(pinfo->cinfo, COL_PROCESS_NAME, ",", name);
+	}
+
+	if (fh_tree == NULL)
+		return;
+
+	if (name != NULL) {
+		process_item = proto_tree_add_none_format(fh_tree, hf_frame_process, tvb, 0, 0,
+		    "Process information: PID %u (%s), TID %u", pid, name, tid);
+	} else {
+		process_item = proto_tree_add_none_format(fh_tree, hf_frame_process, tvb, 0, 0,
+		    "Process information: PID %u, TID %u", pid, tid);
+	}
+	process_tree = proto_item_add_subtree(process_item, ett_process);
+	item = proto_tree_add_uint(process_tree, hf_frame_process_pid, tvb, 0, 0, pid);
+	if (pid == 0)
+		proto_item_append_text(item, " (not available)");
+	item = proto_tree_add_uint(process_tree, hf_frame_process_tid, tvb, 0, 0, tid);
+	if (tid == 0)
+		proto_item_append_text(item, " (not available)");
+
+	if (!have_info)
+		return;
+
+	if (name != NULL) {
+		item = proto_tree_add_string(process_tree, hf_frame_process_name, tvb, 0, 0, name);
+		proto_item_set_generated(item);
+	}
+	path = epan_get_process_path(pinfo->epan, process_info_id, section_number);
+	if (path != NULL) {
+		item = proto_tree_add_string(process_tree, hf_frame_process_path, tvb, 0, 0, path);
+		proto_item_set_generated(item);
+	}
+	cmdline = epan_get_process_cmdline(pinfo->epan, process_info_id, section_number, &cmdline_size);
+	if (cmdline != NULL) {
+		/* The arguments are separated by NULs; show them separated by spaces. */
+		char *cmdline_str = (char *)wmem_alloc(pinfo->pool, cmdline_size + 1);
+		size_t i;
+
+		for (i = 0; i < cmdline_size; i++)
+			cmdline_str[i] = cmdline[i] == '\0' ? ' ' : cmdline[i];
+		cmdline_str[cmdline_size] = '\0';
+		item = proto_tree_add_string(process_tree, hf_frame_process_cmdline, tvb, 0, 0, cmdline_str);
+		proto_item_set_generated(item);
+	}
+	if (epan_get_process_parent_id(pinfo->epan, process_info_id, section_number, &ppid)) {
+		item = proto_tree_add_uint(process_tree, hf_frame_process_ppid, tvb, 0, 0, ppid);
+		proto_item_set_generated(item);
+	}
+	if (epan_get_process_user_id(pinfo->epan, process_info_id, section_number, &uid)) {
+		item = proto_tree_add_uint(process_tree, hf_frame_process_uid, tvb, 0, 0, uid);
+		proto_item_set_generated(item);
+	}
+	user = epan_get_process_user_name(pinfo->epan, process_info_id, section_number);
+	if (user != NULL) {
+		item = proto_tree_add_string(process_tree, hf_frame_process_user, tvb, 0, 0, user);
+		proto_item_set_generated(item);
+	}
+	uuid = epan_get_process_uuid(pinfo->epan, process_info_id, section_number, &uuid_size);
+	if (uuid != NULL && uuid_size == 16) {
+		e_guid_t guid;
+
+		guid.data1 = pntohu32(uuid);
+		guid.data2 = pntohu16(uuid + 4);
+		guid.data3 = pntohu16(uuid + 6);
+		memcpy(guid.data4, uuid + 8, sizeof guid.data4);
+		item = proto_tree_add_guid(process_tree, hf_frame_process_uuid, tvb, 0, 0, &guid);
+		proto_item_set_generated(item);
+	}
+	if (epan_get_process_start_time(pinfo->epan, process_info_id, section_number, &start_time)) {
+		item = proto_tree_add_time(process_tree, hf_frame_process_start_time, tvb, 0, 0, &start_time);
+		proto_item_set_generated(item);
+	}
+}
+
+/*
+ * Add the processes the packet belongs to.  A packet can have several
+ * epb_processid_threadid options, one for each process that could have
+ * sent or received it, e.g. every process that has the socket open, or
+ * the sender and the receivers of a multicast datagram on the capturing
+ * host.
+ */
+#define FRAME_MAX_PROCESSES 64
+
+static void
+frame_add_process_info(proto_tree *fh_tree, tvbuff_t *tvb, packet_info *pinfo, wtap_block_t pkt_block)
+{
+	unsigned count = wtap_block_count_option(pkt_block, OPT_PKT_PROCIDTHRDID);
+
+	for (unsigned n = 0; n < count; n++) {
+		uint64_t procid_threadid;
+
+		if (wtap_block_get_nth_uint64_option_value(pkt_block, OPT_PKT_PROCIDTHRDID, n, &procid_threadid) != WTAP_OPTTYPE_SUCCESS)
+			break;
+		if (n >= FRAME_MAX_PROCESSES) {
+			proto_tree_add_expert_format(fh_tree, pinfo, &ei_too_many_processes, tvb, 0, 0,
+			    "More than %u process options, the remaining %u are not shown", FRAME_MAX_PROCESSES, count - n);
+			break;
+		}
+		frame_add_process(fh_tree, tvb, pinfo, procid_threadid, n == 0);
+	}
+}
+
+static bool
+frame_process_filter_valid(packet_info *pinfo, void *user_data _U_)
+{
+	return p_get_proto_data(pinfo->pool, pinfo, proto_frame, FRAME_PROCESS_ID_KEY) != NULL;
+}
+
+static char *
+frame_process_build_filter(packet_info *pinfo, void *user_data _U_)
+{
+	return ws_strdup_printf("frame.process.pid == %u",
+	    GPOINTER_TO_UINT(p_get_proto_data(pinfo->pool, pinfo, proto_frame, FRAME_PROCESS_ID_KEY)));
 }
 
 static int
@@ -586,7 +822,9 @@ dissect_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree, void* 
 
 	tree=parent_tree;
 
-	DISSECTOR_ASSERT(fr_data);
+	if (!fr_data) {
+		return 0;
+	}
 
 	/*
 	 * Set the protocol to the record type name.
@@ -595,14 +833,57 @@ dissect_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree, void* 
 	col_set_str(pinfo->cinfo, COL_PROTOCOL, pinfo->rec->rec_type_name);
 
 	if (wtap_block_count_option(fr_data->pkt_block, OPT_COMMENT) > 0) {
-		item = proto_tree_add_item(tree, proto_pkt_comment, tvb, 0, 0, ENC_NA);
-		comments_tree = proto_item_add_subtree(item, ett_comments);
-		fr_user_data.item = item;
-		fr_user_data.tree = comments_tree;
-		fr_user_data.pinfo = pinfo;
-		fr_user_data.tvb = tvb;
-		fr_user_data.n_changes = 0;
-		wtap_block_foreach_option(fr_data->pkt_block, frame_add_comment, (void *)&fr_user_data);
+		TRY {
+#ifdef _MSC_VER
+			/* Win32: Visual-C Structured Exception Handling (SEH)
+			   to trap hardware exceptions like memory access violations */
+			/* (a running debugger will be called before the except part below) */
+			/* Note: A Windows "exceptional exception" may leave the kazlib's (Portable Exception Handling)
+			   stack in an inconsistent state thus causing a crash at some point in the
+			   handling of the exception.
+			   See: https://lists.wireshark.org/archives/wireshark-dev/200704/msg00243.html
+			*/
+			__try {
+#endif
+				item = proto_tree_add_item(tree, proto_pkt_comment, tvb, 0, 0, ENC_NA);
+				comments_tree = proto_item_add_subtree(item, ett_comments);
+				fr_user_data.item = item;
+				fr_user_data.tree = comments_tree;
+				fr_user_data.pinfo = pinfo;
+				fr_user_data.tvb = tvb;
+				fr_user_data.n_changes = 0;
+				wtap_block_foreach_option(fr_data->pkt_block, frame_add_comment, (void *)&fr_user_data);
+#ifdef _MSC_VER
+			} __except(EXCEPTION_EXECUTE_HANDLER /* handle all exceptions */) {
+				ensure_tree_item(parent_tree, EXCEPTION_TREE_ITEMS);
+				switch (GetExceptionCode()) {
+				case(STATUS_ACCESS_VIOLATION):
+					show_exception(tvb, pinfo, parent_tree, DissectorError,
+						       "STATUS_ACCESS_VIOLATION: dissector accessed an invalid memory address");
+					break;
+				case(STATUS_INTEGER_DIVIDE_BY_ZERO):
+					show_exception(tvb, pinfo, parent_tree, DissectorError,
+						       "STATUS_INTEGER_DIVIDE_BY_ZERO: dissector tried an integer division by zero");
+					break;
+				case(STATUS_STACK_OVERFLOW):
+					show_exception(tvb, pinfo, parent_tree, DissectorError,
+						       "STATUS_STACK_OVERFLOW: dissector overflowed the stack (e.g. endless loop)");
+					/* XXX - this will have probably corrupted the stack,
+					   which makes problems later in the exception code */
+					break;
+					/* XXX - add other hardware exception codes as required */
+				default:
+					show_exception(tvb, pinfo, parent_tree, DissectorError,
+						       ws_strdup_printf("dissector caused an unknown exception: 0x%x", GetExceptionCode()));
+				}
+			}
+#endif
+		}
+		CATCH_BOUNDS_AND_DISSECTOR_ERRORS {
+			ensure_tree_item(parent_tree, EXCEPTION_TREE_ITEMS);
+			show_exception(tvb, pinfo, parent_tree, EXCEPT_CODE, GET_MESSAGE);
+		}
+		ENDTRY;
 	}
 
 	cap_len = tvb_captured_length(tvb);
@@ -891,11 +1172,18 @@ dissect_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree, void* 
 				fr_user_data.pinfo = pinfo;
 				fr_user_data.tvb = tvb;
 				fr_user_data.n_changes = 0;
-				wtap_block_foreach_option(pinfo->rec->block, frame_add_verdict, (void *)&fr_user_data);
+				wtap_block_foreach_option(fr_data->pkt_block, frame_add_verdict, (void *)&fr_user_data);
 			}
 
 			proto_tree_add_int(fh_tree, hf_frame_wtap_encap, tvb, 0, 0, pinfo->rec->rec_header.packet_header.pkt_encap);
 		}
+
+		/*
+		 * Done whether or not we're building the frame tree, as it
+		 * also supplies the user name column and the conversation
+		 * filter.
+		 */
+		frame_add_process_info(fh_tree, tvb, pinfo, fr_data->pkt_block);
 	}
 
 	if (pinfo->presence_flags & PINFO_HAS_TS) {
@@ -1295,7 +1583,8 @@ dissect_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree, void* 
 		 * Store matches in proto_data so the display code below can show
 		 * multiple matching rules in the frame tree. This enables multi-color
 		 * support in TShark when --color flag is used. */
-		color_filter = color_filters_colorize_packet_all(fr_data->color_edt, wmem_file_scope(), &matches);
+		color_filter = color_filters_colorize_packet_all(fr_data->color_edt, wmem_file_scope(), &matches,
+		                                                 prefs.gui_coloring_rules_include_disabled);
 		pinfo->fd->color_filter = color_filter;
 		pinfo->fd->need_colorize = 0;
 
@@ -1315,37 +1604,75 @@ dissect_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree, void* 
 	}
 
 	if (fh_tree) {
-		/* Retrieve all matching filters from proto_data (stored during colorization above).
-		 * This enables multi-color display for both GUI and TShark. */
+		bool details = prefs.gui_packet_list_multi_color_details;
+		bool include = prefs.gui_coloring_rules_include_disabled;
+		bool list = details || include;
+		/* Retrieve all matching rules stored during colorization above. */
 		wmem_list_t *matches = (wmem_list_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_frame, 0);
-		/* If proto_data was cleared (e.g., after rescan_packets() without color priming)
-		 * but we have a known primary color filter, re-run colorization now. The full
-		 * protocol tree has already been built by sub-dissectors above, so dfilter
-		 * evaluation works correctly without prior priming. */
-		if (!matches && color_filter != NULL && prefs.gui_packet_list_multi_color_details) {
-			color_filters_colorize_packet_all(fr_data->color_edt, wmem_file_scope(), &matches);
+		/* If proto_data was cleared (e.g., after rescan_packets() without color
+		 * priming), re-run colorization now. The full protocol tree has been
+		 * built by the sub-dissectors above, so dfilter evaluation works
+		 * without priming. With disabled rules included, a frame can match
+		 * only disabled rules and then has no primary rule. */
+		if (!matches && list && (color_filter != NULL || include)) {
+			color_filters_colorize_packet_all(fr_data->color_edt, wmem_file_scope(), &matches, include);
 			if (matches) {
 				p_add_proto_data(wmem_file_scope(), pinfo, proto_frame, 0, matches);
 			}
 		}
 
-		/* Show all matching color filters if packet details multi-color is enabled.
-		 * This is controlled independently from packet list and scrollbar display. */
-		if (matches && prefs.gui_packet_list_multi_color_details) {
-			/* Show all matching color filters from stored list */
+		/* Count first: one listed rule keeps the flat items, several get a
+		 * "Coloring Rules" item with one subtree per rule. */
+		const color_filter_t *first_shown = NULL;
+		unsigned shown = 0;
+		if (matches && list) {
 			for (wmem_list_frame_t *lf = wmem_list_head(matches); lf != NULL; lf = wmem_list_frame_next(lf)) {
 				const color_filter_t *colorf = (const color_filter_t *)wmem_list_frame_data(lf);
-				/* Skip conversation color filters (temporary filters) */
-				if (strncmp(colorf->filter_name, CONVERSATION_COLOR_PREFIX, strlen(CONVERSATION_COLOR_PREFIX)) == 0) {
-					continue;
+				if (color_filter_entry_shown(colorf, color_filter, details)) {
+					if (shown == 0)
+						first_shown = colorf;
+					shown++;
 				}
-				add_color_filter_to_tree(fh_tree, tvb, pinfo, colorf);
 			}
-		} else if (color_filter != NULL) {
-			/* Fallback to single filter if no stored matches */
-			/* Skip conversation color filters (temporary filters) */
-			if (strncmp(color_filter->filter_name, CONVERSATION_COLOR_PREFIX, strlen(CONVERSATION_COLOR_PREFIX)) != 0) {
-				add_color_filter_to_tree(fh_tree, tvb, pinfo, color_filter);
+		} else if (color_filter != NULL && color_filter_entry_shown(color_filter, color_filter, details)) {
+			first_shown = color_filter;
+			shown = 1;
+		}
+
+		if (shown == 1) {
+			add_color_filter_flat(fh_tree, tvb, first_shown);
+		} else if (shown > 1) {
+			ensure_tree_item(fh_tree, 1);
+			proto_item *rules_item = proto_tree_add_uint(fh_tree, hf_frame_color_filter_count,
+			                                             tvb, 0, 0, shown);
+			proto_item_set_generated(rules_item);
+			proto_tree *rules_tree = proto_item_add_subtree(rules_item, ett_frame_color_filters);
+			for (wmem_list_frame_t *lf = wmem_list_head(matches); lf != NULL; lf = wmem_list_frame_next(lf)) {
+				const color_filter_t *colorf = (const color_filter_t *)wmem_list_frame_data(lf);
+				if (color_filter_entry_shown(colorf, color_filter, details)) {
+					add_color_filter_nested(rules_tree, tvb, colorf);
+				}
+			}
+		}
+	}
+
+	/* Add a "Tags" item (frame.tags, present only when at least one tagging
+	 * rule matched, so it can be filtered/columned without expanding it) with
+	 * a subtree holding one frame.tag item (rule name) per matching rule. */
+	if (fh_tree) {
+		const GSList *tag_names = (const GSList *)p_get_proto_data(wmem_file_scope(), pinfo, proto_frame, 1);
+
+		if (tag_names) {
+			proto_item *tags_item = proto_tree_add_boolean(fh_tree, hf_frame_tags, tvb, 0, 0, true);
+			proto_item_set_generated(tags_item);
+
+			if (proto_field_is_referenced(fh_tree, hf_frame_tag)) {
+				proto_tree *tags_tree = proto_item_add_subtree(tags_item, ett_frame_tags);
+				for (const GSList *t = tag_names; t; t = g_slist_next(t)) {
+					proto_item *tag_item = proto_tree_add_string(tags_tree, hf_frame_tag, tvb, 0, 0,
+					                                             (const char *)t->data);
+					proto_item_set_generated(tag_item);
+				}
 			}
 		}
 	}
@@ -1488,6 +1815,11 @@ static void common_register_frame(bool use_packets)
 		    FT_STRING, BASE_NONE, NULL, 0x0,
 		    "Protocols carried by this frame", HFILL }},
 
+		{ &hf_frame_color_filter_count,
+		  { "Coloring Rules", "frame.coloring_rule.count",
+		    FT_UINT32, BASE_DEC, NULL, 0x0,
+		    "Number of coloring rules listed for this frame", HFILL }},
+
 		{ &hf_frame_color_filter_name,
 		  { "Coloring Rule Name", "frame.coloring_rule.name",
 		    FT_STRING, BASE_NONE, NULL, 0x0,
@@ -1497,6 +1829,11 @@ static void common_register_frame(bool use_packets)
 		  { "Coloring Rule String", "frame.coloring_rule.string",
 		    FT_STRING, BASE_NONE, NULL, 0x0,
 		    "The frame matched this coloring rule string", HFILL }},
+
+		{ &hf_frame_color_filter_disabled,
+		  { "Coloring Rule Disabled", "frame.coloring_rule.disabled",
+		    FT_BOOLEAN, BASE_NONE, NULL, 0x0,
+		    "The frame matched this coloring rule, but the rule is disabled and does not color frames", HFILL }},
 
 		{ &hf_frame_section_number,
 		  { "Section number", "frame.section_number",
@@ -1593,10 +1930,75 @@ static void common_register_frame(bool use_packets)
 		    FT_STRING, BASE_NONE, NULL, 0x0,
 		    NULL, HFILL }},
 
+		{ &hf_frame_tags,
+		  { "Tags", "frame.tags",
+		    FT_BOOLEAN, BASE_NONE, NULL, 0x0,
+		    "At least one tagging rule matched this frame", HFILL }},
+
+		{ &hf_frame_tag,
+		  { "Tag", "frame.tag",
+		    FT_STRING, BASE_NONE, NULL, 0x0,
+		    "Name of a matching tagging rule", HFILL }},
+
 		{ &hf_frame_packet_id,
 		  { "Packet id", "frame.packet_id",
 		    FT_UINT64, BASE_DEC, NULL, 0x0,
 		    NULL, HFILL }},
+
+		{ &hf_frame_process,
+		  { "Process information", "frame.process",
+		    FT_NONE, BASE_NONE, NULL, 0x0,
+		    "Process associated with the packet, from the pcapng epb_processid_threadid option and the process information in the file", HFILL }},
+
+		{ &hf_frame_process_pid,
+		  { "Process ID", "frame.process.pid",
+		    FT_UINT32, BASE_DEC, NULL, 0x0,
+		    "Identifier of the process associated with the packet; 0 if not available", HFILL }},
+
+		{ &hf_frame_process_tid,
+		  { "Thread ID", "frame.process.tid",
+		    FT_UINT32, BASE_DEC, NULL, 0x0,
+		    "Identifier of the thread associated with the packet; 0 if not available", HFILL }},
+
+		{ &hf_frame_process_name,
+		  { "Process name", "frame.process.name",
+		    FT_STRING, BASE_NONE, NULL, 0x0,
+		    "Short name of the process, typically that of its executable", HFILL }},
+
+		{ &hf_frame_process_path,
+		  { "Executable path", "frame.process.path",
+		    FT_STRING, BASE_NONE, NULL, 0x0,
+		    "Full path of the executable image of the process", HFILL }},
+
+		{ &hf_frame_process_cmdline,
+		  { "Command line", "frame.process.cmdline",
+		    FT_STRING, BASE_NONE, NULL, 0x0,
+		    "Command line of the process, its arguments separated by spaces", HFILL }},
+
+		{ &hf_frame_process_ppid,
+		  { "Parent process ID", "frame.process.ppid",
+		    FT_UINT32, BASE_DEC, NULL, 0x0,
+		    "Identifier of the parent of the process", HFILL }},
+
+		{ &hf_frame_process_uid,
+		  { "User ID", "frame.process.uid",
+		    FT_UINT32, BASE_DEC, NULL, 0x0,
+		    "Numeric identifier of the user account the process runs as", HFILL }},
+
+		{ &hf_frame_process_user,
+		  { "User name", "frame.process.user",
+		    FT_STRING, BASE_NONE, NULL, 0x0,
+		    "Name of the user account the process runs as", HFILL }},
+
+		{ &hf_frame_process_uuid,
+		  { "Executable UUID", "frame.process.uuid",
+		    FT_GUID, BASE_NONE, NULL, 0x0,
+		    "UUID of the executable image of the process", HFILL }},
+
+		{ &hf_frame_process_start_time,
+		  { "Start time", "frame.process.start_time",
+		    FT_ABSOLUTE_TIME, ABSOLUTE_TIME_LOCAL, NULL, 0x0,
+		    "Time at which the process started", HFILL }},
 
 		{ &hf_frame_hash,
 		  { "Hash Algorithm", "frame.hash",
@@ -1694,9 +2096,14 @@ static void common_register_frame(bool use_packets)
 		&ett_comments,
 		&ett_hash,
 		&ett_verdict,
+		&ett_process,
+		&ett_frame_tags,
+		&ett_frame_color_filters,
+		&ett_frame_color_filter,
 	};
 
 	static ei_register_info ei[] = {
+		{ &ei_too_many_processes, { "frame.process.too_many", PI_PROTOCOL, PI_WARN, "Too many process options in the packet", EXPFILL }},
 		{ &ei_comments_text, { "frame.comment.expert", PI_COMMENTS_GROUP, PI_COMMENT, "Formatted comment", EXPFILL }},
 		{ &ei_arrive_time_out_of_range, { "frame.time_invalid", PI_SEQUENCE, PI_NOTE, "Arrival Time: Fractional second out of range (0-999999999)", EXPFILL }},
 		{ &ei_incomplete, { "frame.incomplete", PI_UNDECODED, PI_NOTE, "Incomplete dissector", EXPFILL }},
@@ -1729,7 +2136,7 @@ static void common_register_frame(bool use_packets)
 		proto_pkt_comment = proto_register_protocol_in_name_only("Event comments", "Evt_Comment", "evt_comment", proto_frame, FT_PROTOCOL);
 		proto_register_alias(proto_pkt_comment, "pkt_comment");
 	}
-	proto_syscall = proto_register_protocol("System Call", "Syscall", "syscall");
+	/* proto_syscall = */ proto_register_protocol("System Call", "Syscall", "syscall");
 
 	proto_register_field_array(proto_frame, hf, array_length(hf));
 	proto_register_field_array(proto_frame, &hf_encap, 1);
@@ -1757,6 +2164,11 @@ static void common_register_frame(bool use_packets)
 	proto_set_cant_toggle(proto_frame);
 
 	register_seq_analysis("any", "All Flows", proto_frame, NULL, TL_REQUIRES_COLUMNS, frame_seq_analysis_packet);
+
+	if (use_packets) {
+		register_conversation_filter("process", "Process",
+		    frame_process_filter_valid, frame_process_build_filter, NULL);
+	}
 
 	/* Our preferences */
 	frame_module = prefs_register_protocol(proto_frame, NULL);

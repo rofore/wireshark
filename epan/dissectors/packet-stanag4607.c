@@ -445,7 +445,8 @@ prt_sa32(char *buff, uint32_t val)
 	deg = floor(x);
 	min = floor(60.0 * (x - deg));
 	sec = 60.0 * (60.0 * (x - deg) - min);
-	/* checkAPI.pl doesn't like the unicode degree symbol, I don't know what to do... */
+	/* check_apis.py doesn't like the unicode degree symbol, I don't know what to do... */
+	/* XXX - UTF8_DEGREE_SIGN from wsutil/utf8_entities.h can be used. */
 	snprintf(buff, ITEM_LABEL_LENGTH, "%.8f degrees (%.0f %.0f\' %.2f\")", x, deg, min, sec);
 }
 
@@ -459,7 +460,8 @@ prt_ba32(char *buff, uint32_t val)
 	deg = floor(x);
 	min = floor(60.0 * (x - deg));
 	sec = 60.0 * (60.0 * (x - deg) - min);
-	/* checkAPI.pl doesn't like the unicode degree symbol, I don't know what to do... */
+	/* check_apis.py doesn't like the unicode degree symbol, I don't know what to do... */
+	/* XXX - UTF8_DEGREE_SIGN from wsutil/utf8_entities.h can be used. */
 	snprintf(buff, ITEM_LABEL_LENGTH, "%.8f degrees (%.0f %.0f\' %.2f\")", x, deg, min, sec);
 }
 
@@ -487,7 +489,7 @@ prt_ba16_none(char *buff, uint32_t val)
 	double x = (double) val;
 	x /= (double) (1<<14);
 	x *= 90.0;
-	if (val <= 65536)
+	if (val == 0xffff)
 		snprintf(buff, ITEM_LABEL_LENGTH, "No Statement");
 	else
 		snprintf(buff, ITEM_LABEL_LENGTH, "%.3f degrees", x);
@@ -819,8 +821,7 @@ dissect_dwell(tvbuff_t *tvb, proto_tree *seg_tree, int offset)
 	offset += 1;
 
 	/* count of target reports */
-	count = tvb_get_ntohs(tvb, offset);
-	proto_tree_add_item(seg_tree, hf_4607_dwell_count, tvb, offset, 2, ENC_BIG_ENDIAN);
+	proto_tree_add_item_ret_uint(seg_tree, hf_4607_dwell_count, tvb, offset, 2, ENC_BIG_ENDIAN, &count);
 	offset += 2;
 
 	proto_tree_add_item(seg_tree, hf_4607_dwell_time, tvb, offset, 4, ENC_BIG_ENDIAN);
@@ -926,7 +927,12 @@ dissect_dwell(tvbuff_t *tvb, proto_tree *seg_tree, int offset)
 	}
 
 	while (count--) {
+		int prev_offset = offset;
 		offset = dissect_target(tvb, seg_tree, offset, mask);
+		if (offset == prev_offset) {
+			/* No target report fields present, nothing to consume */
+			break;
+		}
 	}
 
 	return offset;
@@ -1100,8 +1106,7 @@ dissect_stanag4607(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* da
 	proto_tree_add_item(hdr_tree, hf_4607_exercise_indicator, tvb, 13, 1, ENC_BIG_ENDIAN);
 	proto_tree_add_item(hdr_tree, hf_4607_platform_id, tvb, 14, 10, ENC_ASCII);
 	proto_tree_add_item(hdr_tree, hf_4607_mission_id, tvb, 24, 4, ENC_BIG_ENDIAN);
-	proto_tree_add_item(hdr_tree, hf_4607_job_id, tvb, 28, 4, ENC_BIG_ENDIAN);
-	job_id = tvb_get_uint32(tvb, 28, ENC_BIG_ENDIAN);
+	proto_tree_add_item_ret_uint(hdr_tree, hf_4607_job_id, tvb, 28, 4, ENC_BIG_ENDIAN, &job_id);
 	offset = 32;
 
 	pkt_size = tvb_get_ntohl(tvb, 2);
@@ -1124,8 +1129,7 @@ dissect_stanag4607(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* da
 		offset += 1;
 
 		seg_tree = proto_item_add_subtree(seg_type, ett_4607_seg);
-		pi = proto_tree_add_item(seg_tree, hf_4607_segment_size, tvb, offset, 4, ENC_BIG_ENDIAN);
-		seg_size = tvb_get_ntohl(tvb, offset);
+		pi = proto_tree_add_item_ret_uint(seg_tree, hf_4607_segment_size, tvb, offset, 4, ENC_BIG_ENDIAN, &seg_size);
 		offset += 4;
 		if (seg_size < MINIMUM_SEGMENT_SIZE) {
 			seg_size = MINIMUM_SEGMENT_SIZE;

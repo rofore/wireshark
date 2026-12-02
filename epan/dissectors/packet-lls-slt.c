@@ -70,6 +70,12 @@ xml_value_to_gchar(xml_frame_t *xml_frame, wmem_allocator_t *scope) {
 void
 lls_extract_save_slt_table(packet_info *pinfo, dissector_handle_t xml_handle)
 {
+    /* Only the first pass fills the table, later passes would add copies
+     * and let earlier frames see entries of later frames. */
+    if (PINFO_FD_VISITED(pinfo)) {
+        return;
+    }
+
     /* Extract data saved by xml */
     int proto_xml = dissector_handle_get_protocol_index(xml_handle);
     xml_frame_t *xml_dissector_frame = (xml_frame_t *)p_get_proto_data(pinfo->pool, pinfo, proto_xml, 0);
@@ -161,7 +167,7 @@ static lls_slt_value_t *
 get_lls_slt_val(packet_info *pinfo) {
     /* This routine is for ATSC3 ALC/LCT packets (ipv4 only protocol by design)
        so ipv6 is not supported by this test */
-    if (!(pinfo->net_src.type == AT_IPv4)) {
+    if (pinfo->net_src.type != AT_IPv4 || pinfo->net_dst.type != AT_IPv4) {
         return NULL;
     }
 
@@ -171,9 +177,10 @@ get_lls_slt_val(packet_info *pinfo) {
     }
 
     /* Prepare for lookup in LLS SLT table */
+    /* The address data may point into the packet, and so not be aligned. */
     lls_slt_key_t slt_key;
-    slt_key.src_ip = *(uint32_t *)pinfo->net_src.data;
-    slt_key.dst_ip = *(uint32_t *)pinfo->net_dst.data;
+    memcpy(&slt_key.src_ip, pinfo->net_src.data, sizeof slt_key.src_ip);
+    memcpy(&slt_key.dst_ip, pinfo->net_dst.data, sizeof slt_key.dst_ip);
     slt_key.dst_port = (uint16_t)pinfo->destport;
 
     /* Try to lookup by src_ip + dst_ip + dst_port */

@@ -40,6 +40,9 @@
 #include <epan/unit_strings.h>
 #include <epan/iana-info.h>
 
+#include <wsutil/filesystem.h>
+#include <wsutil/report_message.h>
+
 #include <wiretap/erf_record.h>
 #include "packet-ip.h"
 #include "packet-juniper.h"
@@ -416,6 +419,17 @@ static int hf_ipv6_routing_srh_last_entry;
 static int hf_ipv6_routing_srh_flags;
 static int hf_ipv6_routing_srh_tag;
 static int hf_ipv6_routing_srh_addr;
+static int hf_ipv6_routing_srh_tlv;
+static int hf_ipv6_routing_srh_tlv_type;
+static int hf_ipv6_routing_srh_tlv_type_change;
+static int hf_ipv6_routing_srh_tlv_length;
+static int hf_ipv6_routing_srh_tlv_pad1;
+static int hf_ipv6_routing_srh_tlv_padn;
+static int hf_ipv6_routing_srh_tlv_hmac_d;
+static int hf_ipv6_routing_srh_tlv_hmac_reserved;
+static int hf_ipv6_routing_srh_tlv_hmac_key_id;
+static int hf_ipv6_routing_srh_tlv_hmac;
+static int hf_ipv6_routing_srh_tlv_value;
 
 static int hf_ipv6_routing_crh16_current_sid;
 static int hf_ipv6_routing_crh32_current_sid;
@@ -524,6 +538,8 @@ static int ett_ipv6_hopopts_proto;
 static int ett_ipv6_fraghdr_proto;
 static int ett_ipv6_routing_proto;
 static int ett_ipv6_routing_srh_vect;
+static int ett_ipv6_routing_srh_tlv;
+static int ett_ipv6_routing_srh_tlv_type;
 static int ett_ipv6_fragments;
 static int ett_ipv6_fragment;
 static int ett_ipv6_dstopts_proto;
@@ -617,7 +633,8 @@ extern const ws_in6_addr *tvb_get_ptr_ipv6(tvbuff_t tvb, int offset);
 
 ipv6_pinfo_t *p_get_ipv6_pinfo(packet_info *pinfo)
 {
-    return (ipv6_pinfo_t *)p_get_proto_data(pinfo->pool, pinfo, proto_ipv6, (pinfo->curr_proto_layer_num << 8) | IPV6_PROTO_PINFO);
+    /* The innermost IPv6 header seen so far; see dissect_ipv6(). */
+    return (ipv6_pinfo_t *)p_get_proto_data(pinfo->pool, pinfo, proto_ipv6, IPV6_PROTO_PINFO);
 }
 
 /* Return tree pointer (for tree root preference) */
@@ -859,6 +876,56 @@ nat64_prefix_copy_cb(void *dst_, const void *src_, size_t len _U_)
     return dst;
 }
 
+/*
+ * uat_load() only ever picks one file (profile dir, or else the personal
+ * configuration dir, or else the global data dir - see
+ * uat_get_actual_filename()) and loads just that one. This callback runs
+ * after every uat_load() call (including the initial automatic one done by
+ * uat_load_all()) and merges in any NAT64_NSP_list entries additionally
+ * found in the personal configuration and/or global data directories, so
+ * that all three locations' entries are available, not just the first one
+ * found. A static guard prevents the uat_load() calls made here from
+ * re-entering this same callback.
+ */
+static void
+nat64_prefix_post_update_cb(void)
+{
+    static bool in_post_update = false;
+    const char *app_env_var_prefix;
+    char *profile_path, *personal_path, *global_path;
+    char *err = NULL;
+
+    if (in_post_update) {
+        return;
+    }
+    in_post_update = true;
+
+    app_env_var_prefix = epan_get_environment_prefix();
+
+    profile_path = get_persconffile_path("NAT64_NSP_list", true, app_env_var_prefix);
+    personal_path = get_persconffile_path("NAT64_NSP_list", false, app_env_var_prefix);
+    global_path = get_datafile_path("NAT64_NSP_list", app_env_var_prefix);
+
+    if (g_strcmp0(personal_path, profile_path) != 0 && file_exists(personal_path)) {
+        if (!uat_load(nat64_prefix_uat, personal_path, app_env_var_prefix, &err)) {
+            report_failure("Error loading table 'NAT64 Network-Specific Prefixes': %s", err);
+            g_free(err);
+        }
+    }
+
+    if (file_exists(global_path)) {
+        if (!uat_load(nat64_prefix_uat, global_path, app_env_var_prefix, &err)) {
+            report_failure("Error loading table 'NAT64 Network-Specific Prefixes': %s", err);
+            g_free(err);
+        }
+    }
+
+    g_free(profile_path);
+    g_free(personal_path);
+    g_free(global_path);
+
+    in_post_update = false;
+}
 
 static int
 ipv6_previous_layer_id(packet_info *pinfo)
@@ -1002,7 +1069,7 @@ static const int _ipv6_opt_type_hdr[][2] = {
 static inline int
 ipv6_opt_type_hdr(int type)
 {
-    static const int (*p)[2] = _ipv6_opt_type_hdr;
+    const int (*p)[2] = _ipv6_opt_type_hdr;
 
     for (; (*p)[1] != IPv6_OPT_HDR_ANY; p++) {
         if ((*p)[0] == type) {
@@ -1036,6 +1103,35 @@ static const value_string routing_header_type[] = {
     { IPv6_RT_HEADER_EXP1,              "Experiment 1"     },
     { IPv6_RT_HEADER_EXP2,              "Experiment 2"     },
     { 0, NULL }
+};
+
+#define IP6_SRH_TLV_PAD1        0
+#define IP6_SRH_TLV_PADN        4
+#define IP6_SRH_TLV_HMAC        5
+
+/* Segment Routing Header TLVs (RFC 8754) */
+static const value_string srh_tlv_type_vals[] = {
+    { IP6_SRH_TLV_PAD1, "Pad1" },
+    { 1,                "Reserved" },
+    { 2,                "Reserved" },
+    { 3,                "Reserved" },
+    { IP6_SRH_TLV_PADN, "PadN" },
+    { IP6_SRH_TLV_HMAC, "HMAC" },
+    { 6,                "Reserved" },
+    { 124,              "Experimentation and Testing" },
+    { 125,              "Experimentation and Testing" },
+    { 126,              "Experimentation and Testing" },
+    { 127,              "Reserved" },
+    { 252,              "Experimentation and Testing" },
+    { 253,              "Experimentation and Testing" },
+    { 254,              "Experimentation and Testing" },
+    { 255,              "Reserved" },
+    { 0, NULL }
+};
+
+static const true_false_string tfs_srh_tlv_change = {
+    "May change en route",
+    "Does not change en route"
 };
 
 static const value_string mpl_seed_id_len_vals[] = {
@@ -1102,17 +1198,23 @@ capture_ipv6_exthdr(const unsigned char *pd, int offset, int len, capture_packet
     if (!BYTES_ARE_IN_FRAME(offset, len, 2))
         return false;
     nxt = pd[offset];
-    switch (nxt) {
-        case IP_PROTO_IPV6_FRAG:
-            advance = IPv6_FRAGMENT_HDR_SIZE;
-            break;
-        default:
-            advance = (pd[offset+1] + 1) << 3;
-            break;
-    }
+    advance = (pd[offset+1] + 1) << 3;
     if (!BYTES_ARE_IN_FRAME(offset, len, advance))
         return false;
     offset += advance;
+
+    return try_capture_dissector("ip.proto", nxt, pd, offset, len, cpinfo, pseudo_header);
+}
+
+static bool
+capture_ipv6_fraghdr(const unsigned char *pd, int offset, int len, capture_packet_info_t *cpinfo, const union wtap_pseudo_header *pseudo_header)
+{
+    uint8_t nxt;
+
+    if (!BYTES_ARE_IN_FRAME(offset, len, IPv6_FRAGMENT_HDR_SIZE))
+        return false;
+    nxt = pd[offset];
+    offset += IPv6_FRAGMENT_HDR_SIZE;
 
     return try_capture_dissector("ip.proto", nxt, pd, offset, len, cpinfo, pseudo_header);
 }
@@ -1273,6 +1375,9 @@ static int
 dissect_routing6_rt0(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
 {
     struct ws_rthdr *rt = (struct ws_rthdr *)data;
+
+    if (rt == NULL)
+        return 0;
     proto_item *ti;
     unsigned offset = 0;
     int idx;
@@ -1315,6 +1420,9 @@ static int
 dissect_routing6_mipv6(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
 {
     struct ws_rthdr *rt = (struct ws_rthdr *)data;
+
+    if (rt == NULL)
+        return 0;
     proto_item *ti;
     unsigned offset = 0;
     const ws_in6_addr *addr;
@@ -1350,6 +1458,9 @@ static int
 dissect_routing6_rpl(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
 {
     struct ws_rthdr *rt = (struct ws_rthdr *)data;
+
+    if (rt == NULL)
+        return 0;
     proto_item *ti;
     unsigned offset = 0;
     uint8_t cmprI, cmprE, cmprX, pad;
@@ -1480,6 +1591,9 @@ static int
 dissect_routing6_srh(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
 {
     struct ws_rthdr *rt = (struct ws_rthdr *)data;
+
+    if (rt == NULL)
+        return 0;
     unsigned offset = 0;
     int addr_offset;
     uint32_t last_entry, addr_count;
@@ -1511,7 +1625,87 @@ dissect_routing6_srh(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *
                 addr_offset, IPv6_ADDR_SIZE, tvb_get_ptr_ipv6(tvb, addr_offset), i);
     }
 
-    /* TODO: dissect TLVs */
+    offset += addr_count * IPv6_ADDR_SIZE;
+
+    /* Optional TLVs (RFC 8754 Section 2.1) */
+    while (tvb_reported_length_remaining(tvb, offset) > 0) {
+        uint8_t tlv_type = tvb_get_uint8(tvb, offset);
+
+        if (tlv_type == IP6_SRH_TLV_PAD1) {
+            proto_item *ti_tlv = proto_tree_add_none_format(tree, hf_ipv6_routing_srh_tlv, tvb, offset, 1, "Pad1");
+            proto_tree *tlv_tree = proto_item_add_subtree(ti_tlv, ett_ipv6_routing_srh_tlv);
+            proto_tree_add_item(tlv_tree, hf_ipv6_routing_srh_tlv_type, tvb, offset, 1, ENC_BIG_ENDIAN);
+            proto_tree_add_item(tlv_tree, hf_ipv6_routing_srh_tlv_pad1, tvb, offset, 1, ENC_NA);
+            offset += 1;
+            continue;
+        }
+
+        if (tvb_reported_length_remaining(tvb, offset) < 2) {
+            proto_item *ti_err = proto_tree_add_none_format(tree, hf_ipv6_routing_srh_tlv, tvb, offset, -1, "Truncated SRH TLV header");
+            expert_add_info_format(pinfo, ti_err, &ei_ipv6_routing_invalid_length, "Truncated SRH TLV header");
+            break;
+        }
+
+        uint8_t tlv_len = tvb_get_uint8(tvb, offset + 1);
+        int rem_len = tvb_reported_length_remaining(tvb, offset + 2);
+        if (rem_len < (int)tlv_len) {
+            proto_item *ti_err = proto_tree_add_none_format(tree, hf_ipv6_routing_srh_tlv, tvb, offset, -1,
+                                                            "SRH TLV length %u exceeds remaining header size (%d)",
+                                                            tlv_len, rem_len > 0 ? rem_len : 0);
+            expert_add_info_format(pinfo, ti_err, &ei_ipv6_routing_invalid_length,
+                                   "SRH TLV length %u exceeds remaining header size (%d)",
+                                   tlv_len, rem_len > 0 ? rem_len : 0);
+            break;
+        }
+
+        unsigned total_tlv_len = 2 + (unsigned)tlv_len;
+        proto_item *ti_tlv = proto_tree_add_none_format(tree, hf_ipv6_routing_srh_tlv, tvb, offset, total_tlv_len,
+                                                        "%s (Length: %u)",
+                                                        val_to_str_const(tlv_type, srh_tlv_type_vals, "Unknown"),
+                                                        tlv_len);
+        proto_tree *tlv_tree = proto_item_add_subtree(ti_tlv, ett_ipv6_routing_srh_tlv);
+
+        proto_item *ti_type = proto_tree_add_item(tlv_tree, hf_ipv6_routing_srh_tlv_type, tvb, offset, 1, ENC_BIG_ENDIAN);
+        proto_tree *type_tree = proto_item_add_subtree(ti_type, ett_ipv6_routing_srh_tlv_type);
+        proto_tree_add_item(type_tree, hf_ipv6_routing_srh_tlv_type_change, tvb, offset, 1, ENC_BIG_ENDIAN);
+        offset += 1;
+
+        proto_tree_add_item(tlv_tree, hf_ipv6_routing_srh_tlv_length, tvb, offset, 1, ENC_BIG_ENDIAN);
+        offset += 1;
+
+        switch (tlv_type) {
+        case IP6_SRH_TLV_PADN:
+            if (tlv_len > 0) {
+                proto_tree_add_item(tlv_tree, hf_ipv6_routing_srh_tlv_padn, tvb, offset, tlv_len, ENC_NA);
+            }
+            break;
+
+        case IP6_SRH_TLV_HMAC:
+            if (tlv_len < 6) {
+                expert_add_info_format(pinfo, ti_tlv, &ei_ipv6_routing_invalid_length,
+                                       "HMAC TLV length must be at least 6 octets (got %u)", tlv_len);
+                if (tlv_len > 0) {
+                    proto_tree_add_item(tlv_tree, hf_ipv6_routing_srh_tlv_value, tvb, offset, tlv_len, ENC_NA);
+                }
+            } else {
+                proto_tree_add_item(tlv_tree, hf_ipv6_routing_srh_tlv_hmac_d, tvb, offset, 2, ENC_BIG_ENDIAN);
+                proto_tree_add_item(tlv_tree, hf_ipv6_routing_srh_tlv_hmac_reserved, tvb, offset, 2, ENC_BIG_ENDIAN);
+                proto_tree_add_item(tlv_tree, hf_ipv6_routing_srh_tlv_hmac_key_id, tvb, offset + 2, 4, ENC_BIG_ENDIAN);
+                if (tlv_len > 6) {
+                    proto_tree_add_item(tlv_tree, hf_ipv6_routing_srh_tlv_hmac, tvb, offset + 6, tlv_len - 6, ENC_NA);
+                }
+            }
+            break;
+
+        default:
+            if (tlv_len > 0) {
+                proto_tree_add_item(tlv_tree, hf_ipv6_routing_srh_tlv_value, tvb, offset, tlv_len, ENC_NA);
+            }
+            break;
+        }
+
+        offset += tlv_len;
+    }
 
     return tvb_captured_length(tvb);
 }
@@ -1521,15 +1715,20 @@ dissect_routing6_srh(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *
 static int dissect_routing6_crh(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree, void* data)
 {
     int offset, minimum_crh_length;
-    int sid;
+    uint32_t sid;
 
     unsigned sid_count;
     unsigned octets_per_sid;
     unsigned sids_beyond_first_word;
     unsigned sids_per_word;
     struct ws_rthdr* rt = (struct ws_rthdr*)data;
-    bool is_crh16 = rt->hdr.ip6r_type == IPv6_RT_HEADER_COMPACT_16;
-    uint8_t segments_left = rt->hdr.ip6r_segleft;
+    bool is_crh16;
+    uint8_t segments_left;
+
+    if (rt == NULL)
+        return 0;
+    is_crh16 = rt->hdr.ip6r_type == IPv6_RT_HEADER_COMPACT_16;
+    segments_left = rt->hdr.ip6r_segleft;
 
     /* Compute the minimum CRH length measured in 8-octet units, not including
     the first 8 octets */
@@ -1575,21 +1774,23 @@ static int dissect_routing6_crh(tvbuff_t* tvb, packet_info* pinfo, proto_tree* t
             tvb, offset + (octets_per_sid * segments_left), octets_per_sid, ENC_BIG_ENDIAN);
         proto_item_set_generated(current_sid_item);
     }
-    sid = is_crh16 ? tvb_get_uint16(tvb, offset, ENC_BIG_ENDIAN)
-                   : tvb_get_uint32(tvb, offset, ENC_BIG_ENDIAN);
     proto_tree* segment_ids
         = proto_tree_add_subtree(tree, tvb, 0, -1, 0, NULL, "Segment Identifiers");
-    for (unsigned i = 0; i < sid_count && sid; i++) {
-        if (is_crh16) {
-            proto_tree_add_uint_format(segment_ids, hf_ipv6_routing_crh16_segment_id, tvb, offset,
-                octets_per_sid, sid, "SID[%d] = %d", i, sid);
-        } else {
-            proto_tree_add_uint_format(segment_ids, hf_ipv6_routing_crh32_segment_id, tvb, offset,
-                octets_per_sid, sid, "SID[%d] = %d", i, sid);
-        }
-        offset += octets_per_sid;
+    for (unsigned i = 0; i < sid_count; i++) {
+        if (tvb_reported_length_remaining(tvb, offset) < octets_per_sid)
+            break;
         sid = is_crh16 ? tvb_get_uint16(tvb, offset, ENC_BIG_ENDIAN)
                        : tvb_get_uint32(tvb, offset, ENC_BIG_ENDIAN);
+        if (sid == 0)
+            break;
+        if (is_crh16) {
+            proto_tree_add_uint_format(segment_ids, hf_ipv6_routing_crh16_segment_id, tvb, offset,
+                octets_per_sid, sid, "SID[%u] = %u", i, sid);
+        } else {
+            proto_tree_add_uint_format(segment_ids, hf_ipv6_routing_crh32_segment_id, tvb, offset,
+                octets_per_sid, sid, "SID[%u] = %u", i, sid);
+        }
+        offset += octets_per_sid;
     }
 
     return tvb_captured_length(tvb);
@@ -1670,7 +1871,7 @@ dissect_routing6(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data
     p_add_ipv6_nxt(pinfo, nxt);
 
     next_tvb = tvb_new_subset_remaining(tvb, total_len);
-    ipv6_dissect_next(nxt, next_tvb, pinfo, tree, (ws_ip6 *)data);
+    ipv6_dissect_next(nxt, next_tvb, pinfo, tree, WS_IP6_PTR(data));
     return tvb_captured_length(tvb);
 }
 
@@ -1737,7 +1938,7 @@ dissect_fraghdr(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
             if (reassembled) {
                 ipv6_pinfo->frag_plen = 0;
                 next_tvb = tvb_new_subset_remaining(tvb, offset);
-                ipv6_dissect_next(nxt, next_tvb, pinfo, tree, (ws_ip6 *)data);
+                ipv6_dissect_next(nxt, next_tvb, pinfo, tree, WS_IP6_PTR(data));
                 return tvb_captured_length(tvb);
             }
         }
@@ -1746,7 +1947,7 @@ dissect_fraghdr(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
     p_add_ipv6_nxt(pinfo, nxt);
 
     next_tvb = tvb_new_subset_remaining(tvb, offset);
-    ipv6_dissect_next(nxt, next_tvb, pinfo, tree, (ws_ip6 *)data);
+    ipv6_dissect_next(nxt, next_tvb, pinfo, tree, WS_IP6_PTR(data));
     return tvb_captured_length(tvb);
 }
 
@@ -2798,10 +2999,16 @@ dissect_opt_ilnp_nonce(tvbuff_t *tvb, int offset, packet_info *pinfo _U_, proto_
    +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 */
 static int
-dissect_opt_lio(tvbuff_t *tvb, int offset, packet_info *pinfo _U_, proto_tree *opt_tree,
-                            struct opt_proto_item *opt_ti _U_, uint8_t opt_len)
+dissect_opt_lio(tvbuff_t *tvb, int offset, packet_info *pinfo, proto_tree *opt_tree,
+                            struct opt_proto_item *opt_ti, uint8_t opt_len)
 {
     uint32_t lid_len = 0;
+
+    if (opt_len == 0) {
+        expert_add_info_format(pinfo, opt_ti->len, &ei_ipv6_opt_invalid_len,
+                "Line-Identification Option: Invalid length (%u bytes)", opt_len);
+        return offset;
+    }
 
     proto_tree_add_item_ret_uint(opt_tree, hf_ipv6_opt_lio_len, tvb, offset, 1, ENC_BIG_ENDIAN, &lid_len);
     offset += 1;
@@ -2918,7 +3125,8 @@ dissect_opts(tvbuff_t *tvb, int offset, proto_tree *tree, packet_info *pinfo, ws
     proto_item     *pi, *ti, *ti_len;
     int             hf_exthdr_item_nxt, hf_exthdr_item_len, hf_exthdr_item_len_oct;
     int             ett_exthdr_proto;
-    uint8_t         opt_type, opt_len, opt_start;
+    uint8_t         opt_type, opt_len;
+    int             opt_start;
     int             opt_hdr_type;
     const char     *opt_name;
     bool            hopopts;
@@ -3103,6 +3311,11 @@ dissect_opts(tvbuff_t *tvb, int offset, proto_tree *tree, packet_info *pinfo, ws
                                 offset, opt_start + opt_len - offset, ENC_NA);
             expert_add_info(pinfo, ti, &ei_ipv6_opt_unknown_data);
             offset = opt_start + opt_len;
+        } else if (offset > opt_start + opt_len) {
+            /* The option dissector read more than the option length says;
+             * continue with the option the length points to. */
+            expert_add_info(pinfo, opt_ti.len, &ei_ipv6_opt_invalid_len);
+            offset = opt_start + opt_len;
         }
     }
 
@@ -3118,7 +3331,7 @@ dissect_hopopts(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
 {
     col_append_sep_str(pinfo->cinfo, COL_INFO, " , ", "IPv6 hop-by-hop options");
 
-    return dissect_opts(tvb, 0, tree, pinfo, (ws_ip6 *)data, proto_ipv6_hopopts);
+    return dissect_opts(tvb, 0, tree, pinfo, WS_IP6_PTR(data), proto_ipv6_hopopts);
 }
 
 static int
@@ -3126,7 +3339,7 @@ dissect_dstopts(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
 {
     col_append_sep_str(pinfo->cinfo, COL_INFO, " , ", "IPv6 destination options");
 
-    return dissect_opts(tvb, 0, tree, pinfo, (ws_ip6 *)data, proto_ipv6_dstopts);
+    return dissect_opts(tvb, 0, tree, pinfo, WS_IP6_PTR(data), proto_ipv6_dstopts);
 }
 
 /* return value is > UINT16_MAX, else zero */
@@ -3716,7 +3929,7 @@ dissect_ipv6(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_
     alloc_address_wmem_ipv6(pinfo->pool, &pinfo->net_dst, ip6_dst);
     copy_address_shallow(&pinfo->dst, &pinfo->net_dst);
 
-    /* XXX - See comment in the IPv4 disector. */
+    /* XXX - See comment in the IPv4 dissector. */
     pinfo->conv_elements = NULL;
 
     if (tree) {
@@ -3825,7 +4038,12 @@ dissect_ipv6(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_
         ipv6_pinfo->ipv6_tree = ipv6_tree;
         ipv6_pinfo->ipv6_item_len = IPv6_HDR_SIZE;
     }
+    /* The layer-keyed copy is read by other dissectors (UET). The fixed key
+     * is what the extension header dissectors use: the outer header's chain
+     * has finished before an inner IPv6 header starts, so the innermost
+     * header replaces it. */
     p_add_proto_data(pinfo->pool, pinfo, proto_ipv6, (pinfo->curr_proto_layer_num << 8) | IPV6_PROTO_PINFO, ipv6_pinfo);
+    p_set_proto_data(pinfo->pool, pinfo, proto_ipv6, IPV6_PROTO_PINFO, ipv6_pinfo);
 
     /* Adjust the length of this tvbuff to include only the IPv6 datagram. */
     set_actual_length(tvb, IPv6_HDR_SIZE + plen);
@@ -5366,6 +5584,61 @@ proto_register_ipv6(void)
                 FT_IPv6, BASE_NONE, NULL, 0x0,
                 "Segment address", HFILL }
         },
+        { &hf_ipv6_routing_srh_tlv,
+            { "SRH TLV", "ipv6.routing.srh.tlv",
+                FT_NONE, BASE_NONE, NULL, 0x0,
+                "Segment Routing Header Optional TLV", HFILL }
+        },
+        { &hf_ipv6_routing_srh_tlv_type,
+            { "Type", "ipv6.routing.srh.tlv.type",
+                FT_UINT8, BASE_DEC, VALS(srh_tlv_type_vals), 0x0,
+                "TLV Type", HFILL }
+        },
+        { &hf_ipv6_routing_srh_tlv_type_change,
+            { "Can change en route", "ipv6.routing.srh.tlv.type.change",
+                FT_BOOLEAN, 8, TFS(&tfs_srh_tlv_change), 0x80,
+                "Whether TLV data may change en route", HFILL }
+        },
+        { &hf_ipv6_routing_srh_tlv_length,
+            { "Length", "ipv6.routing.srh.tlv.length",
+                FT_UINT8, BASE_DEC, NULL, 0x0,
+                "TLV Length (excluding Type and Length fields)", HFILL }
+        },
+        { &hf_ipv6_routing_srh_tlv_pad1,
+            { "Pad1", "ipv6.routing.srh.tlv.pad1",
+                FT_NONE, BASE_NONE, NULL, 0x0,
+                "Pad1 TLV (1 byte padding)", HFILL }
+        },
+        { &hf_ipv6_routing_srh_tlv_padn,
+            { "PadN", "ipv6.routing.srh.tlv.padn",
+                FT_BYTES, BASE_NONE, NULL, 0x0,
+                "PadN padding data", HFILL }
+        },
+        { &hf_ipv6_routing_srh_tlv_hmac_d,
+            { "D", "ipv6.routing.srh.tlv.hmac.d",
+                FT_BOOLEAN, 16, TFS(&tfs_disabled_enabled), 0x8000,
+                "Destination Address verification disabled", HFILL }
+        },
+        { &hf_ipv6_routing_srh_tlv_hmac_reserved,
+            { "Reserved", "ipv6.routing.srh.tlv.hmac.reserved",
+                FT_UINT16, BASE_HEX, NULL, 0x7FFF,
+                "Reserved (must be zero)", HFILL }
+        },
+        { &hf_ipv6_routing_srh_tlv_hmac_key_id,
+            { "HMAC Key ID", "ipv6.routing.srh.tlv.hmac.key_id",
+                FT_UINT32, BASE_HEX_DEC, NULL, 0x0,
+                "Identifies the pre-shared key and algorithm", HFILL }
+        },
+        { &hf_ipv6_routing_srh_tlv_hmac,
+            { "HMAC", "ipv6.routing.srh.tlv.hmac",
+                FT_BYTES, BASE_NONE, NULL, 0x0,
+                "Hashed Message Authentication Code", HFILL }
+        },
+        { &hf_ipv6_routing_srh_tlv_value,
+            { "Value", "ipv6.routing.srh.tlv.value",
+                FT_BYTES, BASE_NONE, NULL, 0x0,
+                "TLV Value data", HFILL }
+        },
 
         /* Compact Routing Header */
         { &hf_ipv6_routing_crh16_current_sid,
@@ -5448,7 +5721,9 @@ proto_register_ipv6(void)
 
     static int *ett_ipv6_routing[] = {
         &ett_ipv6_routing_proto,
-        &ett_ipv6_routing_srh_vect
+        &ett_ipv6_routing_srh_vect,
+        &ett_ipv6_routing_srh_tlv,
+        &ett_ipv6_routing_srh_tlv_type
     };
 
     static int *ett_ipv6_fraghdr[] = {
@@ -5729,7 +6004,7 @@ proto_register_ipv6(void)
         nat64_prefix_copy_cb,
         NULL,
         nat64_prefix_free_cb,
-        NULL,
+        nat64_prefix_post_update_cb,
         NULL,
         nat64_uats_flds);
 
@@ -5819,7 +6094,7 @@ proto_reg_handoff_ipv6(void)
     capture_dissector_add_uint("ip.proto", IP_PROTO_HOPOPT, ipv6_ext_cap_handle);
     ipv6_ext_cap_handle = create_capture_dissector_handle(capture_ipv6_exthdr, proto_ipv6_routing);
     capture_dissector_add_uint("ip.proto", IP_PROTO_IPV6_ROUTE, ipv6_ext_cap_handle);
-    ipv6_ext_cap_handle = create_capture_dissector_handle(capture_ipv6_exthdr, proto_ipv6_fraghdr);
+    ipv6_ext_cap_handle = create_capture_dissector_handle(capture_ipv6_fraghdr, proto_ipv6_fraghdr);
     capture_dissector_add_uint("ip.proto", IP_PROTO_IPV6_FRAG, ipv6_ext_cap_handle);
     ipv6_ext_cap_handle = create_capture_dissector_handle(capture_ipv6_exthdr, proto_ipv6_dstopts);
     capture_dissector_add_uint("ip.proto", IP_PROTO_IPV6_OPTS, ipv6_ext_cap_handle);
@@ -5835,8 +6110,6 @@ proto_reg_handoff_ipv6(void)
     h = create_dissector_handle(dissect_routing6_crh, proto_ipv6_routing_crh);
     dissector_add_uint("ipv6.routing.type", IPv6_RT_HEADER_COMPACT_16, h);
     dissector_add_uint("ipv6.routing.type", IPv6_RT_HEADER_COMPACT_32, h);
-
-    heur_dissector_add("dect_nr.dlc", dissect_ipv6_heur, "IPv6 over DLC DECT NR+", "ipv6_dect_nr", proto_ipv6, HEURISTIC_ENABLE);
 
     ilnp_handle = find_dissector_add_dependency("ilnp", proto_ipv6_dstopts);
 

@@ -77,7 +77,7 @@ static int tap_packet_cb_error_handler(lua_State* L) {
 static tap_packet_status lua_tap_packet(void *tapdata, packet_info *pinfo, epan_dissect_t *edt, const void *data, tap_flags_t flags _U_) {
     Listener tap = (Listener)tapdata;
     tap_packet_status retval = TAP_PACKET_DONT_REDRAW;
-    TreeItem lua_tree_tap;
+    struct _wslua_treeitem lua_tree_tap = { 0 };
     int status;
 
     if (tap->packet_ref == LUA_NOREF) return TAP_PACKET_DONT_REDRAW; /* XXX - report error and return TAP_PACKET_FAILED? */
@@ -97,8 +97,9 @@ static tap_packet_status lua_tap_packet(void *tapdata, packet_info *pinfo, epan_
 
     lua_pinfo = pinfo;
     lua_tvb = edt->tvb;
-    lua_tree_tap = create_TreeItem(edt->tree, NULL);
-    lua_tree = lua_tree_tap;
+    lua_tree_tap.tree = edt->tree;
+    lua_tree_tap.generation = wslua_packet_generation;
+    lua_tree = &lua_tree_tap;
 
     status = lua_pcall(tap->L, 3, 1, 1);
     if (status == LUA_OK) {
@@ -122,13 +123,11 @@ static tap_packet_status lua_tap_packet(void *tapdata, packet_info *pinfo, epan_
         }
     }
 
-    clear_outstanding_Pinfo();
-    clear_outstanding_Tvb();
+    wslua_expire_packet_objects();
 
     lua_pinfo = NULL;
     lua_tvb = NULL;
     lua_tree = NULL;
-    g_free(lua_tree_tap);
 
     return retval;
 }
@@ -244,12 +243,26 @@ WSLUA_CONSTRUCTOR Listener_new(lua_State* L) {
     Whether to generate all fields.
     The default is `false`.
     Note: This impacts performance. */
+#define WSLUA_OPTARG_Listener_new_LIMIT_TO_DISPLAY_FILTER 4 /*
+    Whether to limit this listener to packets matching the main
+    Wireshark display filter.
+    The default is `false`.
+    When enabled, changing the main display filter causes the tap
+    to use the newly applied display filter and retap the capture.
+    */
 
     const char* tap_type = luaL_optstring(L,WSLUA_OPTARG_Listener_new_TAP,"frame");
     const char* filter = luaL_optstring(L,WSLUA_OPTARG_Listener_new_FILTER,NULL);
     const bool all_fields = wslua_optbool(L, WSLUA_OPTARG_Listener_new_ALLFIELDS, false);
+    const bool limit_to_display_filter = wslua_optbool(L,WSLUA_OPTARG_Listener_new_LIMIT_TO_DISPLAY_FILTER,false);
+
     Listener tap;
     GString* error;
+    tap_flags_t tap_flags = TL_REQUIRES_PROTO_TREE;
+
+    if (limit_to_display_filter) {
+        tap_flags |= TL_LIMIT_TO_DISPLAY_FILTER;
+    }
 
     tap = (Listener)g_malloc(sizeof(struct _wslua_tap));
 
@@ -269,7 +282,7 @@ WSLUA_CONSTRUCTOR Listener_new(lua_State* L) {
      * XXX - do any Lua taps require the columns?  If so, we either need
      * to request them for this tap, or do so if any Lua taps require them.
      */
-    error = register_tap_listener(tap_type, tap, tap->filter, TL_REQUIRES_PROTO_TREE, lua_tap_reset, lua_tap_packet, lua_tap_draw, NULL);
+    error = register_tap_listener(tap_type, tap, tap->filter, tap_flags, lua_tap_reset, lua_tap_packet, lua_tap_draw, NULL);
 
     if (error) {
         g_free(tap->filter);

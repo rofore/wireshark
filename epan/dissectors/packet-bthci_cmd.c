@@ -3403,8 +3403,7 @@ dissect_antenna_switching_pattern(tvbuff_t *tvb, unsigned offset, proto_tree *tr
 {
     uint8_t length_antenna_pattern;
 
-    proto_tree_add_item(tree, hf_bthci_cmd_antenna_switching_pattern_length, tvb, offset, 1, ENC_NA);
-    length_antenna_pattern = tvb_get_uint8(tvb, offset);
+    proto_tree_add_item_ret_uint8(tree, hf_bthci_cmd_antenna_switching_pattern_length, tvb, offset, 1, ENC_NA, &length_antenna_pattern);
     offset += 1;
 
     if (length_antenna_pattern > 0) {
@@ -3475,7 +3474,7 @@ dissect_link_control_cmd(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
             offset++;
 
             item = proto_tree_add_item(tree, hf_bthci_cmd_clock_offset, tvb, offset, 2, ENC_LITTLE_ENDIAN);
-            clock_value = tvb_get_letohs(tvb, 13) & 32767; /* only bit0-14 are valid  */
+            clock_value = tvb_get_letohs(tvb, offset) & 32767; /* only bit0-14 are valid  */
             proto_item_append_text(item, " (%g msec)", 1.25*clock_value);
             proto_tree_add_item(tree, hf_bthci_cmd_clock_offset_valid , tvb, offset, 2, ENC_LITTLE_ENDIAN);
             offset+=2;
@@ -3887,7 +3886,7 @@ dissect_link_control_cmd(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
             offset += 1;
 
             item = proto_tree_add_item(tree, hf_bthci_cmd_clock_offset, tvb, offset, 2, ENC_LITTLE_ENDIAN);
-            clock_value = tvb_get_letohs(tvb, 13) & 32767; /* only bit0-14 are valid  */
+            clock_value = tvb_get_letohs(tvb, offset) & 32767; /* only bit0-14 are valid  */
             proto_item_append_text(item, " (%g msec)", 1.25 * clock_value);
 
             proto_tree_add_item(tree, hf_bthci_cmd_clock_offset_valid , tvb, offset, 2, ENC_LITTLE_ENDIAN);
@@ -4484,7 +4483,8 @@ dissect_host_controller_baseband_cmd(tvbuff_t *tvb, unsigned offset, packet_info
 
         case 0x003e: /* Write Page Scan Mode */
             proto_tree_add_item(tree, hf_bthci_cmd_page_scan_mode,
-                    tvb, 3, 1, ENC_LITTLE_ENDIAN);
+                    tvb, offset, 1, ENC_LITTLE_ENDIAN);
+            offset++;
             break;
 
         case 0x003f: /* Set AFH Host Channel Classification */
@@ -6022,7 +6022,7 @@ dissect_le_cmd(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, proto_tree *t
                 if (tvb_get_uint8(tvb, offset) == 0)
                     proto_item_append_text(item, " (No data)");
                 offset++;
-                proto_tree_add_item(sub_tree, hf_bthci_cmd_bn_p_to_c, tvb, offset, 1, ENC_NA);
+                item = proto_tree_add_item(sub_tree, hf_bthci_cmd_bn_p_to_c, tvb, offset, 1, ENC_NA);
                 if (tvb_get_uint8(tvb, offset) == 0)
                     proto_item_append_text(item, " (No data)");
                 offset++;
@@ -6349,8 +6349,7 @@ dissect_le_cmd(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, proto_tree *t
             proto_tree_add_item_ret_uint8(tree, hf_bthci_cmd_num_subevents, tvb, offset, 1, ENC_NA, &sub_events);
             offset++;
             for (int i = 0; i < sub_events; i++) {
-                length = 4 + tvb_get_uint8(tvb, offset+3);
-                sub_item = proto_tree_add_none_format(tree, hf_bthci_cmd_subevents, tvb, offset, length,
+                sub_item = proto_tree_add_none_format(tree, hf_bthci_cmd_subevents, tvb, offset, 4 + tvb_get_uint8(tvb, offset+3),
                                                       "Sub-event: %u", tvb_get_uint8(tvb, offset));
                 sub_tree = proto_item_add_subtree(sub_item, ett_adv_subevents);
 
@@ -6407,8 +6406,7 @@ dissect_le_cmd(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, proto_tree *t
             offset+=2;
             proto_tree_add_bitmask(tree, tvb, offset, hf_bthci_cmd_advertising_properties, ett_adv_properties, hfx_bthci_cmd_adv_properties, ENC_LITTLE_ENDIAN);
             offset+=2;
-            proto_tree_add_item(tree, hf_bthci_cmd_num_subevents, tvb, offset, 1, ENC_NA);
-            sub_events = tvb_get_uint8(tvb, offset);
+            proto_tree_add_item_ret_uint8(tree, hf_bthci_cmd_num_subevents, tvb, offset, 1, ENC_NA, &sub_events);
             offset++;
             sub_item = proto_tree_add_none_format(tree, hf_bthci_cmd_subevents, tvb, offset, sub_events, "Sub-events");
             sub_tree = proto_item_add_subtree(sub_item, ett_adv_subevents);
@@ -6456,8 +6454,8 @@ dissect_le_cmd(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, proto_tree *t
             offset += 2;
             proto_tree_add_bitmask(tree, tvb, offset, hf_bthci_cmd_cs_sync_phys_supported, ett_cs_capability, hfx_bthci_cmd_cs_sync_phys_supported, ENC_NA);
             offset++;
-            proto_tree_add_bitmask(tree, tvb, offset, hf_bthci_cmd_cs_subfeatures_supported, ett_cs_capability, hfx_bthci_cmd_cs_subfeatures, ENC_NA);
-            offset++;
+            proto_tree_add_bitmask(tree, tvb, offset, hf_bthci_cmd_cs_subfeatures_supported, ett_cs_capability, hfx_bthci_cmd_cs_subfeatures, ENC_LITTLE_ENDIAN);
+            offset += 2;
             proto_tree_add_bitmask(tree, tvb, offset, hf_bthci_cmd_tip1_times_supported, ett_cs_times, hfx_bthci_cmd_tip_times_supported, ENC_LITTLE_ENDIAN);
             offset += 2;
             proto_tree_add_bitmask(tree, tvb, offset, hf_bthci_cmd_tip2_times_supported, ett_cs_times, hfx_bthci_cmd_tip_times_supported, ENC_LITTLE_ENDIAN);
@@ -6662,8 +6660,7 @@ dissect_le_cmd(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, proto_tree *t
             }
             else {
               sub_item = proto_tree_add_item(sub_tree, hf_bthci_cmd_channel_map, tvb, offset, 10, ENC_NA);
-              sub_tree = proto_item_add_subtree(sub_item, ett_channel_map);
-              call_dissector(btcommon_channel_map_handle, tvb_new_subset_length(tvb, offset, 10), pinfo, sub_tree);
+              call_dissector(btcommon_channel_map_handle, tvb_new_subset_length(tvb, offset, 10), pinfo, proto_item_add_subtree(sub_item, ett_channel_map));
               offset += 10;
               proto_tree_add_item(sub_tree, hf_bthci_cmd_channel_selection_type, tvb, offset, 1, ENC_NA);
               offset++;
@@ -6995,7 +6992,7 @@ dissect_bthci_cmd(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *dat
     }
 
     if (!pinfo->fd->visited) {
-        bthci_cmd_data = (bthci_cmd_data_t *) wmem_new(wmem_file_scope(), bthci_cmd_data_t);
+        bthci_cmd_data = (bthci_cmd_data_t *) wmem_new0(wmem_file_scope(), bthci_cmd_data_t);
         bthci_cmd_data->opcode = opcode;
         bthci_cmd_data->command_in_frame = frame_number;
         bthci_cmd_data->command_abs_ts = pinfo->abs_ts;
@@ -7046,17 +7043,19 @@ dissect_bthci_cmd(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *dat
                 key[0].key    = &interface_id;
                 key[1].length = 1;
                 key[1].key    = &adapter_id;
-                key[2].length = 0;
-                key[2].key    = NULL;
+                key[2].length = 1;
+                key[2].key    = &frame_number;
+                key[3].length = 0;
+                key[3].key    = NULL;
 
-                hci_vendor_data = (hci_vendor_data_t *) wmem_tree_lookup32_array(bluetooth_data->hci_vendors, key);
+                hci_vendor_data = (hci_vendor_data_t *) wmem_tree_lookup32_array_le(bluetooth_data->hci_vendors, key);
                 if (hci_vendor_data) {
                     unsigned sub_offset = 0;
 
                     sub_offset = dissector_try_uint_with_data(hci_vendor_table, hci_vendor_data->manufacturer, tvb, pinfo, tree, true, bluetooth_data);
 
-                    if (sub_offset > 0 && sub_offset < tvb_captured_length_remaining(tvb, offset))
-                        proto_tree_add_expert(bthci_cmd_tree, pinfo, &ei_command_parameter_unexpected, tvb, offset + sub_offset, tvb_captured_length_remaining(tvb, sub_offset + offset));
+                    if (sub_offset > 0 && sub_offset < tvb_captured_length(tvb))
+                        proto_tree_add_expert_remaining(bthci_cmd_tree, pinfo, &ei_command_parameter_unexpected, tvb, sub_offset);
                 }
             }
         }
@@ -11566,9 +11565,25 @@ dissect_zigbee_direct_adv_data(proto_tree *tree, tvbuff_t *tvb, const int start,
     proto_tree_add_item(tree, hf_btcommon_eir_ad_zd_zigbee_nwkaddr, tvb, offset, 2, ENC_LITTLE_ENDIAN);
 }
 
-static int
-dissect_eir_ad_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bluetooth_eir_ad_data_t *bluetooth_eir_ad_data)
+static bluetooth_eir_ad_apple_data_t *
+bluetooth_eir_ad_get_apple_data(packet_info *pinfo)
 {
+    bluetooth_eir_ad_apple_data_t *apple_data;
+
+    apple_data = (bluetooth_eir_ad_apple_data_t *) p_get_proto_data(pinfo->pool, pinfo, proto_bluetooth, PROTO_DATA_BLUETOOTH_EIR_AD_APPLE);
+    if (apple_data == NULL) {
+        apple_data = wmem_new0(pinfo->pool, bluetooth_eir_ad_apple_data_t);
+        p_add_proto_data(pinfo->pool, pinfo, proto_bluetooth, PROTO_DATA_BLUETOOTH_EIR_AD_APPLE, apple_data);
+    }
+
+    return apple_data;
+}
+
+
+static int
+dissect_eir_ad_data(tvbuff_t *eir_tvb, packet_info *pinfo, proto_tree *tree, bluetooth_eir_ad_data_t *bluetooth_eir_ad_data)
+{
+    tvbuff_t    *tvb;
     proto_item  *entry_item;
     proto_tree  *entry_tree;
     proto_item  *sub_item;
@@ -11586,16 +11601,25 @@ dissect_eir_ad_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bluetoo
     char        *name = NULL;
     bluetooth_uuid_t uuid;
     uint32_t     interval, num_bis;
+    bluetooth_eir_ad_data_t default_eir_ad_data = { HCI_INTERFACE_DEFAULT, HCI_ADAPTER_DEFAULT, NULL };
+    bluetooth_eir_ad_apple_data_t *apple_data;
 
-    DISSECTOR_ASSERT(bluetooth_eir_ad_data);
+    /* An Exported PDU file can call the registered handles without data */
+    if (bluetooth_eir_ad_data == NULL)
+        bluetooth_eir_ad_data = &default_eir_ad_data;
 
-    data_size = tvb_reported_length(tvb);
+    data_size = tvb_reported_length(eir_tvb);
 
     while (offset < data_size) {
-        length = (int)tvb_get_uint8(tvb, offset);
+        length = (int)tvb_get_uint8(eir_tvb, offset);
         if (length <= 0) break;
 
-        type = tvb_get_uint8(tvb, offset + 1);
+        type = tvb_get_uint8(eir_tvb, offset + 1);
+
+        /* Dissect each entry within its own length, so that a field
+         * does not read into the next entry. The offsets stay relative
+         * to the start of the whole EIR/AD data. */
+        tvb = tvb_new_subset_length(eir_tvb, 0, offset + 1 + length);
 
         entry_item = proto_tree_add_none_format(tree, hf_btcommon_eir_ad_entry, tvb, offset, length + 1, "%s",
                 val_to_str_const(type, bthci_cmd_eir_data_type_vals, "Unknown"));
@@ -11612,7 +11636,8 @@ dissect_eir_ad_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bluetoo
 
         switch (type) {
         case 0x01: /* Flags */
-            proto_tree_add_item(entry_tree, hf_btcommon_eir_ad_flags_reserved, tvb, offset, 1, ENC_NA);
+            apple_data = bluetooth_eir_ad_get_apple_data(pinfo);
+            proto_tree_add_item_ret_uint(entry_tree, hf_btcommon_eir_ad_flags_reserved, tvb, offset, 1, ENC_NA, &apple_data->apple_os_flag);
             proto_tree_add_item(entry_tree, hf_btcommon_eir_ad_flags_le_bredr_support_host, tvb, offset, 1, ENC_NA);
             proto_tree_add_item(entry_tree, hf_btcommon_eir_ad_flags_le_bredr_support_controller, tvb, offset, 1, ENC_NA);
             proto_tree_add_item(entry_tree, hf_btcommon_eir_ad_flags_bredr_not_support, tvb, offset, 1, ENC_NA);
@@ -11682,6 +11707,7 @@ dissect_eir_ad_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bluetoo
             if (length == 16) { /* little heuristic for recognize Security Manager TK Value */
                 sub_item = proto_tree_add_item(entry_tree, hf_btcommon_eir_ad_data, tvb, offset, 16, ENC_NA);
                 expert_add_info(pinfo, sub_item, &ei_eir_ad_undecoded);
+                offset += 16;
             }
             else if (length == 8) { /* DID */
                 uint16_t      vendor_id_source;
@@ -11718,12 +11744,14 @@ dissect_eir_ad_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bluetoo
             else {
                 sub_item = proto_tree_add_item(entry_tree, hf_btcommon_eir_ad_data, tvb, offset, length, ENC_NA);
                 expert_add_info(pinfo, sub_item, &ei_command_unknown_command);
+                offset += length;
             }
 
             break;
         case 0x0A: /* Tx Power Level */
             proto_tree_add_item(entry_tree, hf_btcommon_eir_ad_tx_power, tvb, offset, 1, ENC_NA);
             offset += 1;
+            bluetooth_eir_ad_get_apple_data(pinfo)->ios_13_flag = 1;
 
             break;
         case 0x0B: /* OOB Optional Data Length */
@@ -11765,11 +11793,11 @@ dissect_eir_ad_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bluetoo
 
             break;
         case 0x12: /* Peripheral Connection Interval Range */
-            sub_item = proto_tree_add_item(tree, hf_btcommon_eir_ad_connection_interval_min, tvb, offset, 2, ENC_LITTLE_ENDIAN);
+            sub_item = proto_tree_add_item(entry_tree, hf_btcommon_eir_ad_connection_interval_min, tvb, offset, 2, ENC_LITTLE_ENDIAN);
             proto_item_append_text(sub_item, " (%g msec)", tvb_get_letohs(tvb, offset) * 1.25);
             offset += 2;
 
-            sub_item = proto_tree_add_item(tree, hf_btcommon_eir_ad_connection_interval_max, tvb, offset, 2, ENC_LITTLE_ENDIAN);
+            sub_item = proto_tree_add_item(entry_tree, hf_btcommon_eir_ad_connection_interval_max, tvb, offset, 2, ENC_LITTLE_ENDIAN);
             proto_item_append_text(sub_item, " (%g msec)", tvb_get_letohs(tvb, offset) * 1.25);
             offset += 2;
 
@@ -11894,36 +11922,36 @@ dissect_eir_ad_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bluetoo
             offset += 1;
 
             if (flags & 0x01) {
-                proto_tree_add_item(tree, hf_btcommon_eir_ad_ips_latitude, tvb, offset, 4, ENC_LITTLE_ENDIAN);
+                proto_tree_add_item(entry_tree, hf_btcommon_eir_ad_ips_latitude, tvb, offset, 4, ENC_LITTLE_ENDIAN);
                 offset += 4;
 
-                proto_tree_add_item(tree, hf_btcommon_eir_ad_ips_longitude, tvb, offset, 4, ENC_LITTLE_ENDIAN);
+                proto_tree_add_item(entry_tree, hf_btcommon_eir_ad_ips_longitude, tvb, offset, 4, ENC_LITTLE_ENDIAN);
                 offset += 4;
 
-                proto_tree_add_item(tree, hf_btcommon_eir_ad_ips_local_north_coordinate, tvb, offset, 2, ENC_LITTLE_ENDIAN);
+                proto_tree_add_item(entry_tree, hf_btcommon_eir_ad_ips_local_north_coordinate, tvb, offset, 2, ENC_LITTLE_ENDIAN);
                 offset += 2;
 
-                proto_tree_add_item(tree, hf_btcommon_eir_ad_ips_local_east_coordinate, tvb, offset, 2, ENC_LITTLE_ENDIAN);
+                proto_tree_add_item(entry_tree, hf_btcommon_eir_ad_ips_local_east_coordinate, tvb, offset, 2, ENC_LITTLE_ENDIAN);
                 offset += 2;
             }
 
             if (flags & 0x04) {
-                proto_tree_add_item(tree, hf_btcommon_eir_ad_ips_tx_power_level, tvb, offset, 1, ENC_NA);
+                proto_tree_add_item(entry_tree, hf_btcommon_eir_ad_ips_tx_power_level, tvb, offset, 1, ENC_NA);
                 offset += 1;
             }
 
             if (flags & 0x08) {
-                proto_tree_add_item(tree, hf_btcommon_eir_ad_ips_altitude, tvb, offset, 2, ENC_LITTLE_ENDIAN);
+                proto_tree_add_item(entry_tree, hf_btcommon_eir_ad_ips_altitude, tvb, offset, 2, ENC_LITTLE_ENDIAN);
                 offset += 2;
             }
 
             if (flags & 0x10) {
-                proto_tree_add_item(tree, hf_btcommon_eir_ad_ips_floor_number, tvb, offset, 1, ENC_NA);
+                proto_tree_add_item(entry_tree, hf_btcommon_eir_ad_ips_floor_number, tvb, offset, 1, ENC_NA);
                 offset += 1;
             }
 
             if (flags & 0x20) {
-                proto_tree_add_bitmask(tree, tvb, offset, hf_btcommon_eir_ad_ips_uncertainty, ett_eir_ad_entry, hfx_btcommon_eir_ad_ips_uncertainty, ENC_NA);
+                proto_tree_add_bitmask(entry_tree, tvb, offset, hf_btcommon_eir_ad_ips_uncertainty, ett_eir_ad_entry, hfx_btcommon_eir_ad_ips_uncertainty, ENC_NA);
                 offset += 1;
             }
 
@@ -11943,7 +11971,7 @@ dissect_eir_ad_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bluetoo
                 if (p_get_proto_data(pinfo->pool, pinfo, proto_btcommon, PROTO_DATA_BLUETOOTH_EIR_AD_TDS_ORGANIZATION_ID) == NULL) {
                     uint8_t *value_data;
 
-                    value_data = wmem_new(wmem_file_scope(), uint8_t);
+                    value_data = wmem_new(pinfo->pool, uint8_t);
                     *value_data = organization_id;
 
                     p_add_proto_data(pinfo->pool, pinfo, proto_btcommon, PROTO_DATA_BLUETOOTH_EIR_AD_TDS_ORGANIZATION_ID, value_data);
@@ -11970,7 +11998,7 @@ dissect_eir_ad_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bluetoo
                         expert_add_info(pinfo, sub_item, &ei_eir_ad_undecoded);
                     }
 
-                    offset += length;
+                    offset += sub_length;
                 }
 
                 length -= (3 + sub_length);
@@ -11978,12 +12006,14 @@ dissect_eir_ad_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bluetoo
 
             break;
         case 0x27: {/* LE Supported Features */
-            for (uint8_t i=0; (tvb_captured_length_remaining(tvb, offset) > 0) && (i < 8); i++) {
+            int i;
+
+            for (i = 0; i < length && i < 8; i++) {
                 proto_tree_add_bitmask(entry_tree, tvb, offset, hf_btcommon_eir_ad_le_features, ett_eir_ad_le_features, hfx_btcommon_eir_ad_le_features[i], ENC_NA);
                 offset += 1;
             }
 
-            sub_length = tvb_captured_length_remaining(tvb, offset);
+            sub_length = length - i;
             if (sub_length > 0) {
                 sub_item = proto_tree_add_item(entry_tree, hf_btcommon_eir_ad_data, tvb, offset, sub_length, ENC_NA);
                 expert_add_info(pinfo, sub_item, &ei_eir_ad_unknown);
@@ -12126,12 +12156,11 @@ dissect_eir_ad_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bluetoo
 
             proto_tree_add_item_ret_uint16(entry_tree, hf_btcommon_eir_ad_company_id, tvb, offset, 2, ENC_LITTLE_ENDIAN, &company_id);
             offset += 2;
-            length -= 2;
 
             if (p_get_proto_data(pinfo->pool, pinfo, proto_btcommon, PROTO_DATA_BLUETOOTH_EIR_AD_MANUFACTURER_COMPANY_ID) == NULL) {
                 uint16_t *value_data;
 
-                value_data = wmem_new(wmem_file_scope(), uint16_t);
+                value_data = wmem_new(pinfo->pool, uint16_t);
                 *value_data = company_id;
 
                 p_add_proto_data(pinfo->pool, pinfo, proto_btcommon, PROTO_DATA_BLUETOOTH_EIR_AD_MANUFACTURER_COMPANY_ID, value_data);
@@ -12154,14 +12183,14 @@ dissect_eir_ad_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bluetoo
             } else {
                 tvbuff_t  *new_tvb;
 
-                new_tvb = tvb_new_subset_length(tvb, offset, length);
+                new_tvb = tvb_new_subset_length(tvb, offset, length - 2);
 
                 if (!dissector_try_uint_with_data(bluetooth_eir_ad_manufacturer_company_id, company_id, new_tvb, pinfo, entry_tree, true, bluetooth_eir_ad_data)) {
-                    sub_item = proto_tree_add_item(entry_tree, hf_btcommon_eir_ad_data, tvb, offset, length, ENC_NA);
+                    sub_item = proto_tree_add_item(entry_tree, hf_btcommon_eir_ad_data, tvb, offset, length - 2, ENC_NA);
                     expert_add_info(pinfo, sub_item, &ei_eir_ad_undecoded);
                 }
 
-                offset += length;
+                offset += length - 2;
             }
             }
             break;
@@ -12178,9 +12207,9 @@ dissect_eir_ad_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bluetoo
         }
     }
 
-    if (tvb_reported_length_remaining(tvb, offset) > 0) {
-        proto_tree_add_item(tree, hf_btcommon_eir_ad_unused, tvb, offset, tvb_reported_length_remaining(tvb, offset), ENC_NA);
-        offset = tvb_reported_length(tvb);
+    if (tvb_reported_length_remaining(eir_tvb, offset) > 0) {
+        proto_tree_add_item(tree, hf_btcommon_eir_ad_unused, eir_tvb, offset, tvb_reported_length_remaining(eir_tvb, offset), ENC_NA);
+        offset = tvb_reported_length(eir_tvb);
     }
 
     if  (bluetooth_eir_ad_data && bluetooth_eir_ad_data->bd_addr && name && have_tap_listener(bluetooth_device_tap)) {
@@ -12216,7 +12245,7 @@ dissect_eir_ad_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bluetoo
         tap_queue_packet(bluetooth_device_tap, pinfo, tap_device);
     }
 
-    return offset + data_size;
+    return offset;
 }
 
 static int
@@ -12299,8 +12328,9 @@ dissect_btcommon_cod(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, vo
     proto_tree_add_item(cod_tree, hf_btcommon_cod_major_service_class_reserved, tvb, offset, 2, ENC_LITTLE_ENDIAN);
     proto_tree_add_item(cod_tree, hf_btcommon_cod_major_service_class_le_audio, tvb, offset, 2, ENC_LITTLE_ENDIAN);
     proto_tree_add_item(cod_tree, hf_btcommon_cod_major_service_class_limited_discoverable_mode, tvb, offset, 2, ENC_LITTLE_ENDIAN);
-    major_service_classes = tvb_get_letohs(tvb, offset) >> 5;
 
+    /* Different bits, so can't use _ret_uint16() */
+    major_service_classes = tvb_get_letohs(tvb, offset) >> 5;
     proto_tree_add_item(cod_tree, hf_btcommon_cod_major_device_class, tvb, offset, 2, ENC_LITTLE_ENDIAN);
     offset += 2;
 
@@ -13253,7 +13283,7 @@ proto_register_btcommon(void)
         },
         { &hf_btcommon_cod_major_device_class,
           { "Major Device Class", "btcommon.cod.major_device_class",
-            FT_UINT16, BASE_HEX | BASE_EXT_STRING, &bthci_cmd_cod_major_device_class_vals_ext, 0x1F,
+            FT_UINT16, BASE_HEX | BASE_EXT_STRING, &bthci_cmd_cod_major_device_class_vals_ext, 0x001F,
             NULL, HFILL }
         },
         { &hf_btcommon_cod_minor_device_class_computer,
@@ -13757,187 +13787,187 @@ proto_register_btcommon(void)
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_36,
-            { "RF Channel 38 (2478 MHz - Data - 36)",                "btcommon.le_channel_map.36",
+            { "RF Channel 36 (2474 MHz - Data - 36)",                "btcommon.le_channel_map.36",
             FT_BOOLEAN, 8, NULL, 0x10,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_35,
-            { "RF Channel 37 (2476 MHz - Data - 35)",                "btcommon.le_channel_map.35",
+            { "RF Channel 35 (2472 MHz - Data - 35)",                "btcommon.le_channel_map.35",
             FT_BOOLEAN, 8, NULL, 0x08,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_34,
-            { "RF Channel 36 (2474 MHz - Data - 34)",                "btcommon.le_channel_map.34",
+            { "RF Channel 34 (2470 MHz - Data - 34)",                "btcommon.le_channel_map.34",
             FT_BOOLEAN, 8, NULL, 0x04,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_33,
-            { "RF Channel 35 (2472 MHz - Data - 33)",                "btcommon.le_channel_map.33",
+            { "RF Channel 33 (2468 MHz - Data - 33)",                "btcommon.le_channel_map.33",
             FT_BOOLEAN, 8, NULL, 0x02,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_32,
-            { "RF Channel 34 (2470 MHz - Data - 32)",                "btcommon.le_channel_map.32",
+            { "RF Channel 32 (2466 MHz - Data - 32)",                "btcommon.le_channel_map.32",
             FT_BOOLEAN, 8, NULL, 0x01,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_31,
-            { "RF Channel 33 (2468 MHz - Data - 31)",                "btcommon.le_channel_map.31",
+            { "RF Channel 31 (2464 MHz - Data - 31)",                "btcommon.le_channel_map.31",
             FT_BOOLEAN, 8, NULL, 0x80,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_30,
-            { "RF Channel 32 (2466 MHz - Data - 30)",                "btcommon.le_channel_map.30",
+            { "RF Channel 30 (2462 MHz - Data - 30)",                "btcommon.le_channel_map.30",
             FT_BOOLEAN, 8, NULL, 0x40,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_29,
-            { "RF Channel 31 (2464 MHz - Data - 29)",                "btcommon.le_channel_map.29",
+            { "RF Channel 29 (2460 MHz - Data - 29)",                "btcommon.le_channel_map.29",
             FT_BOOLEAN, 8, NULL, 0x20,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_28,
-            { "RF Channel 30 (2462 MHz - Data - 28)",                "btcommon.le_channel_map.28",
+            { "RF Channel 28 (2458 MHz - Data - 28)",                "btcommon.le_channel_map.28",
             FT_BOOLEAN, 8, NULL, 0x10,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_27,
-            { "RF Channel 29 (2460 MHz - Data - 27)",                "btcommon.le_channel_map.27",
+            { "RF Channel 27 (2456 MHz - Data - 27)",                "btcommon.le_channel_map.27",
             FT_BOOLEAN, 8, NULL, 0x08,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_26,
-            { "RF Channel 28 (2458 MHz - Data - 26)",                "btcommon.le_channel_map.26",
+            { "RF Channel 26 (2454 MHz - Data - 26)",                "btcommon.le_channel_map.26",
             FT_BOOLEAN, 8, NULL, 0x04,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_25,
-            { "RF Channel 27 (2456 MHz - Data - 25)",                "btcommon.le_channel_map.25",
+            { "RF Channel 25 (2452 MHz - Data - 25)",                "btcommon.le_channel_map.25",
             FT_BOOLEAN, 8, NULL, 0x02,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_24,
-            { "RF Channel 26 (2454 MHz - Data - 24)",                "btcommon.le_channel_map.24",
+            { "RF Channel 24 (2450 MHz - Data - 24)",                "btcommon.le_channel_map.24",
             FT_BOOLEAN, 8, NULL, 0x01,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_23,
-            { "RF Channel 25 (2452 MHz - Data - 23)",                "btcommon.le_channel_map.23",
+            { "RF Channel 23 (2448 MHz - Data - 23)",                "btcommon.le_channel_map.23",
             FT_BOOLEAN, 8, NULL, 0x80,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_22,
-            { "RF Channel 24 (2450 MHz - Data - 22)",                "btcommon.le_channel_map.22",
+            { "RF Channel 22 (2446 MHz - Data - 22)",                "btcommon.le_channel_map.22",
             FT_BOOLEAN, 8, NULL, 0x40,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_21,
-            { "RF Channel 23 (2448 MHz - Data - 21)",                "btcommon.le_channel_map.21",
+            { "RF Channel 21 (2444 MHz - Data - 21)",                "btcommon.le_channel_map.21",
             FT_BOOLEAN, 8, NULL, 0x20,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_20,
-            { "RF Channel 22 (2446 MHz - Data - 20)",                "btcommon.le_channel_map.20",
+            { "RF Channel 20 (2442 MHz - Data - 20)",                "btcommon.le_channel_map.20",
             FT_BOOLEAN, 8, NULL, 0x10,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_19,
-            { "RF Channel 21 (2444 MHz - Data - 19)",                "btcommon.le_channel_map.19",
+            { "RF Channel 19 (2440 MHz - Data - 19)",                "btcommon.le_channel_map.19",
             FT_BOOLEAN, 8, NULL, 0x08,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_18,
-            { "RF Channel 20 (2442 MHz - Data - 18)",                "btcommon.le_channel_map.18",
+            { "RF Channel 18 (2438 MHz - Data - 18)",                "btcommon.le_channel_map.18",
             FT_BOOLEAN, 8, NULL, 0x04,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_17,
-            { "RF Channel 19 (2440 MHz - Data - 17)",                "btcommon.le_channel_map.17",
+            { "RF Channel 17 (2436 MHz - Data - 17)",                "btcommon.le_channel_map.17",
             FT_BOOLEAN, 8, NULL, 0x02,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_16,
-            { "RF Channel 18 (2438 MHz - Data - 16)",                "btcommon.le_channel_map.16",
+            { "RF Channel 16 (2434 MHz - Data - 16)",                "btcommon.le_channel_map.16",
             FT_BOOLEAN, 8, NULL, 0x01,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_15,
-            { "RF Channel 17 (2436 MHz - Data - 15)",                "btcommon.le_channel_map.15",
+            { "RF Channel 15 (2432 MHz - Data - 15)",                "btcommon.le_channel_map.15",
             FT_BOOLEAN, 8, NULL, 0x80,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_14,
-            { "RF Channel 16 (2434 MHz - Data - 14)",                "btcommon.le_channel_map.14",
+            { "RF Channel 14 (2430 MHz - Data - 14)",                "btcommon.le_channel_map.14",
             FT_BOOLEAN, 8, NULL, 0x40,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_13,
-            { "RF Channel 15 (2432 MHz - Data - 13)",                "btcommon.le_channel_map.13",
+            { "RF Channel 13 (2428 MHz - Data - 13)",                "btcommon.le_channel_map.13",
             FT_BOOLEAN, 8, NULL, 0x20,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_12,
-            { "RF Channel 14 (2430 MHz - Data - 12)",                "btcommon.le_channel_map.12",
+            { "RF Channel 12 (2426 MHz - Data - 12)",                "btcommon.le_channel_map.12",
             FT_BOOLEAN, 8, NULL, 0x10,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_11,
-            { "RF Channel 13 (2428 MHz - Data - 11)",                "btcommon.le_channel_map.11",
+            { "RF Channel 11 (2424 MHz - Data - 11)",                "btcommon.le_channel_map.11",
             FT_BOOLEAN, 8, NULL, 0x08,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_10,
-            { "RF Channel 11 (2424 MHz - Data - 10)",                "btcommon.le_channel_map.10",
+            { "RF Channel 10 (2422 MHz - Data - 10)",                "btcommon.le_channel_map.10",
             FT_BOOLEAN, 8, NULL, 0x04,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_9,
-            { "RF Channel 10 (2422 MHz - Data - 9)",                 "btcommon.le_channel_map.9",
+            { "RF Channel 9 (2420 MHz - Data - 9)",                  "btcommon.le_channel_map.9",
             FT_BOOLEAN, 8, NULL, 0x02,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_8,
-            { "RF Channel 9 (2420 MHz - Data - 8)",                  "btcommon.le_channel_map.8",
+            { "RF Channel 8 (2418 MHz - Data - 8)",                  "btcommon.le_channel_map.8",
             FT_BOOLEAN, 8, NULL, 0x01,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_7,
-            { "RF Channel 8 (2418 MHz - Data - 7)",                  "btcommon.le_channel_map.7",
+            { "RF Channel 7 (2416 MHz - Data - 7)",                  "btcommon.le_channel_map.7",
             FT_BOOLEAN, 8, NULL, 0x80,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_6,
-            { "RF Channel 7 (2416 MHz - Data - 6)",                  "btcommon.le_channel_map.6",
+            { "RF Channel 6 (2414 MHz - Data - 6)",                  "btcommon.le_channel_map.6",
             FT_BOOLEAN, 8, NULL, 0x40,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_5,
-            { "RF Channel 6 (2414 MHz - Data - 5)",                  "btcommon.le_channel_map.5",
+            { "RF Channel 5 (2412 MHz - Data - 5)",                  "btcommon.le_channel_map.5",
             FT_BOOLEAN, 8, NULL, 0x20,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_4,
-            { "RF Channel 5 (2412 MHz - Data - 4)",                  "btcommon.le_channel_map.4",
+            { "RF Channel 4 (2410 MHz - Data - 4)",                  "btcommon.le_channel_map.4",
             FT_BOOLEAN, 8, NULL, 0x10,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_3,
-            { "RF Channel 4 (2410 MHz - Data - 3)",                  "btcommon.le_channel_map.3",
+            { "RF Channel 3 (2408 MHz - Data - 3)",                  "btcommon.le_channel_map.3",
             FT_BOOLEAN, 8, NULL, 0x08,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_2,
-            { "RF Channel 3 (2408 MHz - Data - 2)",                  "btcommon.le_channel_map.2",
+            { "RF Channel 2 (2406 MHz - Data - 2)",                  "btcommon.le_channel_map.2",
             FT_BOOLEAN, 8, NULL, 0x04,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_1,
-            { "RF Channel 2 (2406 MHz - Data - 1)",                  "btcommon.le_channel_map.1",
+            { "RF Channel 1 (2404 MHz - Data - 1)",                  "btcommon.le_channel_map.1",
             FT_BOOLEAN, 8, NULL, 0x02,
             NULL, HFILL }
         },
         { &hf_btcommon_le_channel_map_0,
-            { "RF Channel 1 (2404 MHz - Data - 0)",                  "btcommon.le_channel_map.0",
+            { "RF Channel 0 (2402 MHz - Data - 0)",                  "btcommon.le_channel_map.0",
             FT_BOOLEAN, 8, NULL, 0x01,
             NULL, HFILL }
         },

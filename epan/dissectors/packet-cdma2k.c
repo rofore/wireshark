@@ -19,7 +19,7 @@ void proto_reg_handoff_cdma2k(void);
 void proto_register_cdma2k(void);
 
 /* cdma2k Handle for the dissection */
-static dissector_handle_t cdma2k_handle;
+//static dissector_handle_t cdma2k_handle;
 
 /* Function handlers for each message/information fields */
 static void cdma2k_message_decode(proto_item *item,tvbuff_t *tvb, proto_tree *tree, unsigned *offset, proto_tree *mainTree, uint16_t *noerror, packet_info *pinfo);
@@ -34,12 +34,12 @@ static void cdma2k_message_DATA_BURST_CMD(proto_item *item, tvbuff_t *tvb, proto
 static void cdma2k_message_AUTH_CHALL_REQ(proto_item *item, tvbuff_t *tvb, proto_tree *tree, unsigned *offset);
 static void cdma2k_message_GEN_PAGE_REQ(proto_item *item, tvbuff_t *tvb, proto_tree *tree, unsigned *offset, uint16_t l3PduLen);
 
-static void cdma2k_message_ADDR_FIELDS(proto_item *item, tvbuff_t *tvb, proto_tree *tree, uint16_t *l_offset,  uint16_t headerRecLen);
-static void cdma2k_message_AUTH_FIELDS(proto_item *item, tvbuff_t *tvb, proto_tree *tree, uint16_t *l_offset,  uint16_t headerRecLen);
-static void cdma2k_message_IMSI_CLASS_SUBFIELDS(proto_item *item, tvbuff_t *tvb, proto_tree *tree, uint16_t *l_offset);
+static void cdma2k_message_ADDR_FIELDS(proto_item *item, tvbuff_t *tvb, proto_tree *tree, unsigned *l_offset,  uint16_t headerRecLen);
+static void cdma2k_message_AUTH_FIELDS(proto_item *item, tvbuff_t *tvb, proto_tree *tree, unsigned *l_offset,  uint16_t headerRecLen);
+static void cdma2k_message_IMSI_CLASS_SUBFIELDS(proto_item *item, tvbuff_t *tvb, proto_tree *tree, unsigned *l_offset);
 static void cdma2k_message_ALERT_WITH_INFO(proto_item *item,tvbuff_t *tvb,proto_tree *tree,unsigned *offset);
 static void cdma2k_message_HANDOFF_DIR(proto_item *item,tvbuff_t *tvb,proto_tree *tree,unsigned *offset, uint16_t msgType);
-static void cdma2k_message_ACTIVE_SET_RECORD_FIELDS(proto_item *item,tvbuff_t *tvb,proto_tree *subtree,uint16_t *l_offset, uint16_t chInd,uint16_t schIncl);
+static void cdma2k_message_ACTIVE_SET_RECORD_FIELDS(proto_item *item,tvbuff_t *tvb,proto_tree *subtree,unsigned *l_offset, uint16_t chInd,uint16_t schIncl);
 
 
 /*Initialize all the header parameters that are to be displayed*/
@@ -1182,8 +1182,11 @@ static const value_string l3dpu_ORM_ch_ind_values[] = {
 /* Decoder for all the information elements of CDMA2K Message Type */
 static void cdma2k_message_decode(proto_item *item _U_, tvbuff_t *tvb,proto_tree *tree, unsigned *offset, proto_tree *mainTree _U_, uint16_t *noerror _U_ , packet_info *pinfo _U_)
 {
-    uint16_t channel = -1, msgtype = -1, headerRecCnt = -1, headerRecLen = -1, l_offset = -1;
+    uint16_t channel = -1, msgtype = -1, headerRecCnt = -1, headerRecLen = -1;
+    unsigned l_offset = 0;
     uint16_t headerRecType = -1, inc = -1, count = -1, l3PduLen = -1, authIncl = -1, oneXPrev = -1;
+    unsigned pdu_start, pdu_offset = 0;
+    tvbuff_t *pdu_tvb;
     proto_item *item1 = NULL;
     proto_tree *subtree = NULL, *subtree1 = NULL, *subtree2 = NULL, *subtree3 = NULL;
 
@@ -1277,39 +1280,44 @@ static void cdma2k_message_decode(proto_item *item _U_, tvbuff_t *tvb,proto_tree
     l3PduLen = tvb_get_bits16(tvb,*offset*8,16, ENC_BIG_ENDIAN);
     *offset+=2;
 
+    /* The message is decoded within the length of the layer 3 PDU, and the
+     * next message starts after it. */
+    pdu_start = *offset;
+    pdu_tvb = tvb_new_subset_length(tvb, pdu_start, l3PduLen);
+
     if(channel == 0)
     {
         switch(msgtype)
         {
             case CDMA2KRegIndMsg:
-                { cdma2k_message_REGISTRATION(item1, tvb, subtree2, offset, oneXPrev); break;}
+                { cdma2k_message_REGISTRATION(item1, pdu_tvb, subtree2, &pdu_offset, oneXPrev); break;}
 
             case CDMA2KOrderIndMsg:
-                { cdma2k_message_ORDER_IND(item1, tvb, subtree2,offset); break;}
+                { cdma2k_message_ORDER_IND(item1, pdu_tvb, subtree2,&pdu_offset); break;}
 
             case CDMA2KDataBurstIndMsg:
-                { cdma2k_message_DATA_BURST_IND(item1, tvb, subtree2,offset); break;}
+                { cdma2k_message_DATA_BURST_IND(item1, pdu_tvb, subtree2,&pdu_offset); break;}
 
             case CDMA2KOrigIndMsg:
-                { cdma2k_message_ORIGINATION(item1, tvb, subtree2,offset,authIncl,oneXPrev); break;}
+                { cdma2k_message_ORIGINATION(item1, pdu_tvb, subtree2,&pdu_offset,authIncl,oneXPrev); break;}
 
             case CDMA2KPageResponseMsg:
-                { cdma2k_message_PAGE_RESPONSE(item1, tvb, subtree2,offset,authIncl,oneXPrev); break;}
+                { cdma2k_message_PAGE_RESPONSE(item1, pdu_tvb, subtree2,&pdu_offset,authIncl,oneXPrev); break;}
 
             case CDMA2KAuthChallRspMsg:
-                { cdma2k_message_AUTH_CHALL_RSP(item1, tvb, subtree2,offset); break;}
+                { cdma2k_message_AUTH_CHALL_RSP(item1, pdu_tvb, subtree2,&pdu_offset); break;}
 
             case CDMA2KOrderCmdMsg:
-                { cdma2k_message_ORDER_CMD(item1, tvb, subtree2,offset); break;}
+                { cdma2k_message_ORDER_CMD(item1, pdu_tvb, subtree2,&pdu_offset); break;}
 
             case CDMA2KDataBurstCmdMsg:
-                { cdma2k_message_DATA_BURST_CMD(item1, tvb, subtree2,offset); break;}
+                { cdma2k_message_DATA_BURST_CMD(item1, pdu_tvb, subtree2,&pdu_offset); break;}
 
             case CDMA2KAuthChallReqMsg:
-                { cdma2k_message_AUTH_CHALL_REQ(item1, tvb, subtree2,offset); break;}
+                { cdma2k_message_AUTH_CHALL_REQ(item1, pdu_tvb, subtree2,&pdu_offset); break;}
 
              case CDMA2KGenPageReqMsg:
-                { cdma2k_message_GEN_PAGE_REQ(item1, tvb, subtree2,offset,l3PduLen); break;}
+                { cdma2k_message_GEN_PAGE_REQ(item1, pdu_tvb, subtree2,&pdu_offset,l3PduLen); break;}
 
             default:
                 { *noerror = 0; break; }
@@ -1320,17 +1328,18 @@ static void cdma2k_message_decode(proto_item *item _U_, tvbuff_t *tvb,proto_tree
         switch(msgtype)
         {
             case CDMA2KAlertWithInfoMsg:
-                { cdma2k_message_ALERT_WITH_INFO(item1, tvb, subtree2,offset); break;}
+                { cdma2k_message_ALERT_WITH_INFO(item1, pdu_tvb, subtree2,&pdu_offset); break;}
 
             case CDMA2KUniversalHandoffDirectionMsg:
             case CDMA2KMeIdUniversalHandoffDirectionMsg:
-                { cdma2k_message_HANDOFF_DIR(item1, tvb, subtree2,offset,msgtype); break;}
+                { cdma2k_message_HANDOFF_DIR(item1, pdu_tvb, subtree2,&pdu_offset,msgtype); break;}
 
             default:
                 { *noerror = 0; break; }
         }
     }
 
+    *offset = pdu_start + l3PduLen;
 }
 
 /* 3GPP2 C.S0005-E v3.0 Table 2.3.3-1. Station Class Mark */
@@ -1398,7 +1407,8 @@ dissect_cdma2000_scm(tvbuff_t* tvb, proto_tree* tree, unsigned bit_offset)
 static void cdma2k_message_REGISTRATION(proto_item *item, tvbuff_t *tvb, proto_tree *tree, unsigned *offset, uint16_t oneXPrev)
 {
     uint16_t mob_P_Rev_Value = -1, mob_P_Rev_Rx = -1;
-    uint16_t uzid_Incl = -1, geoLoc_Incl = -1, l_offset = -1;
+    uint16_t uzid_Incl = -1, geoLoc_Incl = -1;
+    unsigned l_offset = 0;
     proto_tree *subtree = NULL;
 
     /*iws_Mob_P_Rev_In_Use = 7;*/
@@ -1480,7 +1490,8 @@ static void cdma2k_message_REGISTRATION(proto_item *item, tvbuff_t *tvb, proto_t
 static void cdma2k_message_ORDER_IND(proto_item *item,tvbuff_t *tvb,proto_tree *tree,unsigned *offset)
 {
     uint16_t addRecLen = -1, ordq = -1, rejectedtype = -1;
-    uint16_t l_offset = -1, rsc_mode_ind = -1, ordertype = -1;
+    uint16_t rsc_mode_ind = -1, ordertype = -1;
+    unsigned l_offset = 0;
     proto_tree *subtree = NULL, *subtree1 = NULL;
 
     item = proto_tree_add_item(tree,hf_cdma2k_OrderIndMsg, tvb, *offset, -1, ENC_NA);
@@ -1550,7 +1561,7 @@ static void cdma2k_message_ORDER_IND(proto_item *item,tvbuff_t *tvb,proto_tree *
                 l_offset+=8;
 
                 proto_tree_add_bits_item(subtree1, hf_cdma2k_Rejected_Type, tvb, l_offset, 8, ENC_BIG_ENDIAN);
-                rejectedtype = tvb_get_bits8(tvb,*offset*8+1,8);
+                rejectedtype = tvb_get_bits8(tvb,l_offset,8);
                 l_offset+=8;
 
                 if ((rejectedtype == 7) || (rejectedtype == 1)) /* 7= access, 1= reverse traffic */
@@ -1600,7 +1611,7 @@ static void cdma2k_message_ORDER_IND(proto_item *item,tvbuff_t *tvb,proto_tree *
                 if (ordq == 3)
                 {
                     proto_tree_add_bits_item(subtree1, hf_cdma2k_Rsc_Mode_Ind , tvb, l_offset, 1, ENC_BIG_ENDIAN);
-                    rsc_mode_ind = tvb_get_bits8(tvb,*offset*8+1,1);
+                    rsc_mode_ind = tvb_get_bits8(tvb,l_offset,1);
                     l_offset+=1;
                     if (rsc_mode_ind == 1)
                     {
@@ -1624,7 +1635,7 @@ static void cdma2k_message_ORDER_IND(proto_item *item,tvbuff_t *tvb,proto_tree *
                 l_offset+=8;
 
                 proto_tree_add_bits_item(subtree1, hf_cdma2k_Rsc_Mode_Ind , tvb, l_offset, 1, ENC_BIG_ENDIAN);
-                rsc_mode_ind = tvb_get_bits8(tvb,*offset*8+1,1);
+                rsc_mode_ind = tvb_get_bits8(tvb,l_offset,1);
                 l_offset+=1;
 
                 if (rsc_mode_ind == 1)
@@ -1656,8 +1667,9 @@ static void cdma2k_message_ORDER_IND(proto_item *item,tvbuff_t *tvb,proto_tree *
 static void cdma2k_message_ORDER_CMD(proto_item *item,tvbuff_t *tvb,proto_tree *tree,unsigned *offset)
 {
     uint16_t addRecLen = -1, ordq = -1, csig = -1;
-    uint16_t l_offset = -1, MsgIntInfoIncl = -1, retrytype = -1, allbcmcflowind = -1, clearallretrydelay = -1;
-    uint16_t numbcmcprograms = -1, bcmc_program_id = -1;
+    uint16_t MsgIntInfoIncl = -1, retrytype = -1, allbcmcflowind = -1, clearallretrydelay = -1;
+    unsigned l_offset = 0;
+    uint16_t numbcmcprograms = 0, bcmc_program_id = -1, bcmc_prog;
     uint16_t bcmcflowdiscriminatorlen = -1, regulatoryindincl = -1;
     uint16_t rsc_mode_supported = -1, rer_mode_incl = -1, rer_mode_enabled = -1, tkz_mode_incl = -1;
     uint16_t sameaspreviousbcmcflow = -1, ordertype = -1, clearretrydelay = -1, rer_time = -1;
@@ -1717,7 +1729,7 @@ static void cdma2k_message_ORDER_CMD(proto_item *item,tvbuff_t *tvb,proto_tree *
             if (ordq == 3)
             {
                 proto_tree_add_bits_item(subtree1, hf_cdma2k_Rsc_Mode_Ind , tvb, l_offset, 1, ENC_BIG_ENDIAN);
-                rsc_mode_ind = tvb_get_bits8(tvb,*offset*8+1,1);
+                rsc_mode_ind = tvb_get_bits8(tvb,l_offset,1);
                 l_offset+=1;
                 if (rsc_mode_ind == 1)
                 {
@@ -1868,11 +1880,11 @@ static void cdma2k_message_ORDER_CMD(proto_item *item,tvbuff_t *tvb,proto_tree *
             if (allbcmcflowind == 0)
             {
                 proto_tree_add_bits_item(subtree1, hf_cdma2k_Num_Bcmc_Programs, tvb, l_offset, 6, ENC_BIG_ENDIAN);
-                numbcmcprograms = tvb_get_bits8(tvb,l_offset, 8);
+                numbcmcprograms = tvb_get_bits8(tvb,l_offset, 6);
                 l_offset+=6;
             }
 
-            if (numbcmcprograms != 0)
+            for (bcmc_prog = 0; bcmc_prog < numbcmcprograms; bcmc_prog++)
             {
 
                 proto_tree_add_bits_item(subtree1, hf_cdma2k_Bcmc_Program_Id_Len, tvb, l_offset, 5, ENC_BIG_ENDIAN);
@@ -1892,8 +1904,11 @@ static void cdma2k_message_ORDER_CMD(proto_item *item,tvbuff_t *tvb,proto_tree *
                     l_offset+=bcmcflowdiscriminatorlen;
                 }
 
-                proto_tree_add_bits_item(subtree1, hf_cdma2k_Bcmc_Flow_Discriminator, tvb, l_offset, bcmcflowdiscriminatorlen, ENC_BIG_ENDIAN);
-                l_offset+=bcmcflowdiscriminatorlen;
+                if (bcmcflowdiscriminatorlen != 0)
+                {
+                    proto_tree_add_bits_item(subtree1, hf_cdma2k_Bcmc_Flow_Discriminator, tvb, l_offset, bcmcflowdiscriminatorlen, ENC_BIG_ENDIAN);
+                    l_offset+=bcmcflowdiscriminatorlen;
+                }
 
                 proto_tree_add_bits_item(subtree1, hf_cdma2k_Same_As_Previous_Bcmc_Flow, tvb, l_offset, 1, ENC_BIG_ENDIAN);
                 sameaspreviousbcmcflow = tvb_get_bits8(tvb,l_offset, 1);
@@ -1923,7 +1938,7 @@ static void cdma2k_message_ORDER_CMD(proto_item *item,tvbuff_t *tvb,proto_tree *
             proto_item_append_text(item, " : FAST CALL SETUP Order ");
 
             proto_tree_add_bits_item(subtree1, hf_cdma2k_Ordq, tvb, l_offset, 8, ENC_BIG_ENDIAN);
-            ordq = tvb_get_bits8(tvb, l_offset, 1);
+            ordq = tvb_get_bits8(tvb, l_offset, 8);
             l_offset += 8;
 
             proto_tree_add_bits_item(subtree1, hf_cdma2k_Rsc_Mode_Supported, tvb, l_offset, 1, ENC_BIG_ENDIAN);
@@ -2057,10 +2072,10 @@ static void cdma2k_message_ORDER_CMD(proto_item *item,tvbuff_t *tvb,proto_tree *
 /* Helper function to decode Data Burst Indication Message Parameters */
 static void cdma2k_message_DATA_BURST_IND(proto_item *item,tvbuff_t *tvb,proto_tree *tree,unsigned *offset)
 {
-    uint16_t numOfFields = -1, parmLen = -1;
-    uint16_t inc = -1, cnt = -1, disp_cnt = -1;
+    int numOfFields = 0;
+    uint16_t parmLen = 0;
+    uint16_t inc = 0, cnt = 1, disp_cnt = 0;
     proto_tree *subtree = NULL, *subtree1 = NULL, *subtree2 = NULL;
-    cnt = 1;
 
     item = proto_tree_add_item(tree,hf_cdma2k_DataBurstIndMsg, tvb, *offset,-1, ENC_NA);
     subtree = proto_item_add_subtree(item, ett_cdma2k_subtree1);
@@ -2079,8 +2094,9 @@ static void cdma2k_message_DATA_BURST_IND(proto_item *item,tvbuff_t *tvb,proto_t
     *offset+=1;
     numOfFields-=1;
 
-    while(numOfFields > 0)
+    while(numOfFields > 1)
     {
+        cnt = 1;
         item = proto_tree_add_bits_item(subtree1, hf_cdma2k_Parm_Id, tvb, *offset*8 + 6,8, ENC_BIG_ENDIAN);
         subtree2 = proto_item_add_subtree(item, ett_cdma2k_subtree2);
         *offset+=1;
@@ -2090,13 +2106,18 @@ static void cdma2k_message_DATA_BURST_IND(proto_item *item,tvbuff_t *tvb,proto_t
         *offset+=1;
         numOfFields-=1;
 
+        /* The parameter cannot be longer than what NUM_FIELDS leaves */
+        if (parmLen > numOfFields) {
+            parmLen = (uint16_t)(numOfFields > 0 ? numOfFields : 0);
+        }
+
         if (cnt*32 < parmLen)
         {
                     disp_cnt = 32;
                 }
                 else
                 {
-                    disp_cnt = parmLen+1;
+                    disp_cnt = parmLen;
                 }
 
         item = proto_tree_add_item(subtree2,hf_cdma2k_Parm_Value, tvb, *offset,disp_cnt, ENC_NA);
@@ -2117,7 +2138,7 @@ static void cdma2k_message_DATA_BURST_IND(proto_item *item,tvbuff_t *tvb,proto_t
                         }
                         else
                         {
-                            disp_cnt = (parmLen - cnt*32);
+                            disp_cnt = (uint16_t)(parmLen - cnt*32);
                         }
 
                 item = proto_tree_add_item(subtree2,hf_cdma2k_Parm_Value, tvb, *offset,disp_cnt, ENC_NA);
@@ -2134,7 +2155,8 @@ static void cdma2k_message_ORIGINATION(proto_item *item,tvbuff_t *tvb,proto_tree
 {
     uint16_t prevInUse = -1, mob_P_Rev_Rx = -1, Prev_Nid_Incl = -1;
     uint16_t Sync_Id_Len = -1, Prev_Pzid_Incl= -1, For_FchLen = -1,Rev_FchLen = -1;
-    uint16_t uzid_Incl = -1, GeoLoc_Incl = -1, l_offset = -1, numOfFields = -1, Map_Length = -1, Qos_Parms_Incl= -1;
+    uint16_t uzid_Incl = -1, GeoLoc_Incl = -1, numOfFields = -1, Map_Length = -1, Qos_Parms_Incl= -1;
+    unsigned l_offset = 0;
     uint16_t specialService = -1, Wll_Incl = -1,Global_Emergency_call = -1,Sync_Id_Incl = -1,Prev_Sid_Incl = -1;
     uint16_t DigitMode = -1, Num_Alt_So = -1, Qos_Parms_Length = -1, Enc_Info_Incl = -1;
     uint16_t digitSize = -1, So_Bitmap_Ind = -1, Dcch_supported = -1;
@@ -2391,8 +2413,7 @@ static void cdma2k_message_ORIGINATION(proto_item *item,tvbuff_t *tvb,proto_tree
                 l_offset += 5;
                 while (Qos_Parms_Length > 0)
                 {
-                    item4 = proto_tree_add_item(subtree1, hf_cdma2k_Qos_Parms, tvb, (l_offset/8), 1, ENC_BIG_ENDIAN);
-                    subtree1 = proto_item_add_subtree(item4, ett_cdma2k_subtree2);
+                    item4 = proto_tree_add_item(subtree, hf_cdma2k_Qos_Parms, tvb, (l_offset/8), 1, ENC_BIG_ENDIAN);
                     proto_item_append_text(item4," 0x%02x",tvb_get_bits8(tvb,l_offset, 8));
                     l_offset+=8;
                     Qos_Parms_Length -=1;
@@ -2442,7 +2463,7 @@ static void cdma2k_message_ORIGINATION(proto_item *item,tvbuff_t *tvb,proto_tree
                 l_offset +=4;
                 while (Sync_Id_Len > 0)
                 {
-                    item1 = proto_tree_add_item(subtree1, hf_cdma2k_Sync_Id, tvb, (l_offset/8),Sync_Id_Len, ENC_NA);
+                    item1 = proto_tree_add_item(subtree, hf_cdma2k_Sync_Id, tvb, (l_offset/8),Sync_Id_Len, ENC_NA);
                     /*subtree1 = proto_item_add_subtree(item1, ett_cdma2k_subtree2);*/
                     proto_item_append_text(item1," 0x%02x",tvb_get_bits8(tvb,l_offset, 8));
                     l_offset+=8;
@@ -2574,10 +2595,10 @@ static void cdma2k_message_AUTH_CHALL_RSP(proto_item *item,tvbuff_t *tvb,proto_t
 /* Helper function to decode Data Burst Command Message Parameters */
 static void cdma2k_message_DATA_BURST_CMD(proto_item *item,tvbuff_t *tvb,proto_tree *tree,unsigned *offset)
 {
-    uint16_t numOfFields = -1, parmLen = -1;
-    uint16_t inc = -1, cnt = -1, disp_cnt = -1;
+    int numOfFields = 0;
+    uint16_t parmLen = 0;
+    uint16_t inc = 0, cnt = 1, disp_cnt = 0;
     proto_tree *subtree = NULL, *subtree1 = NULL, *subtree2 = NULL;
-    cnt = 1;
 
     item = proto_tree_add_item(tree,hf_cdma2k_DataBurstCmdMsg, tvb, *offset,-1, ENC_NA);
     subtree = proto_item_add_subtree(item, ett_cdma2k_subtree1);
@@ -2596,8 +2617,9 @@ static void cdma2k_message_DATA_BURST_CMD(proto_item *item,tvbuff_t *tvb,proto_t
     *offset+=1;
     numOfFields-=1;
 
-    while(numOfFields > 0)
+    while(numOfFields > 1)
     {
+        cnt = 1;
         item = proto_tree_add_bits_item(subtree1, hf_cdma2k_Parm_Id, tvb, *offset*8 + 6,8, ENC_BIG_ENDIAN);
         subtree2 = proto_item_add_subtree(item, ett_cdma2k_subtree2);
         *offset+=1;
@@ -2607,13 +2629,18 @@ static void cdma2k_message_DATA_BURST_CMD(proto_item *item,tvbuff_t *tvb,proto_t
         *offset+=1;
         numOfFields-=1;
 
+        /* The parameter cannot be longer than what NUM_FIELDS leaves */
+        if (parmLen > numOfFields) {
+            parmLen = (uint16_t)(numOfFields > 0 ? numOfFields : 0);
+        }
+
             if (cnt*32 < parmLen)
                 {
                     disp_cnt = 32;
                 }
                 else
                 {
-                    disp_cnt = parmLen+1;
+                    disp_cnt = parmLen;
                 }
         item = proto_tree_add_item(subtree2,hf_cdma2k_Parm_Value, tvb, *offset,disp_cnt, ENC_NA);
 
@@ -2634,7 +2661,7 @@ static void cdma2k_message_DATA_BURST_CMD(proto_item *item,tvbuff_t *tvb,proto_t
                         }
                         else
                         {
-                            disp_cnt = (parmLen - cnt*32);
+                            disp_cnt = (uint16_t)(parmLen - cnt*32);
                         }
 
                 item = proto_tree_add_item(subtree2,hf_cdma2k_Parm_Value, tvb, *offset,disp_cnt, ENC_NA);
@@ -2682,7 +2709,8 @@ static void cdma2k_message_PAGE_RESPONSE(proto_item *item, tvbuff_t *tvb,proto_t
     uint16_t fchSupported = -1, dcchSupported = -1,numAltSo = -1, soBitmapInd = -1;
     uint16_t forFchLen = -1, revFchLen = -1, forDcchLen = -1, revDcchLen = -1 , syncIdLen =-1;
     uint16_t uzidIncl = -1, wllIncl = -1, encInfoIncl = -1, syncIdIncl = -1;
-    uint16_t l_offset = -1, rea = -1, ecmea = -1;
+    uint16_t rea = -1, ecmea = -1;
+    unsigned l_offset = 0;
     uint16_t prevInUse = -1, mob_P_Rev_Rx = -1;
 
     proto_tree *subtree = NULL, *subtree1 = NULL;
@@ -3007,14 +3035,15 @@ static void cdma2k_message_PAGE_RESPONSE(proto_item *item, tvbuff_t *tvb,proto_t
 static void cdma2k_message_HANDOFF_DIR(proto_item *item,tvbuff_t *tvb,proto_tree *tree,unsigned *offset, uint16_t msgType)
 {
     uint16_t useTime = -1, parmsIncl = -1, searchIncl = -1, extraParmsIncl = -1;
-    uint16_t l_offset = -1, returnIfHandoffFail = -1, scrIncl = -1, nnscrIncl = -1;
+    uint16_t returnIfHandoffFail = -1, scrIncl = -1, nnscrIncl = -1;
+    unsigned l_offset = 0;
     uint16_t recLen= -1, pwrCntlStepIncl = -1, schIncl = -1, startTimeIncl = -1;
     uint16_t loop = -1, usePcTime = -1, chInd = -1, gatMode = -1, pwrCntlDelayIncl = -1;
     uint16_t encryptMode = -1, linkIncl = -1, pRev = -1, syncIdIncl = -1, syncIdLen = -1;
     uint16_t ccInfoIncl = -1, noCallAssign = -1, resInd = -1, cdmaRepSup = -1, plcmIncl = -1;
     uint16_t plcmType = -1, dropTRangeIncl = -1, fwdPDChSup = -1, encIncl = -1, sidIncl = -1;
     uint16_t nidIncl = -1, csSup = -1, pacZoneId = -1, pzHysEnabled = -1, pzHysInfoIncl = -1;
-    uint16_t bcmcTchSup = -1, numForAssign = -1, schBcmc = -1, addPlcmSchIncl = -1;
+    uint16_t bcmcTchSup = -1, numForAssign = 0, schBcmc = -1, addPlcmSchIncl = -1;
     uint16_t addPlcmSchType = -1, fSchOuterCodeIncl = -1, txPwrIncl = -1, txPwrDflt = -1;
     proto_tree *subtree = NULL, *subtree1 = NULL, *subtree2 = NULL;
     proto_item *item1 = NULL, *item2 = NULL, *item3 = NULL;
@@ -3629,7 +3658,9 @@ static void cdma2k_message_HANDOFF_DIR(proto_item *item,tvbuff_t *tvb,proto_tree
 /* Helper function to decode Alert With Info Message Parameters */
 static void cdma2k_message_ALERT_WITH_INFO(proto_item *item,tvbuff_t *tvb,proto_tree *tree,unsigned *offset)
 {
-    uint16_t recType = -1, recLen = -1, extBit = -1, numGrps = -1;
+    uint16_t recType = -1, extBit = -1, numGrps = -1;
+    int recLen = 0;
+    unsigned rec_end;
     uint16_t polIncl = -1, inc = -1;
     proto_tree *subtree = NULL, *subtree1 = NULL;
     proto_item *item1 = NULL, *item2 = NULL;
@@ -3650,6 +3681,9 @@ static void cdma2k_message_ALERT_WITH_INFO(proto_item *item,tvbuff_t *tvb,proto_
         proto_tree_add_item(subtree1, hf_cdma2k_Record_Len, tvb, *offset,1, ENC_BIG_ENDIAN);
         recLen = tvb_get_bits8(tvb,*offset*8,8);
         *offset+=1;
+        rec_end = *offset + recLen;
+        if (recLen == 0)
+            continue;   /* no type specific fields */
         item1 = proto_tree_add_item(subtree1, hf_cdma2k_Type_Specific_Fields, tvb, *offset,recLen, ENC_NA);
 
         switch(recType)
@@ -3743,9 +3777,9 @@ static void cdma2k_message_ALERT_WITH_INFO(proto_item *item,tvbuff_t *tvb,proto_
                 proto_tree_add_bits_item(subtree1, hf_cdma2k_Reserved, tvb, *offset*8+5,3, ENC_BIG_ENDIAN);
                 *offset+=1;
                 recLen-=1;
-                item2 = proto_tree_add_item(subtree1, hf_cdma2k_Chari, tvb, *offset,recLen-1, ENC_NA);
+                item2 = proto_tree_add_item(subtree1, hf_cdma2k_Chari, tvb, *offset,recLen > 0 ? recLen : 0, ENC_NA);
                 proto_item_append_text(item2, " - ASCII Values Of Called Party Subaddress : ");
-                while(recLen > 1)
+                while(recLen > 0)
                 {
                     proto_item_append_text(item2, "%02x ",tvb_get_bits8(tvb,*offset*8,8));
                     *offset+=1;
@@ -3764,9 +3798,9 @@ static void cdma2k_message_ALERT_WITH_INFO(proto_item *item,tvbuff_t *tvb,proto_
                 proto_tree_add_bits_item(subtree1, hf_cdma2k_Reserved, tvb, *offset*8+5,3, ENC_BIG_ENDIAN);
                 *offset+=1;
                 recLen-=1;
-                item2 = proto_tree_add_item(subtree1, hf_cdma2k_Chari, tvb, *offset,recLen-1, ENC_NA);
+                item2 = proto_tree_add_item(subtree1, hf_cdma2k_Chari, tvb, *offset,recLen > 0 ? recLen : 0, ENC_NA);
                 proto_item_append_text(item2, " - ASCII Values Of Calling Party Subaddress : ");
-                while(recLen > 1)
+                while(recLen > 0)
                 {
                     proto_item_append_text(item2, "%02x ",tvb_get_bits8(tvb,*offset*8,8));
                     *offset+=1;
@@ -3803,9 +3837,9 @@ static void cdma2k_message_ALERT_WITH_INFO(proto_item *item,tvbuff_t *tvb,proto_
                     *offset+=1;
                     recLen-=1;
                 }
-                item2 = proto_tree_add_item(subtree1, hf_cdma2k_Chari, tvb, *offset,recLen-1, ENC_NA);
+                item2 = proto_tree_add_item(subtree1, hf_cdma2k_Chari, tvb, *offset,recLen > 0 ? recLen : 0, ENC_NA);
                 proto_item_append_text(item2, " - ASCII Values Of Redirecting Number : ");
-                while(recLen > 1)
+                while(recLen > 0)
                 {
                     proto_item_append_text(item2, "%02x ",tvb_get_bits8(tvb,*offset*8,8));
                     *offset+=1;
@@ -3824,9 +3858,9 @@ static void cdma2k_message_ALERT_WITH_INFO(proto_item *item,tvbuff_t *tvb,proto_
                 proto_tree_add_bits_item(subtree1, hf_cdma2k_Reserved, tvb, *offset*8+5,3, ENC_BIG_ENDIAN);
                 *offset+=1;
                 recLen-=1;
-                item2 = proto_tree_add_item(subtree1, hf_cdma2k_Chari, tvb, *offset,recLen-1, ENC_NA);
+                item2 = proto_tree_add_item(subtree1, hf_cdma2k_Chari, tvb, *offset,recLen > 0 ? recLen : 0, ENC_NA);
                 proto_item_append_text(item2, " - ASCII Values Of Redirecting Subaddress : ");
-                while(recLen > 1)
+                while(recLen > 0)
                 {
                     proto_item_append_text(item2, "%02x ",tvb_get_bits8(tvb,*offset*8,8));
                     *offset+=1;
@@ -3925,15 +3959,17 @@ static void cdma2k_message_ALERT_WITH_INFO(proto_item *item,tvbuff_t *tvb,proto_
                 break;
             }
         } /* Switch */
+        /* The record length decides where the next record starts */
+        *offset = rec_end;
     } /* while */
 }
 
 
 /* Helper function to decode Active Set Record Field Parameters */
-static void cdma2k_message_ACTIVE_SET_RECORD_FIELDS(proto_item *item _U_, tvbuff_t *tvb, proto_tree *subtree, uint16_t *l_offset, uint16_t chInd, uint16_t schIncl)
+static void cdma2k_message_ACTIVE_SET_RECORD_FIELDS(proto_item *item _U_, tvbuff_t *tvb, proto_tree *subtree, unsigned *l_offset, uint16_t chInd, uint16_t schIncl)
 {
-    uint16_t loop = -1, numForSch = -1, numRevSch = -1, pilotCnt = -1, srchOffsetIncl = -1;
-    uint16_t pilotInfoIncl = -1, recLen = -1, schCnt = -1, fchInfoIncl = -1, fchLowIncl = -1;
+    uint16_t loop = -1, schLoop = 0, numForSch = -1, numRevSch = -1, pilotCnt = -1, srchOffsetIncl = -1;
+    uint16_t pilotInfoIncl = -1, recLen = -1, schCnt = 0, fchInfoIncl = -1, fchLowIncl = -1;
     uint16_t fchHighIncl = -1, schInfoIncl = -1, schLowIncl = -1, ccshIncl = -1, ccshEncIncl = -1;
     uint16_t pilotIncl = -1, schHighIncl = -1, dcchInfoIncl = -1, dcchLowIncl = -1, dcchHighIncl = -1;
     uint16_t bcmcFunIncl = -1, addPlcmFchIncl = -1, cpcchInfoIncl = -1, addPlcmFchType = -1;
@@ -4038,10 +4074,10 @@ static void cdma2k_message_ACTIVE_SET_RECORD_FIELDS(proto_item *item _U_, tvbuff
             proto_tree_add_bits_item(subtree1, hf_cdma2k_Num_Sch, tvb, *l_offset, 5, ENC_BIG_ENDIAN);
             schCnt = tvb_get_bits8(tvb,*l_offset, 5);
             *l_offset+=5;
-            for(loop = 1; loop <= schCnt; loop++)
+            for(schLoop = 1; schLoop <= schCnt; schLoop++)
             {
                 item2 = proto_tree_add_item(subtree1, hf_cdma2k_Record_Sch, tvb, *l_offset/8,-1, ENC_NA);
-                proto_item_append_text(item2," : [%d]", loop);
+                proto_item_append_text(item2," : [%d]", schLoop);
                 subtree2 = proto_item_add_subtree(item2,ett_cdma2k_subtree2);
                 proto_tree_add_bits_item(subtree2,hf_cdma2k_Sch_Id, tvb, *l_offset, 1, ENC_BIG_ENDIAN);
                 *l_offset+=1;
@@ -4133,10 +4169,10 @@ static void cdma2k_message_ACTIVE_SET_RECORD_FIELDS(proto_item *item _U_, tvbuff
                 *l_offset+=1;
                 if(schInfoIncl == 1)
                 {
-                    for(loop = 1; loop <= schCnt; loop++)
+                    for(schLoop = 1; schLoop <= schCnt; schLoop++)
                     {
                         item2 = proto_tree_add_item(subtree1, hf_cdma2k_Record_Sch, tvb, *l_offset/8,-1, ENC_NA);
-                        proto_item_append_text(item2," : [%d]", loop);
+                        proto_item_append_text(item2," : [%d]", schLoop);
                         subtree2 = proto_item_add_subtree(item2,ett_cdma2k_subtree2);
                         proto_tree_add_bits_item(subtree2,hf_cdma2k_Sch_Id, tvb, *l_offset, 1, ENC_BIG_ENDIAN);
                         *l_offset+=1;
@@ -4184,10 +4220,10 @@ static void cdma2k_message_ACTIVE_SET_RECORD_FIELDS(proto_item *item _U_, tvbuff
             item1 = proto_tree_add_item(subtree, hf_cdma2k_Record_Pilots, tvb, *l_offset/8,-1, ENC_NA);
             proto_item_append_text(item1," : [%d]", loop);
             subtree1 = proto_item_add_subtree(item1,ett_cdma2k_subtree2);
-            for(loop = 1; loop <= schCnt; loop++)
+            for(schLoop = 1; schLoop <= schCnt; schLoop++)
             {
                 item2 = proto_tree_add_item(subtree1, hf_cdma2k_Record_Sch, tvb, *l_offset/8,-1, ENC_NA);
-                proto_item_append_text(item2," : [%d]", loop);
+                proto_item_append_text(item2," : [%d]", schLoop);
                 subtree2 = proto_item_add_subtree(item2,ett_cdma2k_subtree2);
                 proto_tree_add_bits_item(subtree2,hf_cdma2k_Ccsh_Encoder_Type, tvb, *l_offset, 1, ENC_BIG_ENDIAN);
                 *l_offset+=1;
@@ -4246,9 +4282,10 @@ static void cdma2k_message_ACTIVE_SET_RECORD_FIELDS(proto_item *item _U_, tvbuff
 
 
 /* Helper function to decode Authentication Field Parameters */
-static void cdma2k_message_AUTH_FIELDS(proto_item *item,tvbuff_t *tvb,proto_tree *subtree,uint16_t *l_offset, uint16_t headerRecLen)
+static void cdma2k_message_AUTH_FIELDS(proto_item *item,tvbuff_t *tvb,proto_tree *subtree,unsigned *l_offset, uint16_t headerRecLen)
 {
-    uint16_t macIncl = -1, authIncl = -1, sduSseqOrSseqh = -1, endOffset = -1;
+    uint16_t macIncl = -1, authIncl = -1, sduSseqOrSseqh = -1;
+    unsigned endOffset = 0;
     endOffset = *l_offset + (headerRecLen*8);
 
     proto_tree_add_bits_item(subtree, hf_cdma2k_tlac_Header_Record_Mac_Incl, tvb, *l_offset, 1, ENC_BIG_ENDIAN);
@@ -4299,7 +4336,9 @@ static void cdma2k_message_AUTH_FIELDS(proto_item *item,tvbuff_t *tvb,proto_tree
     /*Skip bits till Header Record Length*/
     if(*l_offset < endOffset)
     {
-        proto_tree_add_bits_item(subtree, hf_cdma2k_tlac_Header_Record_Reserved, tvb, *l_offset, (endOffset-*l_offset), ENC_BIG_ENDIAN);
+        /* Padding of more than 64 bits does not fit the field */
+        if (endOffset - *l_offset <= 64)
+            proto_tree_add_bits_item(subtree, hf_cdma2k_tlac_Header_Record_Reserved, tvb, *l_offset, (endOffset-*l_offset), ENC_BIG_ENDIAN);
         *l_offset+=(endOffset-*l_offset);
     }
     else if(*l_offset > endOffset)
@@ -4310,11 +4349,12 @@ static void cdma2k_message_AUTH_FIELDS(proto_item *item,tvbuff_t *tvb,proto_tree
 
 
 /* Helper function to decode Addressing Field Parameters */
-static void cdma2k_message_ADDR_FIELDS(proto_item *item,tvbuff_t *tvb,proto_tree *tree,uint16_t *l_offset, uint16_t headerRecLen)
+static void cdma2k_message_ADDR_FIELDS(proto_item *item,tvbuff_t *tvb,proto_tree *tree,unsigned *l_offset, uint16_t headerRecLen)
 {
     proto_item* ti;
     proto_tree *sub_tree;
-    uint16_t msIdType = -1, extMsIdType = -1, msIdLen = -1, endOffset = -1;
+    uint16_t msIdType = -1, extMsIdType = -1, msIdLen = -1;
+    unsigned endOffset = 0;
 
     endOffset = *l_offset + (headerRecLen*8);
     proto_tree_add_bits_item(tree, hf_cdma2k_tlac_Header_Record_MsId_Type, tvb, *l_offset, 3, ENC_BIG_ENDIAN);
@@ -4395,14 +4435,18 @@ static void cdma2k_message_ADDR_FIELDS(proto_item *item,tvbuff_t *tvb,proto_tree
             break;
 
         case 5:
-            if(msIdLen > 4)
+            if(msIdLen > 12)
+            {
+                proto_item_append_text(item," : Invalid msIdLen in Addressing Fields");
+            }
+            else if(msIdLen > 4)
             {
                 proto_tree_add_bits_item(tree, hf_cdma2k_tlac_Header_Record_Tmsi_Zone, tvb, *l_offset, (msIdLen-4)*8, ENC_BIG_ENDIAN);
                 *l_offset+=((msIdLen-4)*8);
                 proto_tree_add_bits_item(tree, hf_cdma2k_tlac_Header_Record_Tmsi_Code_Addr, tvb, *l_offset, 32, ENC_BIG_ENDIAN);
                 *l_offset+=32;
             }
-            else
+            else if(msIdLen > 0)
             {
                 proto_tree_add_bits_item(tree, hf_cdma2k_tlac_Header_Record_Tmsi_Code_Addr, tvb, *l_offset, msIdLen*8, ENC_BIG_ENDIAN);
                 *l_offset+=(msIdLen*8);
@@ -4417,7 +4461,9 @@ static void cdma2k_message_ADDR_FIELDS(proto_item *item,tvbuff_t *tvb,proto_tree
     /*Skip bits till Header Record Length*/
     if(*l_offset < endOffset)
     {
-        proto_tree_add_bits_item(tree, hf_cdma2k_tlac_Header_Record_Reserved, tvb, *l_offset, (endOffset-*l_offset), ENC_BIG_ENDIAN);
+        /* Padding of more than 64 bits does not fit the field */
+        if (endOffset - *l_offset <= 64)
+            proto_tree_add_bits_item(tree, hf_cdma2k_tlac_Header_Record_Reserved, tvb, *l_offset, (endOffset-*l_offset), ENC_BIG_ENDIAN);
         *l_offset+=(endOffset-*l_offset);
     }
     else if(*l_offset > endOffset)
@@ -4427,7 +4473,7 @@ static void cdma2k_message_ADDR_FIELDS(proto_item *item,tvbuff_t *tvb,proto_tree
 }
 
 /* Helper function to decode Imsi Class and SubField Parameters */
-static void cdma2k_message_IMSI_CLASS_SUBFIELDS(proto_item *item,tvbuff_t *tvb, proto_tree *subtree, uint16_t *l_offset)
+static void cdma2k_message_IMSI_CLASS_SUBFIELDS(proto_item *item,tvbuff_t *tvb, proto_tree *subtree, unsigned *l_offset)
 {
     uint16_t imsi_class = -1, classType = -1;
 
@@ -4598,7 +4644,7 @@ void proto_register_cdma2k(void)
             { &hf_cdma2k_tlac_Header_Record_Values,
             { "Header Record Data :", "cdma2k.tlacHeaderRecordData", FT_NONE, BASE_NONE, NULL, 0x0, NULL, HFILL } },
             { &hf_cdma2k_tlac_Header_Record_Reserved,
-            { "Reserved", "cdma2k.tlacHeaderRecordReservedData", FT_UINT8, BASE_HEX_DEC, NULL, 0x0, NULL, HFILL } },
+            { "Reserved", "cdma2k.tlacHeaderRecordReservedData", FT_UINT64, BASE_HEX_DEC, NULL, 0x0, NULL, HFILL } },
             { &hf_cdma2k_tlac_Header_Record_MsId_Type,
             { "MsId Type", "cdma2k.tlacHeaderRecordMsIdType", FT_UINT8, BASE_HEX_DEC, VALS(MsId_Address_Types), 0x0, NULL, HFILL } },
             { &hf_cdma2k_tlac_Header_Record_Ext_MsId_Type,
@@ -4636,9 +4682,9 @@ void proto_register_cdma2k(void)
             { &hf_cdma2k_tlac_Header_Record_Ext_MsId_MeId,
             { "Ext MsId MeId", "cdma2k.tlacHeaderRecordExtMsIdMeId", FT_UINT64, BASE_HEX_DEC, NULL, 0x0, NULL, HFILL } },
             { &hf_cdma2k_tlac_Header_Record_Tmsi_Code_Addr,
-            { "Tmsi Code Addr", "cdma2k.tlacHeaderRecordTmsiCodeAddr", FT_UINT8, BASE_HEX_DEC, NULL, 0x0, NULL, HFILL } },
+            { "Tmsi Code Addr", "cdma2k.tlacHeaderRecordTmsiCodeAddr", FT_UINT32, BASE_HEX_DEC, NULL, 0x0, NULL, HFILL } },
             { &hf_cdma2k_tlac_Header_Record_Tmsi_Zone,
-            { "Tmsi Zone", "cdma2k.tlacHeaderRecordTmsiZone", FT_UINT32, BASE_HEX_DEC, NULL, 0x0, NULL, HFILL } },
+            { "Tmsi Zone", "cdma2k.tlacHeaderRecordTmsiZone", FT_UINT64, BASE_HEX_DEC, NULL, 0x0, NULL, HFILL } },
             { &hf_cdma2k_tlac_Header_Record_Mac_Incl,
             { "Maci Incl", "cdma2k.tlacHeaderRecordMacIncl", FT_UINT8, BASE_HEX_DEC, NULL, 0x0, NULL, HFILL } },
             { &hf_cdma2k_tlac_Header_Record_Auth_Incl,
@@ -4780,7 +4826,7 @@ void proto_register_cdma2k(void)
             { &hf_cdma2k_Bcmc_Program_Id_Len,
             { "BCMC Program ID Length", "cdma2k.Bcmc_Program_Id_Len", FT_UINT8, BASE_HEX_DEC, NULL, 0x0, NULL, HFILL } },
             { &hf_cdma2k_Bcmc_Program_Id,
-            { "BCMC Program ID", "cdma2k.Bcmc_Program_Id", FT_UINT8, BASE_HEX_DEC, NULL, 0x0, NULL, HFILL } },
+            { "BCMC Program ID", "cdma2k.Bcmc_Program_Id", FT_UINT32, BASE_HEX_DEC, NULL, 0x0, NULL, HFILL } },
             { &hf_cdma2k_Bcmc_Flow_Discriminator_Len,
             { "BCMC Flow Discriminator Length", "cdma2k.Bcmc_Flow_Discriminator_Len", FT_UINT8, BASE_HEX_DEC, NULL, 0x0, NULL, HFILL } },
             { &hf_cdma2k_Num_Flow_Discriminator,
@@ -5338,11 +5384,11 @@ void proto_register_cdma2k(void)
             {  &hf_cdma2k_For_Fch_Len,
             { "Forward Fch Len", "cdma2k.For_Fch_Len", FT_UINT8, BASE_HEX_DEC, NULL, 0x0, NULL, HFILL } },
             {  &hf_cdma2k_For_Fch_Rc_Map,
-            { "Forward Fch Rc Map", "cdma2k.For_Fch_Rc_Map", FT_UINT8, BASE_HEX_DEC , NULL, 0x0, NULL, HFILL } },
+            { "Forward Fch Rc Map", "cdma2k.For_Fch_Rc_Map", FT_UINT32, BASE_HEX_DEC , NULL, 0x0, NULL, HFILL } },
             {  &hf_cdma2k_Rev_Fch_Len,
             { "Reverse Fch Len", "cdma2k.Rev_Fch_Len", FT_UINT8, BASE_HEX_DEC, NULL, 0x0, NULL, HFILL } },
             {  &hf_cdma2k_Rev_Fch_Rc_Map,
-            { "Reverse Fch Rc Map", "cdma2k.Rev_Fch_Rc_Map", FT_UINT8, BASE_HEX_DEC , NULL, 0x0, NULL, HFILL } },
+            { "Reverse Fch Rc Map", "cdma2k.Rev_Fch_Rc_Map", FT_UINT32, BASE_HEX_DEC , NULL, 0x0, NULL, HFILL } },
             {  &hf_cdma2k_Dcch_capability_type_specific_Fields,
             { "Dcch cap type specific Fields","cdma2k.Dcch_cap_type_specific_Fields", FT_NONE, BASE_NONE, NULL, 0x0, NULL, HFILL } },
             {  &hf_cdma2k_Dcch_Supported,
@@ -5352,11 +5398,11 @@ void proto_register_cdma2k(void)
             {  &hf_cdma2k_For_Dcch_Len,
             { "Forward Dcch Len", "cdma2k.For_Dcch_Len", FT_UINT8, BASE_HEX_DEC, NULL, 0x0, NULL, HFILL } },
             {  &hf_cdma2k_For_Dcch_Rc_Map,
-            { "Forward Dcch Rc Map", "cdma2k.For_Dcch_Rc_Map", FT_UINT8, BASE_HEX_DEC , NULL, 0x0, NULL, HFILL } },
+            { "Forward Dcch Rc Map", "cdma2k.For_Dcch_Rc_Map", FT_UINT32, BASE_HEX_DEC , NULL, 0x0, NULL, HFILL } },
             {  &hf_cdma2k_Rev_Dcch_Len,
             { "Reverse Dcch Len", "cdma2k.Rev_Dcch_Len", FT_UINT8, BASE_HEX_DEC, NULL, 0x0, NULL, HFILL } },
             { &hf_cdma2k_Rev_Dcch_Rc_Map,
-            { "Reverse Dcch Rc Map", "cdma2k.Rev_Dcch_Rc_Map", FT_UINT8, BASE_HEX_DEC , NULL, 0x0, NULL, HFILL } },
+            { "Reverse Dcch Rc Map", "cdma2k.Rev_Dcch_Rc_Map", FT_UINT32, BASE_HEX_DEC , NULL, 0x0, NULL, HFILL } },
             {  &hf_cdma2k_Rev_Fch_Gating_Req,
             { "RevFch GatingReq","cdma2k.Rev_Fch_GatingReq", FT_BOOLEAN, BASE_NONE, NULL, 0x0, NULL, HFILL } },
             {  &hf_cdma2k_Orig_Reason,
@@ -5421,7 +5467,7 @@ void proto_register_cdma2k(void)
                 { "Rijndael Encry Alg", "cdma2k.Rea", FT_UINT8, BASE_HEX_DEC, NULL, 0x0, NULL, HFILL } },
 
         { &hf_cdma2k_Reserved,
-            { "Reserved", "cdma2k.Reserved", FT_UINT8, BASE_HEX_DEC, NULL, 0x0, NULL, HFILL } },
+            { "Reserved", "cdma2k.Reserved", FT_UINT16, BASE_HEX_DEC, NULL, 0x0, NULL, HFILL } },
 
         {  &hf_cdma2k_AlertWithInfoMsg,
             { "Alert With Info Msg", "cdma2k.AlertWithInfoMsg", FT_NONE, BASE_NONE, NULL, 0x0, NULL, HFILL } },
@@ -5464,7 +5510,7 @@ void proto_register_cdma2k(void)
 
     proto_cdma2k = proto_register_protocol ("CDMA2K", "CDMA2K", "cdma2k");
 
-    cdma2k_handle = register_dissector("cdma2k", dissect_cdma2k, proto_cdma2k);
+    /* cdma2k_handle = */ register_dissector("cdma2k", dissect_cdma2k, proto_cdma2k);
 
     proto_register_field_array(proto_cdma2k, hf, array_length(hf));
     proto_register_subtree_array(ett, array_length(ett));

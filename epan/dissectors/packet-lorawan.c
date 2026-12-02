@@ -464,9 +464,13 @@ root_keys_free_cb(void *r)
 	root_key_t *rec = (root_key_t*)r;
 
 	g_free(rec->deveui_string);
-	g_byte_array_free(rec->deveui, true);
+	if (rec->deveui) {
+		g_byte_array_free(rec->deveui, true);
+	}
 	g_free(rec->appkey_string);
-	g_byte_array_free(rec->appkey, true);
+	if (rec->appkey) {
+		g_byte_array_free(rec->appkey, true);
+	}
 }
 
 static bool
@@ -580,9 +584,13 @@ session_keys_free_cb(void *r)
 
 	g_free(rec->dev_addr_string);
 	g_free(rec->nwkskey_string);
-	g_byte_array_free(rec->nwkskey, true);
+	if (rec->nwkskey) {
+		g_byte_array_free(rec->nwkskey, true);
+	}
 	g_free(rec->appskey_string);
-	g_byte_array_free(rec->appskey, true);
+	if (rec->appskey) {
+		g_byte_array_free(rec->appskey, true);
+	}
 }
 
 UAT_CSTRING_CB_DEF(root_keys, deveui_string, root_key_t)
@@ -591,12 +599,26 @@ UAT_CSTRING_CB_DEF(session_keys, dev_addr_string, session_key_t)
 UAT_CSTRING_CB_DEF(session_keys, nwkskey_string, session_key_t)
 UAT_CSTRING_CB_DEF(session_keys, appskey_string, session_key_t)
 
+/* The UAT keeps records whose update callback failed, so the key
+ * arrays can be NULL or have the wrong length. */
+static bool
+root_key_ok(const root_key_t *k)
+{
+	return k->deveui && k->deveui->len == 8 && k->appkey && k->appkey->len == 16;
+}
+
+static bool
+session_key_ok(const session_key_t *k)
+{
+	return k->nwkskey && k->nwkskey->len == 16 && k->appskey && k->appskey->len == 16;
+}
+
 static session_key_t *
 get_session_key(uint32_t dev_addr)
 {
 	unsigned i;
 	for (i = 0; i < session_num_keys; i++) {
-		if (session_keys[i].dev_addr == dev_addr) {
+		if (session_key_ok(&session_keys[i]) && session_keys[i].dev_addr == dev_addr) {
 			return &session_keys[i];
 		}
 	}
@@ -608,7 +630,7 @@ get_root_key(const uint8_t *deveui)
 {
 	unsigned i;
 	for (i = 0; i < root_num_keys; i++) {
-		if (root_keys[i].deveui != NULL && memcmp(root_keys[i].deveui->data, deveui, 8) == 0) {
+		if (root_key_ok(&root_keys[i]) && memcmp(root_keys[i].deveui->data, deveui, 8) == 0) {
 			return &root_keys[i];
 		}
 	}
@@ -616,7 +638,7 @@ get_root_key(const uint8_t *deveui)
 }
 
 static uint32_t
-calculate_mic(const uint8_t *in, uint8_t length, const uint8_t *key)
+calculate_mic(const uint8_t *in, size_t length, const uint8_t *key)
 {
 	/*
 	 * cmac = aes128_cmac(key, in)
@@ -698,10 +720,22 @@ aes128_lorawan_encrypt(const uint8_t *key, const uint8_t *data_in, uint8_t *data
 
 /* length should be a multiple of 16, in should be padded to get to a multiple of 16 */
 static bool
-decrypt_lorawan_frame_payload(const uint8_t *in, int length, uint8_t *out, const uint8_t * key, uint8_t dir, uint32_t dev_addr, uint32_t fcnt)
+decrypt_lorawan_frame_payload(wmem_allocator_t *scope, tvbuff_t *tvb, unsigned offset, uint32_t frmpayload_length, uint8_t **out, const uint8_t * key, uint8_t dir, uint32_t dev_addr, uint32_t fcnt)
 {
+	DISSECTOR_ASSERT(scope != NULL && out != NULL);
+
+	uint32_t padded_length = LORAWAN_AES_PADDEDSIZE(frmpayload_length);
+	uint8_t *in = (uint8_t *)wmem_alloc0(scope, padded_length);
+	*out = (uint8_t *)wmem_alloc0(scope, padded_length);
+	if (in == NULL || *out == NULL) {
+		// Padding something close to UINT32_MAX yields 0
+		return false;
+	}
+	tvb_memcpy(tvb, in, offset, frmpayload_length);
+
 	gcry_cipher_hd_t cipher;
 	uint8_t iv[LORAWAN_AES_BLOCK_LENGTH] = {0x01, 0x00, 0x00, 0x00, 0x00, dir, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01};
+	/* XXX - This probably doesn't work on Big Endian. */
 	memcpy(iv + 6, &dev_addr, 4);
 	memcpy(iv + 10, &fcnt, 4);
 	if (gcry_cipher_open(&cipher, GCRY_CIPHER_AES128, GCRY_CIPHER_MODE_CTR, 0)) {
@@ -715,7 +749,7 @@ decrypt_lorawan_frame_payload(const uint8_t *in, int length, uint8_t *out, const
 		gcry_cipher_close(cipher);
 		return false;
 	}
-	if (gcry_cipher_encrypt(cipher, out, length, in, length)) {
+	if (gcry_cipher_encrypt(cipher, *out, padded_length, in, padded_length)) {
 		gcry_cipher_close(cipher);
 		return false;
 	}
@@ -1000,6 +1034,9 @@ dissect_lorawan_join_accept(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *t
 	uint8_t *mic_buffer = (uint8_t *)wmem_alloc0(pinfo->pool, length - 4 + 1);
 	uint32_t mic_check;
 	for (unsigned key_idx = 0; key_idx < root_num_keys; key_idx++) {
+		if (!root_key_ok(&root_keys[key_idx])) {
+			continue;
+		}
 		if (aes128_lorawan_encrypt(root_keys[key_idx].appkey->data, tvb_get_ptr(tvb, current_offset, length), decrypted_buffer, length)) {
 			mic_buffer[0] = tvb_get_uint8(tvb, current_offset - 1); // unencrypted MHDR
 			memcpy(&mic_buffer[1], decrypted_buffer, length - 4); // decrypted Join-Accept
@@ -1074,13 +1111,13 @@ dissect_lorawan_data(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree _U_
 	if (fopts_length > 0) {
 		proto_item_set_len(tf, 7 + fopts_length);
 		tvbuff_t *next_tvb = tvb_new_subset_length(tvb, current_offset, fopts_length);
-		current_offset += dissect_lorawan_mac_commands(next_tvb, pinfo, tree, uplink);
+		dissect_lorawan_mac_commands(next_tvb, pinfo, tree, uplink);
+		current_offset += fopts_length;
 	}
 
 	if (tvb_captured_length_remaining(tvb, current_offset) > 4) {
 		/* FPort present */
-		proto_tree_add_item(tree, hf_lorawan_frame_fport_type, tvb, current_offset, 1, ENC_NA);
-		fport = tvb_get_uint8(tvb, current_offset);
+		proto_tree_add_item_ret_uint8(tree, hf_lorawan_frame_fport_type, tvb, current_offset, 1, ENC_NA, &fport);
 		current_offset++;
 	}
 
@@ -1095,11 +1132,8 @@ dissect_lorawan_data(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree _U_
 
 	session_key_t *session_key = get_session_key(dev_address);
 	if (session_key && frmpayload_length > 0) {
-		uint8_t padded_length = LORAWAN_AES_PADDEDSIZE(frmpayload_length);
-		uint8_t *decrypted_buffer = (uint8_t *)wmem_alloc0(pinfo->pool, padded_length);
-		uint8_t *encrypted_buffer = (uint8_t *)wmem_alloc0(pinfo->pool, padded_length);
-		tvb_memcpy(tvb, encrypted_buffer, current_offset, frmpayload_length);
-		if (decrypt_lorawan_frame_payload(encrypted_buffer, padded_length, decrypted_buffer, (fport == 0) ? session_key->nwkskey->data : session_key->appskey->data, !uplink, dev_address, fcnt)) {
+		uint8_t *decrypted_buffer;
+		if (decrypt_lorawan_frame_payload(pinfo->pool, tvb, current_offset, frmpayload_length, &decrypted_buffer, (fport == 0) ? session_key->nwkskey->data : session_key->appskey->data, !uplink, dev_address, fcnt)) {
 			tvbuff_t *next_tvb = tvb_new_child_real_data(tvb, decrypted_buffer, frmpayload_length, frmpayload_length);
 			add_new_data_source(pinfo, next_tvb, "Decrypted payload");
 			proto_tree *frame_payload_decrypted_tree = proto_item_add_subtree(ti, ett_lorawan_frame_payload_decrypted);

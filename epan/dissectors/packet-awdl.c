@@ -1089,6 +1089,7 @@ awdl_tag_ht_capabilities(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, vo
   proto_item *ti, *cap_item;
   proto_tree *mcs_tree, *bit_tree, *cap_tree;
   uint8_t streams; /* 0-4 for HT and 0-8 for VHT*/
+  int mcs_len;
   int offset = 0;
   int tag_len = tvb_reported_length(tvb);
 
@@ -1128,30 +1129,36 @@ awdl_tag_ht_capabilities(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, vo
   /* Check how many streams are supported */
   for (streams = 0; streams < 4 /* max streams */ && tvb_get_uint8(tvb, offset + streams) != 0; streams++) {
   }
+  /* the first octet of the Rx MCS bitmask is there even when it is zero */
+  mcs_len = streams ? streams : 1;
 
-  ti = proto_tree_add_item(tree, hf_awdl_mcsset, tvb, offset, streams, ENC_NA);
+  ti = proto_tree_add_item(tree, hf_awdl_mcsset, tvb, offset, mcs_len, ENC_NA);
   mcs_tree = proto_item_add_subtree(ti, ett_awdl_ht_mcsset_tree);
 
   /* Rx MCS Bitmask */
-  ti = proto_tree_add_item(mcs_tree, hf_awdl_mcsset_rx_bitmask, tvb, offset, streams, ENC_NA);
+  ti = proto_tree_add_item(mcs_tree, hf_awdl_mcsset_rx_bitmask, tvb, offset, mcs_len, ENC_NA);
   bit_tree = proto_item_add_subtree(ti, ett_awdl_ht_mcsbit_tree);
 
-  proto_tree_add_item(bit_tree, hf_awdl_mcsset_rx_bitmask_0to7, tvb, offset, streams, ENC_LITTLE_ENDIAN);
+  proto_tree_add_item(bit_tree, hf_awdl_mcsset_rx_bitmask_0to7, tvb, offset, mcs_len, ENC_LITTLE_ENDIAN);
   offset += 1;
   if (offset < tag_len - 2) {
-    proto_tree_add_item(bit_tree, hf_awdl_mcsset_rx_bitmask_8to15, tvb, offset - 1, streams, ENC_LITTLE_ENDIAN);
+    proto_tree_add_item(bit_tree, hf_awdl_mcsset_rx_bitmask_8to15, tvb, offset - 1, mcs_len, ENC_LITTLE_ENDIAN);
     offset += 1;
   }
   if (offset < tag_len - 2) {
-    proto_tree_add_item(bit_tree, hf_awdl_mcsset_rx_bitmask_16to23, tvb, offset - 2, streams, ENC_LITTLE_ENDIAN);
+    proto_tree_add_item(bit_tree, hf_awdl_mcsset_rx_bitmask_16to23, tvb, offset - 2, mcs_len, ENC_LITTLE_ENDIAN);
     offset += 1;
   }
   if (offset < tag_len - 2) {
-    proto_tree_add_item(bit_tree, hf_awdl_mcsset_rx_bitmask_24to31, tvb, offset - 3, streams, ENC_LITTLE_ENDIAN);
+    proto_tree_add_item(bit_tree, hf_awdl_mcsset_rx_bitmask_24to31, tvb, offset - 3, mcs_len, ENC_LITTLE_ENDIAN);
     offset += 1;
   }
 
-  proto_item_append_text(ti, ": %s", val_to_str(pinfo->pool, streams - 1, mcsset_tx_max_spatial_streams_flags, "Reserved: %d" ) );
+  if (streams > 0) {
+    proto_item_append_text(ti, ": %s", val_to_str(pinfo->pool, streams - 1, mcsset_tx_max_spatial_streams_flags, "Reserved: %d" ) );
+  } else {
+    proto_item_append_text(ti, ": No spatial streams");
+  }
 
   // Some padding at the end
   proto_tree_add_item(tree, hf_awdl_ht_unknown, tvb, offset, 2, ENC_LITTLE_ENDIAN);
@@ -1191,7 +1198,7 @@ add_awdl_dns_name(proto_tree *tree, int hfindex_regular, int hfindex_compressed,
       offset += 2;
     } else {
       /* regular label */
-      int label_len;
+      unsigned label_len;
       proto_tree_add_item_ret_string_and_length(tree, hfindex_regular, tvb, offset, 1, ENC_ASCII, scope, (const uint8_t**)&component, &label_len);
       offset += label_len;
     }
@@ -1276,12 +1283,12 @@ awdl_tag_service_response(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, v
   case T_TXT:
     while (len > 0) {
       const unsigned char *txt;
-      int label_len;
+      unsigned label_len;
       proto_tree_add_item_ret_string_and_length(rr_tree, hf_awdl_dns_txt, tvb, offset, 1, ENC_ASCII,
                                                 pinfo->pool, &txt, &label_len);
       offset += label_len;
       proto_item_append_text(rr_item, ", %s", txt);
-      if (label_len > (int) len) {
+      if (label_len > len) {
         expert_add_info_format(pinfo, data_len, &ei_awdl_tag_length,
                                "DNS data length is too short");
         break;

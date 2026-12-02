@@ -18,7 +18,7 @@
 
 /* SFTP is defined in:
  *
- * draft-ietf-secsh-filexfer-02 - SSH File Transfer Protocol
+ * draft-ietf-secsh-filexfer-13 - SSH File Transfer Protocol (2007)
  *
  */
 
@@ -27,6 +27,7 @@
 
 #include <epan/packet.h>
 #include <epan/expert.h>
+#include <wsutil/str_util.h>
 
 void proto_register_sftp(void);
 
@@ -64,10 +65,21 @@ static int hf_ssh_sftp_data;
 static int hf_ssh_lang_tag_length;
 static int hf_ssh_lang_tag;
 
+static int hf_sftp_ext;
+static int hf_sftp_ext_name_length;
+static int hf_sftp_ext_name;
+static int hf_sftp_ext_value_length;
+static int hf_sftp_ext_value;
+static int hf_sftp_extreq_length;
+static int hf_sftp_extreq;
+
 static int ett_sftp;
 static int ett_sftp_attrs;
+static int ett_sftp_extension;
 
-static dissector_handle_t sftp_handle;
+static expert_field ei_sftp_trailing_data;
+
+//static dissector_handle_t sftp_handle;
 
 #define SSH_FXP_INIT                1
 #define SSH_FXP_VERSION             2
@@ -144,6 +156,18 @@ static int dissect_sftp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
 static int dissect_sftp_attrs(tvbuff_t *packet_tvb, packet_info *pinfo,
         int offset, proto_item *msg_type_tree);
 
+// This is a generic SSH string type dissection function, RFC 4251, Section 5.
+static uint32_t
+dissect_ssh_string(proto_tree *tree, int hf_str_len, int hf_str, tvbuff_t *tvb, uint32_t offset)
+{
+    uint32_t len;
+    proto_tree_add_item_ret_uint(tree, hf_str_len, tvb, offset, 4, ENC_BIG_ENDIAN, &len);
+    offset += 4;
+    proto_tree_add_item(tree, hf_str, tvb, offset, len, ENC_ASCII);
+    offset += len;
+    return offset;
+}
+
 static int dissect_sftp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
 {
         unsigned offset = 0;
@@ -173,10 +197,14 @@ static int dissect_sftp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
         proto_tree_add_item(sftp_tree, hf_ssh_sftp_len, tvb, offset, 4, ENC_BIG_ENDIAN);
         offset += 4;
         uint8_t typ;
-        typ = tvb_get_uint8(tvb, offset) ;
-        proto_tree_add_item(sftp_tree, hf_ssh_sftp_type, tvb, offset, 1, ENC_BIG_ENDIAN);
+        proto_tree_add_item_ret_uint8(sftp_tree, hf_ssh_sftp_type, tvb, offset, 1, ENC_BIG_ENDIAN, &typ);
         offset += 1;
         col_append_sep_str(pinfo->cinfo, COL_INFO, NULL, val_to_str(pinfo->pool, typ, ssh2_sftp_vals, "Unknown (%u)"));
+        uint32_t id = 0;
+        if (typ != SSH_FXP_INIT && typ != SSH_FXP_VERSION) {
+                proto_tree_add_item_ret_uint(sftp_tree, hf_ssh_sftp_id, tvb, offset, 4, ENC_BIG_ENDIAN, &id);
+                offset += 4;
+        }
         switch(typ){
         case SSH_FXP_INIT:{
                 int ver = tvb_get_ntohl(tvb, offset) ;
@@ -190,45 +218,44 @@ static int dissect_sftp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
                 wmem_strbuf_append_printf(title, " SSH_FXP_VERSION (%d) version %d", typ, ver);
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_version, tvb, offset, 4, ENC_BIG_ENDIAN);
                 offset += 4;
+                while (offset < plen) {
+                    uint32_t name_len = tvb_get_ntohl(tvb, offset);
+                    uint32_t value_len = tvb_get_ntohl(tvb, offset + 4 + name_len);
+                    uint32_t ext_len = 8 + name_len + value_len;
+                    uint8_t *ext_name = tvb_get_string_enc(pinfo->pool, tvb, offset + 4, name_len, ENC_ASCII);
+                    uint8_t *ext_value = tvb_get_string_enc(pinfo->pool, tvb, offset + 8 + name_len, value_len, ENC_ASCII);
+
+                    proto_item *ext_item = proto_tree_add_none_format(sftp_tree, hf_sftp_ext, tvb, offset, ext_len, "Extension: %s %s", ext_name, ext_value);
+                    proto_tree *ext_tree = proto_item_add_subtree(ext_item, ett_sftp_extension);
+                    offset = dissect_ssh_string(ext_tree, hf_sftp_ext_name_length, hf_sftp_ext_name, tvb, offset);
+                    offset = dissect_ssh_string(ext_tree, hf_sftp_ext_value_length, hf_sftp_ext_value, tvb, offset);
+                }
                 break;
                 }
         case SSH_FXP_OPEN:{
-                int id = tvb_get_ntohl(tvb, offset) ;
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_id, tvb, offset, 4, ENC_BIG_ENDIAN);
-                offset += 4;
-                slen = tvb_get_ntohl(tvb, offset) ;
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_path_len, tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(sftp_tree, hf_ssh_sftp_path_len, tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                 offset += 4;
                 uint8_t * path = tvb_get_string_enc(pinfo->pool, tvb, offset, slen, ENC_UTF_8);
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_path, tvb, offset, slen, ENC_UTF_8);
                 offset += slen;
-//                int pflags = tvb_get_ntohl(tvb, offset) ;
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_pflags, tvb, offset, 4, ENC_BIG_ENDIAN);
                 offset += 4;
                 slen = dissect_sftp_attrs(tvb, pinfo, offset, sftp_tree);
                 offset += slen;
-                wmem_strbuf_append_printf(title, " SSH_FXP_OPEN (%d) id=%d [%s]", typ, id, path);
+                wmem_strbuf_append_printf(title, " SSH_FXP_OPEN (%d) id=%u [%s]", typ, id, path);
                 break;
                 }
         case SSH_FXP_CLOSE:{
-                int id = tvb_get_ntohl(tvb, offset) ;
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_id, tvb, offset, 4, ENC_BIG_ENDIAN);
-                offset += 4;
-                slen = tvb_get_ntohl(tvb, offset) ;
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_handle_len, tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(sftp_tree, hf_ssh_sftp_handle_len, tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                 offset += 4;
                 char * handle = tvb_bytes_to_str(pinfo->pool, tvb, offset, slen);
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_handle, tvb, offset, slen, ENC_NA);
                 offset += slen;
-                wmem_strbuf_append_printf(title, " SSH_FXP_CLOSE (%d) id=%d {%s}", typ, id, handle);
+                wmem_strbuf_append_printf(title, " SSH_FXP_CLOSE (%d) id=%u {%s}", typ, id, handle);
                 break;
                 }
         case SSH_FXP_READ:{
-                int id = tvb_get_ntohl(tvb, offset) ;
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_id, tvb, offset, 4, ENC_BIG_ENDIAN);
-                offset += 4;
-                slen = tvb_get_ntohl(tvb, offset) ;
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_handle_len, tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(sftp_tree, hf_ssh_sftp_handle_len, tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                 offset += 4;
                 char * handle = tvb_bytes_to_str(pinfo->pool, tvb, offset, slen);
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_handle, tvb, offset, slen, ENC_NA);
@@ -237,208 +264,160 @@ static int dissect_sftp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
                 offset += 8;
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_length, tvb, offset, 4, ENC_BIG_ENDIAN);
                 offset += 4;
-                wmem_strbuf_append_printf(title, " SSH_FXP_READ (%d) id=%d {%s}", typ, id, handle);
+                wmem_strbuf_append_printf(title, " SSH_FXP_READ (%d) id=%u {%s}", typ, id, handle);
                 break;
                 }
         case SSH_FXP_WRITE:{
-                int id = tvb_get_ntohl(tvb, offset);
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_id, tvb, offset, 4, ENC_BIG_ENDIAN);
-                offset += 4;
-                slen = tvb_get_ntohl(tvb, offset) ;
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_handle_len, tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(sftp_tree, hf_ssh_sftp_handle_len, tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                 offset += 4;
                 char * handle = tvb_bytes_to_str(pinfo->pool, tvb, offset, slen);
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_handle, tvb, offset, slen, ENC_NA);
                 offset += slen;
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_offset, tvb, offset, 8, ENC_BIG_ENDIAN);
                 offset += 8;
-                int dlen = tvb_get_ntohl(tvb, offset);
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_data_len, tvb, offset, 4, ENC_BIG_ENDIAN);
+                unsigned int dlen;
+                proto_tree_add_item_ret_uint(sftp_tree, hf_ssh_sftp_data_len, tvb, offset, 4, ENC_BIG_ENDIAN, &dlen);
                 offset += 4;
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_data, tvb, offset, dlen, ENC_NA);
                 offset += dlen;
-                wmem_strbuf_append_printf(title, " SSH_FXP_WRITE (%d) id=%d {%s} len=%d", typ, id, handle, dlen);
+                wmem_strbuf_append_printf(title, " SSH_FXP_WRITE (%d) id=%u {%s} len=%u", typ, id, handle, dlen);
                 break;
                 }
         case SSH_FXP_LSTAT:{
-                int id = tvb_get_ntohl(tvb, offset);
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_id, tvb, offset, 4, ENC_BIG_ENDIAN);
-                offset += 4;
-                slen = tvb_get_ntohl(tvb, offset) ;
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_path_len, tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(sftp_tree, hf_ssh_sftp_path_len, tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                 offset += 4;
                 uint8_t * path = tvb_get_string_enc(pinfo->pool, tvb, offset, slen, ENC_UTF_8);
-                wmem_strbuf_append_printf(title, " SSH_FXP_LSTAT (%d) id=%d [%s]", typ, id, path);
+                wmem_strbuf_append_printf(title, " SSH_FXP_LSTAT (%d) id=%u [%s]", typ, id, path);
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_path, tvb, offset, slen, ENC_UTF_8);
                 offset += slen;
                 break;
                 }
         case SSH_FXP_FSTAT:{
-                int id = tvb_get_ntohl(tvb, offset);
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_id, tvb, offset, 4, ENC_BIG_ENDIAN);
-                offset += 4;
-                slen = tvb_get_ntohl(tvb, offset) ;
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_handle_len, tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(sftp_tree, hf_ssh_sftp_handle_len, tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                 offset += 4;
                 char * handle = tvb_bytes_to_str(pinfo->pool, tvb, offset, slen);
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_handle, tvb, offset, slen, ENC_NA);
                 offset += slen;
-                wmem_strbuf_append_printf(title, " SSH_FXP_FSTAT (%d) id=%d {%s}", typ, id, handle);
+                wmem_strbuf_append_printf(title, " SSH_FXP_FSTAT (%d) id=%u {%s}", typ, id, handle);
                 break;
                 }
         case SSH_FXP_SETSTAT:{
-                int id = tvb_get_ntohl(tvb, offset);
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_id, tvb, offset, 4, ENC_BIG_ENDIAN);
-                offset += 4;
-                slen = tvb_get_ntohl(tvb, offset) ;
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_path_len, tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(sftp_tree, hf_ssh_sftp_path_len, tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                 offset += 4;
                 uint8_t * path = tvb_get_string_enc(pinfo->pool, tvb, offset, slen, ENC_UTF_8);
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_path, tvb, offset, slen, ENC_UTF_8);
                 offset += slen;
                 slen = dissect_sftp_attrs(tvb, pinfo, offset, sftp_tree);
-                proto_item_set_len(sftp_tree, slen);
                 offset += slen;
-                wmem_strbuf_append_printf(title, " SSH_FXP_SETSTAT (%d) id=%d [%s]", typ, id, path);
+                wmem_strbuf_append_printf(title, " SSH_FXP_SETSTAT (%d) id=%u [%s]", typ, id, path);
                 break;
                 }
-//        case SSH_FXP_FSETSTAT):{
-//                break;
-//                }
+        case SSH_FXP_FSETSTAT:{
+                break;
+                }
         case SSH_FXP_OPENDIR:{
-                int id = tvb_get_ntohl(tvb, offset);
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_id, tvb, offset, 4, ENC_BIG_ENDIAN);
-                offset += 4;
-                slen = tvb_get_ntohl(tvb, offset) ;
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_path_len, tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(sftp_tree, hf_ssh_sftp_path_len, tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                 offset += 4;
                 uint8_t * path = tvb_get_string_enc(pinfo->pool, tvb, offset, slen, ENC_UTF_8);
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_path, tvb, offset, slen, ENC_UTF_8);
                 offset += slen;
-                wmem_strbuf_append_printf(title, " SSH_FXP_OPENDIR (%d) id=%d [%s]", typ, id, path);
+                wmem_strbuf_append_printf(title, " SSH_FXP_OPENDIR (%d) id=%u [%s]", typ, id, path);
                 break;
                 }
         case SSH_FXP_READDIR:{
-                int id = tvb_get_ntohl(tvb, offset);
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_id, tvb, offset, 4, ENC_BIG_ENDIAN);
-                offset += 4;
-                slen = tvb_get_ntohl(tvb, offset) ;
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_handle_len, tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(sftp_tree, hf_ssh_sftp_handle_len, tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                 offset += 4;
                 char * handle = tvb_bytes_to_str(pinfo->pool, tvb, offset, slen);
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_handle, tvb, offset, slen, ENC_NA);
                 offset += slen;
-                wmem_strbuf_append_printf(title, " SSH_FXP_READDIR (%d) id=%d {%s}", typ, id, handle);
+                wmem_strbuf_append_printf(title, " SSH_FXP_READDIR (%d) id=%u {%s}", typ, id, handle);
                 break;
                 }
         case SSH_FXP_REMOVE:{
-                int id = tvb_get_ntohl(tvb, offset);
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_id, tvb, offset, 4, ENC_BIG_ENDIAN);
-                offset += 4;
-                slen = tvb_get_ntohl(tvb, offset) ;
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_path_len, tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(sftp_tree, hf_ssh_sftp_path_len, tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                 offset += 4;
                 uint8_t * path = tvb_get_string_enc(pinfo->pool, tvb, offset, slen, ENC_UTF_8);
-                wmem_strbuf_append_printf(title, " SSH_FXP_REMOVE (%d) id=%d [%s]", typ, id, path);
+                wmem_strbuf_append_printf(title, " SSH_FXP_REMOVE (%d) id=%u [%s]", typ, id, path);
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_path, tvb, offset, slen, ENC_UTF_8);
                 offset += slen;
                 break;
                 }
-//        case SSH_FXP_MKDIR:{
-//                break;
-//                }
-//        case SSH_FXP_RMDIR:{
-//                break;
-//                }
+        case SSH_FXP_MKDIR:{
+                break;
+                }
+        case SSH_FXP_RMDIR:{
+                break;
+                }
         case SSH_FXP_REALPATH:{
-                int id = tvb_get_ntohl(tvb, offset);
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_id, tvb, offset, 4, ENC_BIG_ENDIAN);
-                offset += 4;
-                slen = tvb_get_ntohl(tvb, offset);
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_path_len, tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(sftp_tree, hf_ssh_sftp_path_len, tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                 offset += 4;
                 uint8_t * path = tvb_get_string_enc(pinfo->pool, tvb, offset, slen, ENC_UTF_8);
-                wmem_strbuf_append_printf(title, " SSH_FXP_REALPATH (%d) id=%d [%s]", typ, id, path);
+                wmem_strbuf_append_printf(title, " SSH_FXP_REALPATH (%d) id=%u [%s]", typ, id, path);
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_path, tvb, offset, slen, ENC_UTF_8);
                 offset += slen;
                 break;
                 }
         case SSH_FXP_STAT:{
-                int id = tvb_get_ntohl(tvb, offset);
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_id, tvb, offset, 4, ENC_BIG_ENDIAN);
-                offset += 4;
-                slen = tvb_get_ntohl(tvb, offset) ;
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_path_len, tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(sftp_tree, hf_ssh_sftp_path_len, tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                 offset += 4;
                 uint8_t * path = tvb_get_string_enc(pinfo->pool, tvb, offset, slen, ENC_UTF_8);
-                wmem_strbuf_append_printf(title, " SSH_FXP_STAT (%d) id=%d [%s]", typ, id, path);
+                wmem_strbuf_append_printf(title, " SSH_FXP_STAT (%d) id=%u [%s]", typ, id, path);
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_path, tvb, offset, slen, ENC_UTF_8);
                 offset += slen;
                 break;
                 }
         case SSH_FXP_RENAME:{
-                int id = tvb_get_ntohl(tvb, offset);
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_id, tvb, offset, 4, ENC_BIG_ENDIAN);
-                offset += 4;
-                slen = tvb_get_ntohl(tvb, offset) ;
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_path_len, tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(sftp_tree, hf_ssh_sftp_path_len, tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                 offset += 4;
                 uint8_t * oldpath = tvb_get_string_enc(pinfo->pool, tvb, offset, slen, ENC_UTF_8);
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_path, tvb, offset, slen, ENC_UTF_8);
                 offset += slen;
-                slen = tvb_get_ntohl(tvb, offset) ;
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_path_len, tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(sftp_tree, hf_ssh_sftp_path_len, tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                 offset += 4;
                 uint8_t * newpath = tvb_get_string_enc(pinfo->pool, tvb, offset, slen, ENC_UTF_8);
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_path, tvb, offset, slen, ENC_UTF_8);
                 offset += slen;
-                wmem_strbuf_append_printf(title, " SSH_FXP_STAT (%d) id=%d [%s] > [%s]", typ, id, oldpath, newpath);
+                wmem_strbuf_append_printf(title, " SSH_FXP_RENAME (%d) id=%u [%s] > [%s]", typ, id, oldpath, newpath);
                 break;
                 }
-//        case SSH_FXP_READLINK:{
-//                break;
-//                }
-//        case SSH_FXP_SYMLINK:{
-//                break;
-//                }
+        case SSH_FXP_READLINK:{
+                break;
+                }
+        case SSH_FXP_LINK:{
+                break;
+                }
+        case SSH_FXP_BLOCK:{
+                break;
+                }
+        case SSH_FXP_UNBLOCK:{
+                break;
+                }
         case SSH_FXP_STATUS:{
-                int id = tvb_get_ntohl(tvb, offset) ;
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_id, tvb, offset, 4, ENC_BIG_ENDIAN);
+                unsigned int code;
+                proto_tree_add_item_ret_uint(sftp_tree, hf_ssh_sftp_status, tvb, offset, 4, ENC_BIG_ENDIAN, &code);
                 offset += 4;
-                int code = tvb_get_ntohl(tvb, offset) ;
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_status, tvb, offset, 4, ENC_BIG_ENDIAN);
-                offset += 4;
-                slen = tvb_get_ntohl(tvb, offset) ;
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_error_message_len, tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(sftp_tree, hf_ssh_sftp_error_message_len, tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                 offset += 4;
                 uint8_t * err_msg = tvb_get_string_enc(pinfo->pool, tvb, offset, slen, ENC_UTF_8);
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_error_message, tvb, offset, slen, ENC_UTF_8);
                 offset += slen;
-                slen = tvb_get_ntohl(tvb, offset) ;
-                proto_tree_add_item(sftp_tree, hf_ssh_lang_tag_length, tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(sftp_tree, hf_ssh_lang_tag_length, tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                 offset += 4;
                 proto_tree_add_item(sftp_tree, hf_ssh_lang_tag, tvb, offset, slen, ENC_UTF_8);
                 offset += slen;
-                wmem_strbuf_append_printf(title, " SSH_FXP_STATUS (%d) id=%d code=%d [%s]", typ, id, code, err_msg);
+                wmem_strbuf_append_printf(title, " SSH_FXP_STATUS (%d) id=%u code=%u [%s]", typ, id, code, err_msg);
                 break;
                 }
         case SSH_FXP_HANDLE:{
-                int id = tvb_get_ntohl(tvb, offset);
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_id, tvb, offset, 4, ENC_BIG_ENDIAN);
-                offset += 4;
-                slen = tvb_get_ntohl(tvb, offset) ;
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_handle_len, tvb, offset, 4, ENC_BIG_ENDIAN);
+                proto_tree_add_item_ret_uint(sftp_tree, hf_ssh_sftp_handle_len, tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                 offset += 4;
                 char * handle = tvb_bytes_to_str(pinfo->pool, tvb, offset, slen);
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_handle, tvb, offset, slen, ENC_NA);
                 offset += slen;
-                wmem_strbuf_append_printf(title, " SSH_FXP_HANDLE (%d) id=%d {%s}", typ, id, handle);
+                wmem_strbuf_append_printf(title, " SSH_FXP_HANDLE (%d) id=%u {%s}", typ, id, handle);
                 break;
                 }
         case SSH_FXP_DATA:{
-                int id = tvb_get_ntohl(tvb, offset) ;
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_id, tvb, offset, 4, ENC_BIG_ENDIAN);
-                offset += 4;
                 int dlen = tvb_get_ntohl(tvb, offset) ;
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_data_len, tvb, offset, 4, ENC_BIG_ENDIAN);
                 offset += 4;
@@ -449,20 +428,16 @@ static int dissect_sftp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
                 }
         case SSH_FXP_NAME:{
                 wmem_strbuf_append_printf(title, " SSH_FXP_NAME (%d)", typ);
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_id, tvb, offset, 4, ENC_BIG_ENDIAN);
-                offset += 4;
                 unsigned count = tvb_get_ntohl(tvb, offset) ;
                 proto_tree_add_item(sftp_tree, hf_ssh_sftp_name_count, tvb, offset, 4, ENC_BIG_ENDIAN);
                 offset += 4;
                 unsigned cnt;
                 for(cnt=0;cnt<count;cnt++){
-                        slen = tvb_get_ntohl(tvb, offset) ;
-                        proto_tree_add_item(sftp_tree, hf_ssh_sftp_name_fn_len, tvb, offset, 4, ENC_BIG_ENDIAN);
+                        proto_tree_add_item_ret_uint(sftp_tree, hf_ssh_sftp_name_fn_len, tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                         offset += 4;
                         proto_tree_add_item(sftp_tree, hf_ssh_sftp_name_fn, tvb, offset, slen, ENC_UTF_8);
                         offset += slen;
-                        slen = tvb_get_ntohl(tvb, offset) ;
-                        proto_tree_add_item(sftp_tree, hf_ssh_sftp_name_ln_len, tvb, offset, 4, ENC_BIG_ENDIAN);
+                        proto_tree_add_item_ret_uint(sftp_tree, hf_ssh_sftp_name_ln_len, tvb, offset, 4, ENC_BIG_ENDIAN, &slen);
                         offset += 4;
                         proto_tree_add_item(sftp_tree, hf_ssh_sftp_name_ln, tvb, offset, slen, ENC_UTF_8);
                         offset += slen;
@@ -472,29 +447,39 @@ static int dissect_sftp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
                 break;
                 }
         case SSH_FXP_ATTRS:{
-                int id = tvb_get_ntohl(tvb, offset);
                 wmem_strbuf_append_printf(title, " SSH_FXP_ATTRS (%d) id=%d", typ, id);
-                proto_tree_add_item(sftp_tree, hf_ssh_sftp_id, tvb, offset, 4, ENC_BIG_ENDIAN);
-                offset += 4;
                 slen = dissect_sftp_attrs(tvb, pinfo, offset, sftp_tree);
-                proto_item_set_len(sftp_tree, slen);
                 offset += slen;
                 break;
                 }
-//        case SSH_FXP_EXTENDED:{
-//                break;
-//                }
-//        case SSH_FXP_EXTENDED_REPLY:{
-//                break;
-//                }
+        case SSH_FXP_EXTENDED:{
+                offset = dissect_ssh_string(sftp_tree, hf_sftp_extreq_length, hf_sftp_extreq, tvb, offset);
+                break;
+                }
+        case SSH_FXP_EXTENDED_REPLY:{
+                // limits@openssh.com is a known request with 4 uint64, but in
+                // order to implement that we need to be stateful... For now,
+                // rely on the expert info below to make it visible.
+                break;
+                }
         default:{
                 wmem_strbuf_append_printf(title, " unknown (%d)", typ);
-                offset += plen;
                 break;
                 }
         }
         proto_item_append_text(ti, ",%s", wmem_strbuf_get_str(title));
         proto_item_set_len(sftp_tree, plen+4);
+        if (offset >= 4 && offset - 4 < plen) {
+            // XXX if offset is smaller than 9 (length + type +
+            // request-id/version), then an overflow must have happened
+            // somewhere. Need expert info or DISSECTOR_ASSERT for that?
+            unsigned trailing = 4 + plen - offset;
+            proto_tree_add_expert_format(sftp_tree, pinfo, &ei_sftp_trailing_data,
+                                         tvb, offset, trailing,
+                                         "%u trailing byte%s unprocessed",
+                                         trailing, plurality(trailing, " was", "s were"));
+            offset = 4 + plen;
+        }
         return offset;
 }
 
@@ -509,14 +494,12 @@ static int dissect_sftp_attrs(tvbuff_t *packet_tvb, packet_info *pinfo,
         proto_tree_add_item(sftp_attrs_tree, hf_ssh_sftp_attrs_flags, packet_tvb, offset, 4, ENC_BIG_ENDIAN);
         offset += 4;
         if(flags & SSH_FILEXFER_ATTR_SIZE){
-                proto_tree_add_item(sftp_attrs_tree, hf_ssh_sftp_attrs_size, packet_tvb, offset, 8, ENC_BIG_ENDIAN);
-                offset += 8;
+            proto_tree_add_item(sftp_attrs_tree, hf_ssh_sftp_attrs_size, packet_tvb, offset, 8, ENC_BIG_ENDIAN);
+            offset += 8;
         }
         if(flags & SSH_FILEXFER_ATTR_UIDGID){
-                proto_tree_add_item(sftp_attrs_tree, hf_ssh_sftp_attrs_uid, packet_tvb, offset, 4, ENC_BIG_ENDIAN);
-                offset += 4;
-        }
-        if(flags & SSH_FILEXFER_ATTR_UIDGID){
+            proto_tree_add_item(sftp_attrs_tree, hf_ssh_sftp_attrs_uid, packet_tvb, offset, 4, ENC_BIG_ENDIAN);
+            offset += 4;
             proto_tree_add_item(sftp_attrs_tree, hf_ssh_sftp_attrs_gid, packet_tvb, offset, 4, ENC_BIG_ENDIAN);
             offset += 4;
         }
@@ -527,8 +510,6 @@ static int dissect_sftp_attrs(tvbuff_t *packet_tvb, packet_info *pinfo,
         if(flags & SSH_FILEXFER_ATTR_ACMODTIME){
             proto_tree_add_item(sftp_attrs_tree, hf_ssh_sftp_attrs_atime, packet_tvb, offset, 4, ENC_TIME_SECS|ENC_BIG_ENDIAN);
             offset += 4;
-        }
-        if(flags & SSH_FILEXFER_ATTR_ACMODTIME){
             proto_tree_add_item(sftp_attrs_tree, hf_ssh_sftp_attrs_mtime, packet_tvb, offset, 4, ENC_TIME_SECS|ENC_BIG_ENDIAN);
             offset += 4;
         }
@@ -702,16 +683,60 @@ proto_register_sftp(void)
             FT_STRING, BASE_NONE, NULL, 0x0,
             NULL, HFILL }},
 
+        { &hf_sftp_ext,
+          { "Extension", "sftp.ext",
+            FT_NONE, BASE_NONE, NULL, 0x0,
+            NULL, HFILL }},
+
+        { &hf_sftp_ext_name_length,
+          { "Extension name length", "sftp.ext_name_length",
+            FT_UINT32, BASE_DEC, NULL, 0x0,
+            NULL, HFILL }},
+
+        { &hf_sftp_ext_name,
+          { "Extension name", "sftp.ext_name",
+            FT_STRING, BASE_NONE, NULL, 0x0,
+            NULL, HFILL }},
+
+        { &hf_sftp_ext_value_length,
+          { "Extension value length", "sftp.ext_value_length",
+            FT_UINT32, BASE_DEC, NULL, 0x0,
+            NULL, HFILL }},
+
+        { &hf_sftp_ext_value,
+          { "Extension value", "sftp.ext_value",
+            FT_STRING, BASE_NONE, NULL, 0x0,
+            NULL, HFILL }},
+
+        { &hf_sftp_extreq_length,
+          { "Extended Request length", "sftp.extreq_length",
+            FT_UINT32, BASE_DEC, NULL, 0x0,
+            NULL, HFILL }},
+
+        { &hf_sftp_extreq,
+          { "Extended Request", "sftp.extreq",
+            FT_STRING, BASE_NONE, NULL, 0x0,
+            NULL, HFILL }},
+
     };
 
     static int *ett[] = {
         &ett_sftp,
         &ett_sftp_attrs,
+        &ett_sftp_extension,
     };
+
+    static ei_register_info ei[] = {
+        { &ei_sftp_trailing_data,  { "sftp.trailing_data", PI_UNDECODED, PI_WARN, "Trailing data, partially decoded", EXPFILL }},
+    };
+
+    expert_module_t *expert_sftp;
 
     proto_sftp = proto_register_protocol("SSH File Transfer Protocol", "SFTP", "sftp");
     proto_register_field_array(proto_sftp, hf, array_length(hf));
     proto_register_subtree_array(ett, array_length(ett));
+    expert_sftp = expert_register_protocol(proto_sftp);
+    expert_register_field_array(expert_sftp, ei, array_length(ei));
 
-    sftp_handle = register_dissector("sftp", dissect_sftp, proto_sftp);
+    /* sftp_handle = */ register_dissector("sftp", dissect_sftp, proto_sftp);
 }

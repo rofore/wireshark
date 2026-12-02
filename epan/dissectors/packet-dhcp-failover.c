@@ -577,6 +577,10 @@ dissect_dhcpfo_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* da
 		switch (opcode) {
 
 		case DHCP_FO_PD_BINDING_STATUS:
+			if (option_length != 1) {
+				expert_add_info_format(pinfo, oi, &ei_dhcpfo_bad_length, "binding status is not 1 byte long");
+				break;
+			}
 			binding_status = tvb_get_uint8(tvb, offset);
 			proto_item_append_text(oi, ", %s (%d)",
 			    val_to_str_const(binding_status,
@@ -995,6 +999,10 @@ dissect_dhcpfo_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* da
 			if (microsoft_style) {
 				/* Microsoft: Scope ID List */
 				uint16_t local_offset = 0;
+				if (option_length % 4 != 0) {
+					expert_add_info_format(pinfo, oi, &ei_dhcpfo_bad_length, "scope ID list is not a multiple of 4 bytes long");
+					break;
+				}
 				while (local_offset < option_length) {
 					proto_tree_add_item(option_tree,
 						hf_dhcpfo_ms_scope_id, tvb, offset+local_offset, 4, ENC_LITTLE_ENDIAN);
@@ -1015,9 +1023,8 @@ dissect_dhcpfo_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* da
 			proto_tree_add_item_ret_string(option_tree,
 			    hf_dhcpfo_ms_client_name, tvb, offset,
 			    option_length, ENC_UTF_16|ENC_LITTLE_ENDIAN, pinfo->pool, &client_hostname_str);
-			/* With UTF-16 the string length is half the data length, minus the zero-termination */
 			proto_item_append_text(oi,", \"%s\"",
-			    format_text(pinfo->pool, (char*)client_hostname_str, option_length/2-1));
+			    format_text_string(pinfo->pool, (char*)client_hostname_str));
 			break;
 
 		case DHCP_FO_PD_OPTION_32:
@@ -1025,9 +1032,8 @@ dissect_dhcpfo_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* da
 			proto_tree_add_item_ret_string(option_tree,
 			    hf_dhcpfo_ms_client_description, tvb, offset,
 			    option_length, ENC_UTF_16|ENC_LITTLE_ENDIAN, pinfo->pool, &ms_client_description_str);
-			/* With UTF-16 the string length is half the data length, minus the zero-termination */
 			proto_item_append_text(oi,", \"%s\"",
-			    format_text(pinfo->pool, (char*)ms_client_description_str, option_length/2-1));
+			    format_text_string(pinfo->pool, (char*)ms_client_description_str));
 			break;
 
 		case DHCP_FO_PD_OPTION_33:
@@ -1059,9 +1065,8 @@ dissect_dhcpfo_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* da
 			proto_tree_add_item_ret_string(option_tree,
 			    hf_dhcpfo_ms_server_name, tvb, offset,
 			    option_length, ENC_UTF_16|ENC_LITTLE_ENDIAN, pinfo->pool, &ms_server_name_str);
-			/* With UTF-16 the string length is half the data length, minus the zero-termination */
 			proto_item_append_text(oi,", \"%s\"",
-			    format_text(pinfo->pool, (char*)ms_server_name_str, option_length/2-1));
+			    format_text_string(pinfo->pool, (char*)ms_server_name_str));
 			break;
 
 		case DHCP_FO_PD_OPTION_36:
@@ -1127,9 +1132,8 @@ dissect_dhcpfo_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* da
 			proto_tree_add_item_ret_string(option_tree,
 			    hf_dhcpfo_ms_client_matched_policy, tvb, offset,
 			    option_length, ENC_UTF_16|ENC_LITTLE_ENDIAN, pinfo->pool, &ms_client_matched_policy_str);
-			/* With UTF-16 the string length is half the data length, minus the zero-termination */
 			proto_item_append_text(oi,", \"%s\"",
-			    format_text(pinfo->pool, (char*)ms_client_matched_policy_str, option_length/2-1));
+			    format_text_string(pinfo->pool, (char*)ms_client_matched_policy_str));
 			break;
 
 		case DHCP_FO_PD_OPTION_41:

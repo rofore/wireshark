@@ -20,8 +20,10 @@
 #include <QMenu>
 #include <QHeaderView>
 #include <QInputDialog>
+#include <QToolButton>
 
-#include <ui/qt/widgets/stock_icon_tool_button.h>
+#include <ui/qt/utils/zoom_scaling.h>
+#include <ui/qt/utils/themes/themed_icon.h>
 #include <ui/qt/utils/theme_manager.h>
 
 #include <extcap.h>
@@ -148,6 +150,7 @@ QWidget * ExtArgMultiSelect::createEditor(QWidget * parent)
 
     /* Shows at minimum 6 entries at most desktops */
     treeView->setMinimumHeight(100);
+    ZoomScaling::scaleSizeLimits(treeView);
     treeView->setHeaderHidden(true);
     treeView->setSelectionMode(QAbstractItemView::ExtendedSelection);
     treeView->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -276,6 +279,7 @@ ExtArgTableAddDialog::ExtArgTableAddDialog(QWidget* parent, QWidget* selector) :
 {
     setWindowTitle("Add element");
     setMinimumWidth(400);
+    ZoomScaling::scaleSizeLimits(this);
 
     QVBoxLayout* layout = new QVBoxLayout(this);
     QPushButton* okButton = new QPushButton("OK", this);
@@ -310,6 +314,7 @@ QWidget* ExtArgTable::createEditor(QWidget* parent)
     // Instantiate empty table
     tableView = new QTableView(pane);
     tableView->setMinimumHeight(200);
+    ZoomScaling::scaleSizeLimits(tableView);
     tableView->setSelectionMode(QAbstractItemView::ExtendedSelection);
     tableView->setEditTriggers(QAbstractItemView::NoEditTriggers);
     tableView->verticalHeader()->hide();
@@ -396,11 +401,13 @@ void ExtArgTable::addChecked(QStringList checked, QStringList options)
             tableViewModel->appendRow({ item, btnItem });
 
             // Add button
-            StockIconToolButton* settingsButton = new StockIconToolButton(tableView, "x-capture-options");
+            QToolButton* settingsButton = new QToolButton(tableView);
+            settingsButton->setIcon(ThemedIcon("capture-options"));
             settingsButton->setFixedWidth(30);
+            ZoomScaling::scaleSizeLimits(settingsButton);
             tableView->setIndexWidget(tableViewModel->indexFromItem(btnItem), settingsButton);
 
-            connect(settingsButton, &StockIconToolButton::clicked, this, [=]() {
+            connect(settingsButton, &QToolButton::clicked, this, [=]() {
                 QString optionValue = checked[i];
                 this->showExtcapOptionsDialogForOptionValue(item, optionValue);
             });
@@ -487,8 +494,8 @@ void ExtArgTable::showExtcapOptionsDialogForOptionValue(QStandardItem* item, QSt
     if (extcap_options_dialog) {
         extcap_options_dialog->setModal(true);
         extcap_options_dialog->setAttribute(Qt::WA_DeleteOnClose);
-        connect(extcap_options_dialog, &ExtcapOptionsDialog::finished, this, [=]() {
-            this->extcap_options_finished(item);
+        connect(extcap_options_dialog, &ExtcapOptionsDialog::accepted, this, [=]() {
+            this->extcap_suboptions_accepted(item);
         });
         extcap_options_dialog->show();
     }
@@ -518,23 +525,8 @@ extcap_format_external_arguments(GHashTable* extcap_args)
     return command_line;
 }
 
-void ExtArgTable::extcap_options_finished(QStandardItem* item)
+void ExtArgTable::extcap_suboptions_accepted(QStandardItem* item)
 {
-    interface_t* device;
-    bool dev_found = false;
-    for (unsigned if_idx = 0; if_idx < global_capture_opts.all_ifaces->len; if_idx++)
-    {
-        device = &g_array_index(global_capture_opts.all_ifaces, interface_t, if_idx);
-        if (g_strcmp0(_argument->device_name, device->name) == 0 && device->if_info.type == IF_EXTCAP)
-        {
-            dev_found = true;
-            break;
-        }
-    }
-
-    if (dev_found && device->external_cap_args_settings != NULL)
-    {
-        QString arguments = extcap_format_external_arguments(device->external_cap_args_settings);
-        item->setData(arguments, Qt::UserRole + 1);
-    }
+    QString arguments = extcap_format_external_arguments(extcap_options_dialog->getExtcapArgumentSettings());
+    item->setData(arguments, Qt::UserRole + 1);
 }

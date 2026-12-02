@@ -34,6 +34,7 @@
 #include <wsutil/utf8_entities.h>
 
 #include <ui/qt/utils/qt_ui_utils.h>
+#include <ui/qt/utils/themes/themed_icon.h>
 
 #include "main_application.h"
 #include <ui/qt/main_window.h>
@@ -170,15 +171,16 @@ ManageInterfacesDialog::ManageInterfacesDialog(QWidget *parent) :
     ui(new Ui::ManageInterfacesDialog)
 {
     ui->setupUi(this);
+    commit_editor_on_click(ui->buttonBox);
     loadGeometry();
     setAttribute(Qt::WA_DeleteOnClose, true);
 
-    ui->addPipe->setStockIcon("list-add");
-    ui->delPipe->setStockIcon("list-remove");
-    ui->addRemote->setStockIcon("list-add");
-    ui->delRemote->setStockIcon("list-remove");
+    ui->addPipe->setIcon(ThemedIcon("list-add"));
+    ui->delPipe->setIcon(ThemedIcon("list-remove"));
+    ui->addRemote->setIcon(ThemedIcon("list-add"));
+    ui->delRemote->setIcon(ThemedIcon("list-remove"));
 
-#ifdef Q_OS_MAC
+#ifdef Q_OS_MACOS
     ui->addPipe->setAttribute(Qt::WA_MacSmallSize, true);
     ui->delPipe->setAttribute(Qt::WA_MacSmallSize, true);
     ui->addRemote->setAttribute(Qt::WA_MacSmallSize, true);
@@ -240,7 +242,6 @@ ManageInterfacesDialog::ManageInterfacesDialog(QWidget *parent) :
 #endif
 
     connect(ui->tabWidget, SIGNAL(currentChanged(int)), this, SLOT(updateWidgets()));
-    connect(this, SIGNAL(ifsChanged()), parent, SIGNAL(ifsChanged()));
 
 #ifdef HAVE_PCAP_REMOTE
     connect(this, SIGNAL(remoteAdded(GList*, remote_options*)), this, SLOT(addRemoteInterfaces(GList*, remote_options*)));
@@ -266,7 +267,6 @@ ManageInterfacesDialog::~ManageInterfacesDialog()
         MainWindow *mainWindow = mainApp->mainWindow();
         if (mainWindow && mainWindow->interfaceListManager())
             mainWindow->interfaceListManager()->requestRefresh();
-        emit ifsChanged();
     }
 
     delete ui;

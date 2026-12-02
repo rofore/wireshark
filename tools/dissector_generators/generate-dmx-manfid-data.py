@@ -10,11 +10,11 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-import urllib.request
-import re
 import datetime
+import re
 import sys
 from pathlib import Path
+from update_common import fetch_url
 
 BASE_URL = "https://tsp.esta.org/tsp/working_groups/CP/mfctrIDs.php"
 SOURCE_FILE = "epan/dissectors/data-dmx-manfid.c"
@@ -90,11 +90,11 @@ extern value_string_ext dmx_esta_manfid_vals_ext;
 """
 
 def main():
-    req_headers = { 'User-Agent': 'Wireshark make-dmx-manfid' }
-    urllib.request
-    req = urllib.request.Request(BASE_URL, headers=req_headers)
-    resp = urllib.request.urlopen(req)
-    dat = resp.read().decode('UTF-8', 'replace')
+    response = fetch_url(BASE_URL, 'Wireshark make-dmx-manfid')
+    if response is None:
+        sys.exit(f'Error opening {BASE_URL}')
+    with response:
+        dat = response.read().decode('UTF-8', 'replace')
     # print(dat)
 
     for r in REPLACEMENTS:
@@ -121,7 +121,7 @@ def main():
         manf_name = row[2].rstrip(" ").lstrip(" ")
 
         if prev_hex == hex_code:
-            if hex_code not in SPECIALS.keys():
+            if hex_code not in SPECIALS:
                 print(f"WARNING: Duplicate ManfID 0x{hex_code} doesn't have a merged form")
             continue
         manf_name = SPECIALS.get(hex_code, manf_name)

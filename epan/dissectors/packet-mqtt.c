@@ -35,6 +35,7 @@
 #include "config.h"
 #include <epan/expert.h>
 #include <epan/packet.h>
+#include <epan/proto_data.h>
 #include <epan/tfs.h>
 #include <wsutil/array.h>
 #include <epan/uat.h>
@@ -510,6 +511,11 @@ static dissector_handle_t mqtt_handle;
 static heur_dissector_list_t mqtt_topic_subdissector;
 
 /* Initialize the protocol and registered fields */
+typedef struct {
+  uint8_t version;
+  char *topic;
+} mqtt_pdu_data_t;
+
 static int proto_mqtt;
 
 /* Message */
@@ -811,7 +817,13 @@ static unsigned dissect_mqtt_properties(tvbuff_t *tvb, packet_info *pinfo, proto
 
   const unsigned mqtt_prop_offset = tvb_get_varint(tvb, offset, FT_VARINT_MAX_LEN, &vbi, ENC_VARINT_PROTOBUF);
   /* Property Length field can be stored in uint32 */
-  const unsigned mqtt_prop_len = (int)vbi;
+  unsigned mqtt_prop_len = (unsigned)vbi;
+  const unsigned remaining = tvb_reported_length_remaining(tvb, offset + mqtt_prop_offset);
+  if (vbi > remaining)
+  {
+    mqtt_prop_len = remaining;
+    expert_add_info(pinfo, mqtt_tree, &ei_illegal_length);
+  }
 
   /* Add the MQTT branch to the main tree */
   /* hf_property is usually hf_mqtt_property, but can also be
@@ -869,7 +881,7 @@ static unsigned dissect_mqtt_properties(tvbuff_t *tvb, packet_info *pinfo, proto
 
       case PROP_SUBSCRIPTION_IDENTIFIER:
       {
-        int vbi_len;
+        unsigned vbi_len;
         proto_tree_add_item_ret_length(mqtt_prop_tree, hf_mqtt_prop_num, tvb, offset, -1, ENC_LITTLE_ENDIAN|ENC_VARINT_PROTOBUF, &vbi_len);
         offset += vbi_len;
         break;
@@ -877,7 +889,7 @@ static unsigned dissect_mqtt_properties(tvbuff_t *tvb, packet_info *pinfo, proto
 
       case PROP_CONTENT_TYPE:
       {
-        int length;
+        unsigned length;
         proto_tree_add_item_ret_string_and_length(mqtt_prop_tree, hf_mqtt_prop_content_type, tvb, offset, 2, ENC_UTF_8, pinfo->pool, (const uint8_t**)&mqtt_properties->content_type, &length);
         offset += length;
         break;
@@ -920,13 +932,16 @@ static int dissect_mqtt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
   proto_tree *mqtt_tree;
   uint64_t    mqtt_con_flags;
   uint64_t    msg_len      = 0;
-  int         mqtt_msg_len = 0;
+  uint64_t    mqtt_msg_len = 0;
   uint32_t    mqtt_str_len;
   uint16_t    mqtt_len_offset;
   int         mqtt_payload_len;
   uint32_t    mqtt_msgid;
   conversation_t *conv;
   mqtt_conv_t *mqtt;
+  mqtt_conv_t saved_mqtt;
+  mqtt_pdu_data_t *pdu_data;
+  unsigned pdu_idx = GPOINTER_TO_UINT(p_get_proto_data(pinfo->pool, pinfo, proto_mqtt, 0));
   mqtt_properties_t mqtt_properties = { 0 };
   mqtt_properties_t mqtt_will_properties = { 0 };
   unsigned    offset = 0;
@@ -981,6 +996,9 @@ static int dissect_mqtt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
   };
 
   /* Extract the message ID */
+  /* A TCP frame may contain several PDUs, including reassembled PDUs. */
+  p_set_proto_data(pinfo->pool, pinfo, proto_mqtt, 0, GUINT_TO_POINTER(pdu_idx + 1));
+
   mqtt_fixed_hdr = tvb_get_uint8(tvb, offset);
   mqtt_msg_type = mqtt_fixed_hdr >> 4;
 
@@ -1003,11 +1021,26 @@ static int dissect_mqtt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
 
   mqtt_len_offset = tvb_get_varint(tvb, (offset + MQTT_HDR_SIZE_BEFORE_LEN), FT_VARINT_MAX_LEN, &msg_len, ENC_VARINT_PROTOBUF);
 
-  /* Explicit downcast, typically maximum length of message could be 4 bytes */
-  mqtt_msg_len = (int) msg_len;
+  mqtt_msg_len = msg_len;
 
   /* Add the type to the MQTT tree item */
   proto_item_append_text(mqtt_tree, ", %s", val_to_str_ext(pinfo->pool, mqtt_msg_type, &mqtt_msgtype_vals_ext, "Unknown (0x%02x)"));
+
+  /* Save each PDU's initial state, including an unresolved topic alias. */
+  if (!PINFO_FD_VISITED(pinfo))
+  {
+    pdu_data = wmem_new0(wmem_file_scope(), mqtt_pdu_data_t);
+    pdu_data->version = mqtt->runtime_proto_version;
+    p_add_proto_data(wmem_file_scope(), pinfo, proto_mqtt, pdu_idx, pdu_data);
+  }
+  else
+  {
+    pdu_data = (mqtt_pdu_data_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_mqtt, pdu_idx);
+    saved_mqtt = *mqtt;
+    mqtt = &saved_mqtt;
+    if (pdu_data != NULL)
+      mqtt->runtime_proto_version = pdu_data->version;
+  }
 
   if ((mqtt_msg_type != MQTT_CONNECT) && (mqtt->runtime_proto_version == 0))
   {
@@ -1178,14 +1211,28 @@ static int dissect_mqtt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
 
         if (mqtt_properties.topic_alias != 0)
         {
-          if (!pinfo->fd->visited && mqtt_str_len > 0)
+          char *topic = NULL;
+          if (!PINFO_FD_VISITED(pinfo))
           {
-            char *topic = wmem_strdup(wmem_file_scope(), topic_str);
-            wmem_map_insert(mqtt->topic_alias_map, GUINT_TO_POINTER(mqtt_properties.topic_alias), topic);
+            if (mqtt_str_len > 0)
+            {
+              topic = wmem_strdup(wmem_file_scope(), topic_str);
+              wmem_map_insert(mqtt->topic_alias_map, GUINT_TO_POINTER(mqtt_properties.topic_alias), topic);
+            }
+            else
+            {
+              topic = (char *)wmem_map_lookup(mqtt->topic_alias_map, GUINT_TO_POINTER(mqtt_properties.topic_alias));
+            }
+            if (pdu_data != NULL)
+              pdu_data->topic = topic;
           }
-          else
+          else if (pdu_data != NULL)
           {
-            char *topic = (char *)wmem_map_lookup(mqtt->topic_alias_map, GUINT_TO_POINTER(mqtt_properties.topic_alias));
+            topic = pdu_data->topic;
+          }
+
+          if (mqtt_str_len == 0)
+          {
             if (topic != NULL)
             {
               topic_str = topic;
@@ -1265,7 +1312,7 @@ static int dissect_mqtt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
         if (mqtt_str_len > 0)
         {
           proto_tree_add_item_ret_string(mqtt_tree, hf_mqtt_topic, tvb, offset, mqtt_str_len, ENC_UTF_8|ENC_NA,
-                                         wmem_epan_scope(), (const uint8_t**)&topic_str);
+                                         pinfo->pool, (const uint8_t**)&topic_str);
           offset += mqtt_str_len;
         }
         else

@@ -22,7 +22,11 @@
  * RFC 2869 - RADIUS Extensions
  * RFC 3162 - RADIUS and IPv6
  * RFC 3576 - Dynamic Authorization Extensions to RADIUS
+ * RFC 6613 - RADIUS over TCP
+ * RFC 6614 - RADIUS over TLS
  * RFC 6929 - Remote Authentication Dial-In User Service (RADIUS) Protocol Extensions
+ * RFC 7360 - RADIUS over DTLS
+ * draft-ietf-radext-radiusdtls-bis - (Datagram) Transport Layer Security (D)TLS Encryption for RADIUS
  *
  * See also
  *
@@ -61,7 +65,10 @@
 
 
 #include "packet-radius.h"
+#include "packet-dtls.h"
 #include "packet-e212.h"
+#include "packet-tcp.h"
+#include "packet-tls.h"
 
 void proto_register_radius(void);
 void proto_reg_handoff_radius(void);
@@ -100,12 +107,17 @@ typedef struct _radius_info_t
  * Default RADIUS ports:
  * 1645 (Authentication, pre RFC 2865)
  * 1646 (Accounting, pre RFC 2866)
- * 1812 (Authentication, RFC 2865)
- * 1813 (Accounting, RFC 2866)
+ * 1812 (Authentication, RFC 2865 and RFC 6613)
+ * 1813 (Accounting, RFC 2866 and RFC 6613)
  * 1700 (Dynamic Authorization Extensions, pre RFC 3576)
+ * 2083 (RADIUS over TLS in RFC 6614 and over DTLS in RFC 7360)
  * 3799 (Dynamic Authorization Extensions, RFC 3576)
 */
-#define DEFAULT_RADIUS_PORT_RANGE "1645,1646,1700,1812,1813,3799"
+#define DEFAULT_RADIUS_PORT_RANGE_UDP "1645,1646,1700,1812,1813,3799"
+#define DEFAULT_RADIUS_PORT_RANGE_TCP "1812,1813"
+#define DEFAULT_RADIUS_PORT_RANGE_TLS 2083
+
+static bool radius_desegment  = true;
 
 static radius_dictionary_t *dict;
 
@@ -181,7 +193,6 @@ static int hf_radius_egress_vlan_name;
 
 
 static int ett_radius;
-static int ett_radius_avp;
 
 static int ett_radius_authenticator;
 static int ett_radius_ascend;
@@ -190,6 +201,7 @@ static int ett_eap;
 static int ett_chap;
 
 static expert_field ei_radius_invalid_length;
+static expert_field ei_radius_shared_secret;
 
 /*
  * Define the tap for radius
@@ -201,10 +213,14 @@ static radius_vendor_info_t no_vendor = {"Unknown Vendor", 0, NULL, -1, 1, 1, fa
 static radius_attr_info_t no_dictionary_entry = {"Unknown-Attribute", { { 0, 0 } }, false, false, false, radius_octets, NULL, NULL, -1, -1, -1, -1, -1, -1, NULL };
 
 static dissector_handle_t eap_handle;
-static dissector_handle_t radius_handle;
+static dissector_handle_t radius_handle, radius_handle_pdu;
 
+static int proto_tls;
+static int proto_dtls;
 
-static const char *shared_secret = "";
+static const char *shared_secret0 = NULL;
+static const char *shared_secret_radsec = "radsec";
+static const char *shared_secret_radsec_dtls = "radius/dtls";
 static bool validate_authenticator;
 static bool show_length;
 static bool disable_extended_attributes;
@@ -896,6 +912,21 @@ dissect_rfc4675_egress_vlan_name(proto_tree *tree, tvbuff_t *tvb, packet_info *p
 				   val_to_str_const(tag, egress_vlan_tag_vals, "Unknown"), name);
 }
 
+static const char *
+get_shared_secret(packet_info *pinfo) {
+	const int prev_proto = GPOINTER_TO_INT(wmem_list_frame_data(wmem_list_frame_prev(wmem_list_tail(pinfo->layers))));
+	const char *secret = shared_secret0;
+	bool is_secure = prev_proto == proto_tls || prev_proto == proto_dtls;
+	bool is_dtls = prev_proto == proto_dtls;
+
+	/* we allow the user to override the default shared secret for RADSEC */
+	if (is_secure && *secret == '\0') {
+		secret = is_dtls ? shared_secret_radsec_dtls : shared_secret_radsec;
+	}
+
+	return secret;
+}
+
 static void
 radius_decrypt_avp(uint8_t *dest, packet_info *pinfo, tvbuff_t *tvb, int offset, int length, uint8_t *request_authenticator, uint8_t *salt, int salt_len, int type)
 {
@@ -904,6 +935,7 @@ radius_decrypt_avp(uint8_t *dest, packet_info *pinfo, tvbuff_t *tvb, int offset,
 	int i, j;
 	int padded_length;
 	uint8_t *pd;
+	const char *shared_secret = get_shared_secret(pinfo);
 
 	if (gcry_md_open(&md5_handle, GCRY_MD_MD5, 0)) {
 		return;
@@ -1194,6 +1226,7 @@ radius_tlv(radius_attr_info_t *a, proto_tree *tree, packet_info *pinfo _U_, tvbu
 	while (len > 0) {
 		radius_attr_info_t *dictionary_entry = NULL;
 		uint32_t tlv_type;
+		radius_attr_type_t tlv_code;
 		uint32_t tlv_length;
 
 		proto_item *tlv_item;
@@ -1222,8 +1255,12 @@ radius_tlv(radius_attr_info_t *a, proto_tree *tree, packet_info *pinfo _U_, tvbu
 
 		len -= tlv_length;
 
-		if (a->tlvs_by_id)
-			dictionary_entry = (radius_attr_info_t *)g_hash_table_lookup(a->tlvs_by_id, GUINT_TO_POINTER(tlv_type));
+		if (a->tlvs_by_id) {
+			/* The TLVs are keyed by the code as add_tlv() in radius_dict.l builds it */
+			memset(&tlv_code, 0, sizeof(tlv_code));
+			tlv_code.u8_code[0] = tlv_type;
+			dictionary_entry = (radius_attr_info_t *)g_hash_table_lookup(a->tlvs_by_id, GUINT_TO_POINTER(tlv_code.value));
+		}
 
 		if (!dictionary_entry) {
 			dictionary_entry = &no_dictionary_entry;
@@ -1291,7 +1328,7 @@ add_avp_to_tree(proto_tree *avp_tree, proto_item *avp_item, packet_info *pinfo, 
 		}
 	}
 
-	proto_item_append_text(avp_item, " val=");
+	proto_item_append_text(avp_item, ": ");
 
 	if (dictionary_entry->dissector) {
 		add_avp_to_tree_with_dissector(avp_tree, avp_item, pinfo, tvb, dictionary_entry->dissector, avp_length, offset);
@@ -1299,12 +1336,13 @@ add_avp_to_tree(proto_tree *avp_tree, proto_item *avp_item, packet_info *pinfo, 
 	}
 
 	if (dictionary_entry->encrypt > 0) {
-		if (*shared_secret =='\0' || avp_length == 0 || !radius_call) {
+		if (!get_shared_secret(pinfo) || avp_length == 0 || !radius_call) {
 			proto_item_append_text(avp_item, "Encrypted");
 			proto_tree_add_item(avp_tree, dictionary_entry->hf_enc, tvb, offset, avp_length, ENC_NA);
 		} else {
-			tvbuff_t *tvb_decrypted;
+			tvbuff_t *tvb_decrypted = NULL;
 			uint8_t *buffer;
+			unsigned decrypted_start = 0;
 
 			switch (dictionary_entry->encrypt) {
 			case 1: /* encrypted like User-Password as defined in RFC 2865 */
@@ -1341,6 +1379,7 @@ add_avp_to_tree(proto_tree *avp_tree, proto_item *avp_item, packet_info *pinfo, 
 				/* first byte contains length of decrypted data */
 				avp_length = (buffer[0] < avp_length) ? buffer[0] : avp_length -1;
 				add_new_data_source(pinfo, tvb_decrypted, "Decrypted Data");
+				decrypted_start = 1;
 				dictionary_entry->type(dictionary_entry, avp_tree, pinfo, tvb_decrypted, 1, avp_length, avp_item);
 			break;
 
@@ -1357,6 +1396,10 @@ add_avp_to_tree(proto_tree *avp_tree, proto_item *avp_item, packet_info *pinfo, 
 				add_new_data_source(pinfo, tvb_decrypted, "Decrypted Data");
 				dictionary_entry->type(dictionary_entry, avp_tree, pinfo, tvb_decrypted, 0, avp_length, avp_item);
 			break;
+			}
+
+			if (dictionary_entry->type == radius_string && tvb_decrypted && !tvb_utf_8_isprint(tvb_decrypted, decrypted_start, avp_length)) {
+				proto_tree_add_expert_format(avp_tree, pinfo, &ei_radius_shared_secret, tvb_decrypted, decrypted_start, avp_length, "non-UTF8, shared secret may be incorrect");
 			}
 		}
 	} else {
@@ -1383,6 +1426,7 @@ valid_authenticator (packet_info *pinfo, tvbuff_t *tvb, uint8_t request_authenti
 	uint8_t rh_code;
 	uint8_t *payload;
 	uint8_t message_authenticator[AUTHENTICATOR_LENGTH];
+	const char *shared_secret = get_shared_secret(pinfo);
 
 	tvb_length = tvb_captured_length(tvb);
 
@@ -1497,6 +1541,12 @@ dissect_attribute_value_pairs(proto_tree *tree, packet_info *pinfo, tvbuff_t *tv
 			break;  /* exit outer loop, then cleanup & return */
 		}
 
+		if (avp_is_extended && RADIUS_ATTR_TYPE_IS_EXTENDED_LONG(avp_type0) && avp_length < 4) {
+			proto_tree_add_expert_format(tree, pinfo, &ei_radius_invalid_length, tvb, offset, 0,
+						   "Long Extended AVP too short: length %u < 4", avp_length);
+			break;  /* exit outer loop, then cleanup & return */
+		}
+
 		if (length < avp_length) {
 			proto_tree_add_expert_format(tree, pinfo, &ei_radius_invalid_length, tvb, offset, 0,
 						   "Not enough room in packet for AVP");
@@ -1511,14 +1561,7 @@ dissect_attribute_value_pairs(proto_tree *tree, packet_info *pinfo, tvbuff_t *tv
 			dictionary_entry = &no_dictionary_entry;
 		}
 
-		avp_item = proto_tree_add_bytes_format_value(tree, hf_radius_avp, tvb, offset, avp_length,
-					       NULL, "t=%s", dictionary_entry->name);
-		if (avp_is_extended)
-			proto_item_append_text(avp_item, "(%u.%u)", avp_type0, avp_type1);
-		else
-			proto_item_append_text(avp_item, "(%u)", avp_type0);
-
-		proto_item_append_text(avp_item, " l=%u", avp_length);
+		avp_item = proto_tree_add_bytes_format(tree, hf_radius_avp, tvb, offset, avp_length, NULL, "%s", dictionary_entry->name);
 
 		avp_length -= 2;
 		offset += 2;
@@ -1534,6 +1577,7 @@ dissect_attribute_value_pairs(proto_tree *tree, packet_info *pinfo, tvbuff_t *tv
 		if (avp_type0 == RADIUS_ATTR_TYPE_VENDOR_SPECIFIC || (avp_is_extended && avp_type1 == RADIUS_ATTR_TYPE_VENDOR_SPECIFIC)) {
 			radius_vendor_info_t *vendor;
 			proto_tree *vendor_tree;
+			proto_item *avp_item_vsa = avp_item;
 			int max_offset = offset + avp_length;
 			const char *vendor_str;
 			int vendor_offset;
@@ -1555,8 +1599,6 @@ dissect_attribute_value_pairs(proto_tree *tree, packet_info *pinfo, tvbuff_t *tv
 			if (!vendor) {
 				vendor = &no_vendor;
 			}
-			proto_item_append_text(avp_item, " vnd=%s(%u)", vendor_str,
-					       vendor_id);
 
 			vendor_tree = proto_item_add_subtree(avp_item, vendor->ett);
 
@@ -1654,19 +1696,14 @@ dissect_attribute_value_pairs(proto_tree *tree, packet_info *pinfo, tvbuff_t *tv
 					dictionary_entry = &no_dictionary_entry;
 				}
 
-				if (vendor->has_flags) {
-					avp_tree = proto_tree_add_subtree_format(vendor_tree, tvb, offset-avp_vsa_header_len, avp_vsa_len+avp_vsa_header_len,
-								       dictionary_entry->ett, &avp_item, "VSA: t=%s(%u) l=%u C=0x%02x",
-								       dictionary_entry->name, avp_vsa_type, avp_vsa_len+avp_vsa_header_len, avp_vsa_flags);
-				} else if (avp_is_extended) {
-					avp_tree = proto_tree_add_subtree_format(vendor_tree, tvb, offset-avp_vsa_header_len, avp_vsa_len+avp_vsa_header_len,
-								       dictionary_entry->ett, &avp_item, "EVS: t=%s(%u) l=%u",
-								        dictionary_entry->name, avp_vsa_type, avp_vsa_len+avp_vsa_header_len);
+				if (avp_item_vsa == avp_item) {
+					proto_item_append_text(avp_item_vsa, ": %s", dictionary_entry->name);
 				} else {
-					avp_tree = proto_tree_add_subtree_format(vendor_tree, tvb, offset-avp_vsa_header_len, avp_vsa_len+avp_vsa_header_len,
-								       dictionary_entry->ett, &avp_item, "VSA: t=%s(%u) l=%u",
-								       dictionary_entry->name, avp_vsa_type, avp_vsa_len+avp_vsa_header_len);
+					proto_item_append_text(avp_item_vsa, ", %s", dictionary_entry->name);
 				}
+
+				avp_tree = proto_tree_add_subtree(vendor_tree, tvb, offset-avp_vsa_header_len, avp_vsa_len+avp_vsa_header_len,
+								       dictionary_entry->ett, &avp_item, dictionary_entry->name);
 
 				proto_tree_add_item(avp_tree, hf_radius_avp_vendor_type, tvb, vendor_offset, vendor->type_octets, ENC_BIG_ENDIAN);
 				vendor_offset += vendor->type_octets;
@@ -1746,6 +1783,7 @@ dissect_attribute_value_pairs(proto_tree *tree, packet_info *pinfo, tvbuff_t *tv
 
 				offset += avp_vsa_len;
 			} /* while (offset < max_offset) */
+			offset = max_offset;
 			continue;  /* while (length > 0) */
 		}
 
@@ -1885,7 +1923,7 @@ dissect_attribute_value_pairs(proto_tree *tree, packet_info *pinfo, tvbuff_t *tv
 			continue;
 		}
 
-		if (avp_type0 == RADIUS_ATTR_TYPE_MESSAGE_AUTHENTICATOR && validate_authenticator && *shared_secret != '\0' && radius_call) {
+		if (avp_type0 == RADIUS_ATTR_TYPE_MESSAGE_AUTHENTICATOR && validate_authenticator && get_shared_secret(pinfo) && radius_call) {
 			proto_item *authenticator_tree, *item;
 			int valid;
 
@@ -1935,7 +1973,7 @@ is_radius(tvbuff_t *tvb)
 	 *  is 4096.
 	 */
 	length = tvb_get_ntohs(tvb, 2);
-	if ((length < 20) || (length > 4096)) {
+	if ((length < 20) || (length > 4096) || (tvb_reported_length(tvb) < length)) {
 		return false;
 	}
 
@@ -1946,7 +1984,6 @@ static int
 dissect_radius(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
 	proto_tree *radius_tree = NULL;
-	proto_tree *avptree = NULL;
 	proto_item *ti, *hidden_item, *authenticator_item = NULL;
 	unsigned avplength;
 	e_radiushdr rh;
@@ -2100,7 +2137,7 @@ dissect_radius(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _
 				}
 
 				/* Accounting Request Authenticator Validation */
-				if (rh.rh_code == RADIUS_PKT_TYPE_ACCOUNTING_REQUEST && validate_authenticator && *shared_secret != '\0') {
+				if (rh.rh_code == RADIUS_PKT_TYPE_ACCOUNTING_REQUEST && validate_authenticator && get_shared_secret(pinfo)) {
 					proto_item *authenticator_tree, *item;
 					int valid;
 					valid = valid_authenticator(pinfo, tvb, radius_call->req_authenticator, false, 4);
@@ -2235,7 +2272,7 @@ dissect_radius(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _
 				item = proto_tree_add_time(radius_tree, hf_radius_time, tvb, 0, 0, &delta);
 				proto_item_set_generated(item);
 				/* Response Authenticator Validation */
-				if (validate_authenticator && *shared_secret != '\0') {
+				if (validate_authenticator && get_shared_secret(pinfo)) {
 					proto_item *authenticator_tree;
 					int valid;
 					valid = valid_authenticator(pinfo, tvb, radius_call->req_authenticator, false, 4);
@@ -2292,13 +2329,28 @@ dissect_radius(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _
 
 	if (avplength > 0) {
 		/* list the attribute value pairs */
-		avptree = proto_tree_add_subtree(radius_tree, tvb, HDR_LENGTH,
-			avplength, ett_radius_avp, NULL, "Attribute Value Pairs");
-		dissect_attribute_value_pairs(avptree, pinfo, tvb, HDR_LENGTH,
+		dissect_attribute_value_pairs(radius_tree, pinfo, tvb, HDR_LENGTH,
 			avplength, radius_call);
 	}
 
 	return tvb_captured_length(tvb);
+}
+
+static unsigned
+get_dissect_radius_len(packet_info *pinfo _U_, tvbuff_t *tvb,
+		       int offset, void *data _U_)
+{
+	return tvb_get_ntohs(tvb, offset + 2);
+}
+
+static int
+dissect_radius_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
+{
+	if (!tvb_bytes_exist(tvb, 0, RD_HDR_LENGTH))
+		return 0;
+	tcp_dissect_pdus(tvb, pinfo, tree, radius_desegment, RD_HDR_LENGTH,
+		get_dissect_radius_len, dissect_radius, data);
+	return tvb_reported_length(tvb);
 }
 
 void
@@ -2350,9 +2402,12 @@ register_attrs(void *k _U_, void *v, void *p)
 	unsigned len_hf = 2;
 	hfett_t *ri = (hfett_t *)p;
 
-	for(i=0; abbrev[i]; i++) {
+	/* Skip the "radius." prefix; a '.' in the attribute name is not valid
+	 * in a filter name (empty or repeated components). */
+	for(i=(int)strlen("radius."); abbrev[i]; i++) {
 		if (abbrev[i] == '-') abbrev[i] = '_';
 		if (abbrev[i] == '/') abbrev[i] = '_';
+		if (abbrev[i] == '.') abbrev[i] = '_';
 	}
 
 	hfri[0].p_id = &(a->hf);
@@ -2535,7 +2590,7 @@ radius_register_avp_dissector(uint32_t vendor_id, uint32_t _attribute_id, radius
 	if (!dictionary_entry) {
 		dictionary_entry = g_new(radius_attr_info_t, 1);
 
-		dictionary_entry->name = ws_strdup_printf("Unknown-Attribute-%u", attribute_id.value);
+		dictionary_entry->name = ws_strdup_printf("Unknown-Attribute-%u", _attribute_id);
 		dictionary_entry->code = attribute_id;
 		dictionary_entry->encrypt = 0;
 		dictionary_entry->type = NULL;
@@ -2773,7 +2828,6 @@ register_radius_fields(const char *unused _U_)
 
 	int *base_ett[] = {
 		&ett_radius,
-		&ett_radius_avp,
 		&ett_radius_authenticator,
 		&ett_radius_ascend,
 		&ett_eap,
@@ -2783,8 +2837,8 @@ register_radius_fields(const char *unused _U_)
 	};
 
 	static ei_register_info ei[] = {
-	{
-		 &ei_radius_invalid_length, { "radius.invalid_length", PI_MALFORMED, PI_ERROR, "Invalid length", EXPFILL }},
+		{ &ei_radius_invalid_length, { "radius.invalid_length", PI_MALFORMED, PI_ERROR, "Invalid length", EXPFILL }},
+		{ &ei_radius_shared_secret, { "radius.shared_secret.error", PI_DECRYPTION, PI_WARN, "Non-UTF8 printable characters present, shared secret may be incorrect", EXPFILL }},
 	};
 
 	expert_module_t *expert_radius;
@@ -2842,17 +2896,23 @@ proto_register_radius(void)
 
 	proto_radius = proto_register_protocol("RADIUS Protocol", "RADIUS", "radius");
 	radius_handle = register_dissector("radius", dissect_radius, proto_radius);
+	radius_handle_pdu = register_dissector("radius.pdu", dissect_radius_pdu, proto_radius);
 	register_shutdown_routine(radius_shutdown);
 	radius_module = prefs_register_protocol(proto_radius, NULL);
-	prefs_register_string_preference(radius_module, "shared_secret", "Shared Secret",
-					 "Shared secret used to decode User Passwords and validate Accounting Request and Response Authenticators",
-					 &shared_secret);
+	prefs_register_password_preference(radius_module, "shared_secret", "Shared Secret",
+					 "Shared secret used to decode User Passwords and validate Accounting Request and Response Authenticators; for (D)TLS/RADSEC and RADIUS/1.1 leave blank unless you wish to override default behaviour",
+					 &shared_secret0);
 	prefs_register_bool_preference(radius_module, "validate_authenticator", "Validate Authenticator and Message-Authenticator",
 				       "Whether to check or not if Authenticator and Message-Authenticator are correct. You need to define shared secret for this to work.",
 				       &validate_authenticator);
 	prefs_register_bool_preference(radius_module, "show_length", "Show AVP Lengths",
 				       "Whether to add or not to the tree the AVP's payload length",
 				       &show_length);
+	prefs_register_bool_preference(radius_module, "desegment",
+				       "Desegment all RADIUS messages spanning multiple TCP segments",
+				       "Whether the RADIUS dissector should desegment all messages spanning multiple TCP segments",
+				       &radius_desegment);
+
 	/*
 	 * For now this preference allows supporting legacy Ascend AVPs and others
 	 * who might use these attribute types (not complying with IANA allocation).
@@ -2886,8 +2946,13 @@ proto_register_radius(void)
 void
 proto_reg_handoff_radius(void)
 {
+	proto_tls = proto_get_id_by_short_name("TLS");
+	proto_dtls = proto_get_id_by_short_name("DTLS");
 	eap_handle = find_dissector_add_dependency("eap", proto_radius);
-	dissector_add_uint_range_with_preference("udp.port", DEFAULT_RADIUS_PORT_RANGE, radius_handle);
+	dissector_add_uint_range_with_preference("udp.port", DEFAULT_RADIUS_PORT_RANGE_UDP, radius_handle);
+	dissector_add_uint_range_with_preference("tcp.port", DEFAULT_RADIUS_PORT_RANGE_TCP, radius_handle_pdu);
+	dtls_dissector_add(DEFAULT_RADIUS_PORT_RANGE_TLS, radius_handle);
+	ssl_dissector_add(DEFAULT_RADIUS_PORT_RANGE_TLS, radius_handle_pdu);
 }
 
 /*

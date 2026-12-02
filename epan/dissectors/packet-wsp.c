@@ -833,7 +833,7 @@ static value_string_ext vals_bearer_types_ext = VALUE_STRING_EXT_INIT(vals_beare
 
 static const value_string vals_content_types[] = {
     /* Well-known media types */
-    /* XXX: hack: "..." "..." used to define several strings so that checkAPIs & etc won't see a 'start of comment' */
+    /* XXX: hack: "..." "..." used to define several strings so that check_apis.py & etc won't see a 'start of comment' */
     { 0x00, "*" "/" "*" },
     { 0x01, "text/" "*" },
     { 0x02, "text/html" },
@@ -3701,7 +3701,7 @@ parameter (proto_tree *tree, packet_info *pinfo, proto_item *ti, tvbuff_t *tvb, 
             break;
 
         case 0x11:  /* WSP 1.4 encoding - SEC: Short-integer (OCTET) */
-            peek = tvb_get_uint8 (tvb, start+1);
+            peek = tvb_get_uint8 (tvb, offset);
             if (peek & 0x80) { /* Valid Short-integer */
                 peek &= 0x7F;
                 proto_tree_add_uint (tree, hf_wsp_parameter_sec,
@@ -3826,7 +3826,7 @@ parameter_value_q (proto_tree *tree, packet_info *pinfo, proto_item *ti, tvbuff_
     uint8_t  ok;
 
     get_uintvar_integer (val, tvb, offset, val_len, ok);
-    if (ok && (val < 1100)) {
+    if (ok && (val >= 1) && (val < 1100)) {
         if (val <= 100) { /* Q-value in 0.01 steps */
             str = wmem_strdup_printf(pinfo->pool, "0.%02u", val - 1);
         } else { /* Q-value in 0.001 steps */
@@ -3837,7 +3837,7 @@ parameter_value_q (proto_tree *tree, packet_info *pinfo, proto_item *ti, tvbuff_
                 tvb, start, val_len, str);
         offset += val_len;
     } else {
-        proto_tree_add_expert_format(tree, pinfo, &ei_wsp_invalid_parameter_value, tvb, start, offset,
+        proto_tree_add_expert_format(tree, pinfo, &ei_wsp_invalid_parameter_value, tvb, start, val_len,
                 "Invalid Q parameter value: invalid Q-value");
         offset += val_len;
     }
@@ -4396,7 +4396,7 @@ add_headers (proto_tree *tree, tvbuff_t *tvb, int hf, packet_info *pinfo)
                     break;
                 }
             } else { /* Openwave header code page */
-                /* Here I'm delibarately assuming that Openwave is the only
+                /* Here I'm deliberately assuming that Openwave is the only
                  * company that defines a WSP header code page. */
                 save_offset = offset;
                 offset = WellKnownOpenwaveHeader[hdr_id & 0x7F](wsp_headers,
@@ -5151,9 +5151,9 @@ add_capabilities (proto_tree *tree, packet_info *pinfo, tvbuff_t *tvb, uint8_t p
     char       *capaName, *str;
     uint32_t    offset       = 0;
     uint32_t    len          = 0;
-    uint32_t    capaStart    = 0; /* Start offset of the capability */
-    uint32_t    capaLen      = 0; /* Length of the entire capability */
-    uint32_t    capaValueLen = 0; /* Length of the capability value & type */
+    uint32_t    capaStart;        /* Start offset of the capability */
+    uint32_t    capaLen;          /* Length of the entire capability */
+    uint32_t    capaValueLen;     /* Length of the capability value & type */
     uint32_t    tvb_len      = tvb_reported_length(tvb);
     bool        ok           = false;
     uint8_t     peek;
@@ -5378,7 +5378,7 @@ add_post_data (proto_tree *tree, tvbuff_t *tvb, unsigned contentType,
     unsigned    variableStart = 0;
     unsigned    variableEnd   = 0;
     unsigned    valueStart    = 0;
-    uint8_t     peek          = 0;
+    uint8_t     peek;
     proto_item *ti;
     proto_tree *sub_tree;
 
@@ -5476,7 +5476,7 @@ add_multipart_data (proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo)
     tvbuff_t   *tmp_tvb;
     int         partnr      = 1;
     int         part_start;
-    int         found_match = 0;
+    int         found_match;
 
     proto_item *sub_tree   = NULL;
     proto_item *ti         = NULL;

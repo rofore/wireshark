@@ -144,6 +144,7 @@ AUTHDATA-TYPE ::= INTEGER {
 	aD-authentication-strength(70),	-- [RFC6113]
 	aD-fx-fast-armor(71),		-- [RFC6113]
 	aD-fx-fast-used(72),			-- [RFC6113]
+	aD-LOGIN-ALIAS(80),			-- [RFC6806]
 	aD-CAMMAC(96),  			-- [RFC7751]
 	aD-AUTHENTICATION-INDICATOR(97),        -- [RFC8129]
 	aD-WIN2K-PAC(128), 			-- [RFC4120] [MS-PAC]
@@ -152,6 +153,7 @@ AUTHDATA-TYPE ::= INTEGER {
 	aD-LOCAL(142),				-- [MS-KILE]
 	aD-AP-OPTIONS(143),			-- [MS-KILE]
 	aD-TARGET-PRINCIPAL(144),		-- [MS-KILE]
+	aD-IMPLEMENTATION-SPECIFIC-145(145),	-- [MS-KILE]; data format unspecified
 	aD-SIGNTICKET-OLDER(-17),
 	-- aD-SIGNTICKET-OLD(142),
 	aD-SIGNTICKET(512),
@@ -315,9 +317,15 @@ ERROR-CODE ::= INTEGER {
 	eRR-REVOCATION-STATUS-UNAVAILABLE(74),
 	eRR-CLIENT-NAME-MISMATCH(75),
 	eRR-KDC-NAME-MISMATCH(76),
+	eRR-INCONSISTENT-KEY-PURPOSE(77),
+	eRR-DIGEST-IN-CERT-NOT-ACCEPTED(78),
+	eRR-PA-CHECKSUM-MUST-BE-INCLUDED(79),
+	eRR-DIGEST-IN-SIGNED-DATA-NOT-ACCEPTED(80),
+	eRR-PUBLIC-KEY-ENCRYPTION-NOT-SUPPORTED(81),
 	eRR-IAKERB-KDC-NOT-FOUND(85),
 	eRR-IAKERB-KDC-NO-RESPONSE(86),
-	eRR-KDC-MORE-PREAUTH-DATA-REQUIRED(91)
+	eRR-KDC-MORE-PREAUTH-DATA-REQUIRED(91),
+	eRR-NO-ACCEPTABLE-KDF(100)
 }
 
 -- this is sugar to make something ASN1 does not have: unsigned
@@ -841,9 +849,9 @@ PA-ClientCanonicalized ::= SEQUENCE {
 	canon-checksum	[1] Checksum
 }
 
-AD-LoginAlias ::= SEQUENCE { -- ad-type number TBD --
-	login-alias	[0] PrincipalName,
-	checksum	[1] Checksum
+AD-LOGIN-ALIAS ::= SEQUENCE { -- [RFC6806], ad-type 80
+	login-aliases	[0] SEQUENCE (SIZE (1..MAX)) OF PrincipalName,
+	...
 }
 
 -- old ms referral
@@ -996,6 +1004,22 @@ Verifier-MAC         ::= SEQUENCE {
       kvno           [1] UInt32 OPTIONAL,
       enctype        [2] Int32 OPTIONAL,
       mac            [3] Checksum
+}
+
+END
+
+-- draft-ietf-kitten-iakerb-03, Section 4.
+IAKERB DEFINITIONS EXPLICIT TAGS ::= BEGIN
+
+IMPORTS
+    Checksum
+        FROM KerberosV5Spec2 { iso(1) identified-organization(3)
+            dod(6) internet(1) security(5) kerberosV5(2)
+            modules(4) krb5spec2(2) };
+
+IAKERB-FINISHED ::= SEQUENCE {
+    gss-mic [1] Checksum,
+    ...
 }
 
 END

@@ -14,6 +14,7 @@
 #include "config.h"
 
 #include <epan/packet.h>
+#include <epan/expert.h>
 void proto_register_kdp(void);
 void proto_reg_handoff_kdp(void);
 
@@ -24,6 +25,8 @@ static dissector_handle_t kdp_handle;
 static int proto_kdp;
 static int ett_kdp;
 static int ett_kdp_flags;
+
+static expert_field ei_kdp_optionlen_bad;
 
 static int hf_kdp_version;
 static int hf_kdp_headerlen;
@@ -72,7 +75,7 @@ static int dissect_kdp(tvbuff_t *tvb,
   proto_tree *kdp_tree;
   unsigned body_len;
   uint8_t version;
-  uint8_t header_len = 0;
+  unsigned header_len = 0;
   uint8_t packet_flags = 0;
   uint8_t packet_errors = 0;
   uint32_t sequence_number = UINT32_MAX;
@@ -124,8 +127,7 @@ static int dissect_kdp(tvbuff_t *tvb,
       }
 
       if (packet_flags & (KDP_SYN_FLAG | KDP_BCST_FLAG)) {
-        proto_tree_add_item(kdp_tree, hf_kdp_srcflowid, tvb, offset, 4, ENC_BIG_ENDIAN);
-        src_flowid = tvb_get_ntohl(tvb, offset);
+        proto_tree_add_item_ret_uint(kdp_tree, hf_kdp_srcflowid, tvb, offset, 4, ENC_BIG_ENDIAN, &src_flowid);
         offset = offset + 4;
       }
 
@@ -143,18 +145,39 @@ static int dissect_kdp(tvbuff_t *tvb,
         offset = offset + 4;
       }
 
-      while (offset < ((body_len > 0) ? header_len - 4 : header_len)) {
+      while ((unsigned)offset < ((body_len > 0) ? header_len - 4 : header_len)) {
         uint8_t option_number;
         uint8_t option_len = 0;
 
-        option_number = tvb_get_uint8(tvb, offset);
-
-        proto_tree_add_item(kdp_tree, hf_kdp_optionnumber, tvb, offset, 1, ENC_BIG_ENDIAN);
+        proto_tree_add_item_ret_uint8(kdp_tree, hf_kdp_optionnumber, tvb, offset, 1, ENC_BIG_ENDIAN, &option_number);
         offset = offset + 1;
         if (option_number > 0) {
-          option_len = tvb_get_uint8(tvb, offset);
-          proto_tree_add_item(kdp_tree, hf_kdp_optionlen, tvb, offset, 1, ENC_BIG_ENDIAN);
+          proto_item *opt_len_item;
+          opt_len_item = proto_tree_add_item_ret_uint8(kdp_tree, hf_kdp_optionlen, tvb, offset, 1, ENC_BIG_ENDIAN, &option_len);
           offset = offset + 1;
+          if (option_len < 2) {
+            expert_add_info_format(pinfo, opt_len_item, &ei_kdp_optionlen_bad, "Illegal option length: %u (must be >= 2)", option_len);
+            break;
+          }
+        }
+
+        switch (option_number) {
+        case 1:
+        case 2:
+        case 3:
+        case 7:
+        case 8:
+        case 9:
+          if (option_len != 4) {
+            /* The value is 2 bytes; skip the option as the length says */
+            proto_tree_add_expert_format(kdp_tree, pinfo, &ei_kdp_optionlen_bad, tvb, offset, option_len - 2,
+                                         "Illegal length for option %u: %u (must be 4)", option_number, option_len);
+            offset = offset + option_len - 2;
+            continue;
+          }
+          break;
+        default:
+          break;
         }
 
         switch (option_number) {
@@ -174,9 +197,11 @@ static int dissect_kdp(tvbuff_t *tvb,
           break;
         case 4:
           proto_tree_add_item(kdp_tree, hf_kdp_option4, tvb, offset, 0, ENC_NA);
+          offset = offset + option_len - 2;
           break;
         case 5:
           proto_tree_add_item(kdp_tree, hf_kdp_option5, tvb, offset, 0, ENC_NA);
+          offset = offset + option_len - 2;
           break;
         case 6:
           proto_tree_add_item(kdp_tree, hf_kdp_option6, tvb, offset, option_len - 2, ENC_NA);
@@ -385,9 +410,16 @@ void proto_register_kdp(void) {
     &ett_kdp, &ett_kdp_flags
   };
 
+  static ei_register_info ei[] = {
+    { &ei_kdp_optionlen_bad, { "kdp.optionlen.bad", PI_MALFORMED, PI_WARN, "Illegal option length", EXPFILL }}
+  };
+  expert_module_t *expert_kdp;
+
   proto_kdp = proto_register_protocol("Kontiki Delivery Protocol", "KDP", "kdp"); /* name, short name, abbreviation */
   proto_register_field_array(proto_kdp, hf, array_length(hf));
   proto_register_subtree_array(ett, array_length(ett));
+  expert_kdp = expert_register_protocol(proto_kdp);
+  expert_register_field_array(expert_kdp, ei, array_length(ei));
 
   kdp_handle = register_dissector("kdp", dissect_kdp, proto_kdp);
 }

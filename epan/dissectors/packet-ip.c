@@ -122,6 +122,7 @@ static int hf_ip_tos_delay;
 static int hf_ip_tos_throughput;
 static int hf_ip_tos_reliability;
 static int hf_ip_tos_cost;
+static int hf_ip_tos_resvd;
 static int hf_ip_len;
 static int hf_ip_id;
 static int hf_ip_dst;
@@ -387,6 +388,7 @@ const value_string ip_version_vals[] = {
 #define IPTOS_TOS_MASK          0x1E
 #define IPTOS_TOS(tos)          ((tos) & IPTOS_TOS_MASK)
 #define IPTOS_NONE              0x00
+#define IPTOS_RESERVED          0x01
 #define IPTOS_LOWCOST           0x02
 #define IPTOS_RELIABILITY       0x04
 #define IPTOS_THROUGHPUT        0x08
@@ -920,7 +922,7 @@ dissect_ipopt_security(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void
                          ENC_BIG_ENDIAN);
   curr_offset++;
   while (val & 0x01) {
-    if ((val & 0x01) && (curr_offset == optlen)) {
+    if (curr_offset == optlen) {
       expert_add_info(pinfo, tf, &ei_ip_opt_sec_prot_auth_fti);
       break;
     }
@@ -997,8 +999,7 @@ dissect_ipopt_cipso(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * 
 
   /* loop through all of the tags in the CIPSO option */
   while (offset < offset_max) {
-    tagtype = tvb_get_uint8(tvb, offset);
-    tag_item = proto_tree_add_item(field_tree, hf_ip_cipso_tag_type, tvb, offset, 1, ENC_NA);
+    tag_item = proto_tree_add_item_ret_uint(field_tree, hf_ip_cipso_tag_type, tvb, offset, 1, ENC_NA, &tagtype);
 
     if ((offset + 1) < offset_max)
       taglen = tvb_get_uint8(tvb, offset + 1);
@@ -1013,7 +1014,7 @@ dissect_ipopt_cipso(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * 
     case 1:
       /* restrictive bitmap, see CIPSO draft section 3.4.2 for tag format */
       if ((taglen < 4) || (taglen > CIPSO_TAG_LEN_MAX) ||
-         ((offset + (int)taglen - 1) > offset_max)) {
+         ((offset + (int)taglen) > offset_max)) {
         expert_add_info(pinfo, tag_item, &ei_ip_cipso_tag);
         return offset;
       }
@@ -1025,7 +1026,7 @@ dissect_ipopt_cipso(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * 
       offset += 1;
 
       if (taglen > 4) {
-        unsigned bit_spot = 0;
+        unsigned bit_spot;
         unsigned byte_spot = 0;
         unsigned char bitmask;
         wmem_strbuf_t* cat_str_buf = wmem_strbuf_new(pinfo->pool, "");
@@ -1059,7 +1060,7 @@ dissect_ipopt_cipso(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * 
     case 2:
       /* enumerated categories, see CIPSO draft section 3.4.3 for tag format */
       if ((taglen < 4) || (taglen > CIPSO_TAG_LEN_MAX) ||
-         ((offset + (int)taglen - 1) > offset_max)) {
+         ((offset + (int)taglen) > offset_max)) {
         expert_add_info(pinfo, tag_item, &ei_ip_cipso_tag);
         return offset;
       }
@@ -1089,7 +1090,7 @@ dissect_ipopt_cipso(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * 
     case 5:
       /* ranged categories, see CIPSO draft section 3.4.4 for tag format */
       if ((taglen < 4) || (taglen > CIPSO_TAG_LEN_MAX) ||
-         ((offset + (int)taglen - 1) > offset_max)) {
+         ((offset + (int)taglen) > offset_max)) {
         expert_add_info(pinfo, tag_item, &ei_ip_cipso_tag);
         return offset;
       }
@@ -1130,7 +1131,7 @@ dissect_ipopt_cipso(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * 
     case 6:
       /* permissive categories, see FIPS 188 section 6.9 for tag format */
       if ((taglen < 4) || (taglen > CIPSO_TAG_LEN_MAX) ||
-         ((offset + (int)taglen - 1) > offset_max)) {
+         ((offset + (int)taglen) > offset_max)) {
         expert_add_info(pinfo, tag_item, &ei_ip_cipso_tag);
         return offset;
       }
@@ -1141,7 +1142,7 @@ dissect_ipopt_cipso(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * 
     case 7:
       /* free form, see FIPS 188 section 6.10 for tag format */
       if ((taglen < 2) || (taglen > CIPSO_TAG_LEN_MAX) ||
-         ((offset + (int)taglen - 1) > offset_max)) {
+         ((offset + (int)taglen) > offset_max)) {
         expert_add_info(pinfo, tag_item, &ei_ip_cipso_tag);
         return offset;
       }
@@ -1553,13 +1554,20 @@ dissect_ipopt_qs(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * dat
   if (function == QS_RATE_REQUEST) {
     proto_tree_add_item(field_tree, hf_ip_opt_qs_rate, tvb, offset, 1, ENC_NA);
     proto_tree_add_item(field_tree, hf_ip_opt_qs_ttl, tvb, offset + 1, 1, ENC_NA);
-    ttl_diff = (iph->ip_ttl - tvb_get_uint8(tvb, offset + 1) % 256);
-    ti = proto_tree_add_uint(field_tree, hf_ip_opt_qs_ttl_diff,
-                                          tvb, offset + 1, 1, ttl_diff);
-    proto_item_set_generated(ti);
-    proto_item_append_text(tf, ", %s, QS TTL %u, QS TTL diff %u",
-                           val_to_str_ext(pinfo->pool, rate, &qs_rate_vals_ext, "Unknown (%u)"),
-                           tvb_get_uint8(tvb, offset + 1), ttl_diff);
+    if (iph != NULL) {
+      ttl_diff = (iph->ip_ttl - tvb_get_uint8(tvb, offset + 1) % 256);
+      ti = proto_tree_add_uint(field_tree, hf_ip_opt_qs_ttl_diff,
+                                            tvb, offset + 1, 1, ttl_diff);
+      proto_item_set_generated(ti);
+      proto_item_append_text(tf, ", %s, QS TTL %u, QS TTL diff %u",
+                             val_to_str_ext(pinfo->pool, rate, &qs_rate_vals_ext, "Unknown (%u)"),
+                             tvb_get_uint8(tvb, offset + 1), ttl_diff);
+    } else {
+      /* No IP header (e.g. Exported PDU): the TTL difference is unknown */
+      proto_item_append_text(tf, ", %s, QS TTL %u",
+                             val_to_str_ext(pinfo->pool, rate, &qs_rate_vals_ext, "Unknown (%u)"),
+                             tvb_get_uint8(tvb, offset + 1));
+    }
     proto_tree_add_item(field_tree, hf_ip_opt_qs_nonce, tvb, offset + 2, 4, ENC_BIG_ENDIAN);
     proto_tree_add_item(field_tree, hf_ip_opt_qs_reserved, tvb, offset + 2, 4, ENC_BIG_ENDIAN);
   } else if (function == QS_RATE_REPORT) {
@@ -1737,6 +1745,10 @@ get_dst_offset(tvbuff_t *tvb, int offset, unsigned length)
         /* Hmm, what if you have both options? */
         uint8_t ptr;
 
+        /* Type, length, pointer and at least one address. */
+        if (len < 3 + 4) {
+          return 0;
+        }
         ptr = tvb_get_uint8(tvb, offset + 2);
         if (ptr < 4 || (ptr & 3) || (ptr > len)) {
           return 0;
@@ -2060,6 +2072,7 @@ dissect_ip_v4(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree, void* 
       proto_tree_add_item(field_tree, hf_ip_tos_throughput, tvb, offset + 1, 1, ENC_NA);
       proto_tree_add_item(field_tree, hf_ip_tos_reliability, tvb, offset + 1, 1, ENC_NA);
       proto_tree_add_item(field_tree, hf_ip_tos_cost, tvb, offset + 1, 1, ENC_NA);
+      proto_tree_add_item(field_tree, hf_ip_tos_resvd, tvb, offset + 1, 1, ENC_NA);
     }
   }
 
@@ -2557,8 +2570,9 @@ dissect_ip(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
 static bool
 dissect_ip_heur(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
 {
-  int length, tot_length;
+  unsigned length, tot_length;
   uint8_t oct, version, ihl;
+  bool ipv4_good = false;
 
   /*
    * IPv4 Header Format
@@ -2581,24 +2595,29 @@ dissect_ip_heur(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
   version = oct >> 4;
 
   if (version == 6) {
-      return dissect_ipv6_heur(tvb, pinfo, tree, data);
+    return dissect_ipv6_heur(tvb, pinfo, tree, data);
   }
 
   /* version == IPv4, the minimum value for a correct header is 5 */
   if ((version != 4) || (ihl < 5)) {
-      return false;
+    return false;
   }
 
   /* Total Length is the length of the datagram, measured in octets,
    *  including internet header and data.
    */
   tot_length = tvb_get_ntohs(tvb, 2);
-  if (tot_length != (int)tvb_reported_length(tvb)) {
-      return false;
+  if (tot_length == tvb_reported_length(tvb)) {
+    ipv4_good = true;
+  } else if (ip_check_checksum && tvb_bytes_exist(tvb, 0, ihl * 4)) {
+    if (ip_checksum_tvb(tvb, 0, ihl * 4) == 0) {
+      ipv4_good = true;
+    }
   }
 
-  dissect_ip_v4(tvb, pinfo, tree, data);
-  return true;
+  if (ipv4_good)
+    dissect_ip_v4(tvb, pinfo, tree, data);
+  return ipv4_good;
 }
 
 static void
@@ -2656,6 +2675,10 @@ proto_register_ip(void)
     { &hf_ip_tos_cost,
       { "Cost", "ip.tos.cost", FT_BOOLEAN, 8,
         TFS(&tfs_low_normal), IPTOS_LOWCOST, NULL, HFILL }},
+
+    { &hf_ip_tos_resvd,
+      { "Reserved", "ip.tos.reserved", FT_BOOLEAN, 8,
+        TFS(&tfs_set_notset), IPTOS_RESERVED, "Unused, must be zero", HFILL }},
 
     { &hf_ip_len,
       { "Total Length", "ip.len", FT_UINT16, BASE_DEC,

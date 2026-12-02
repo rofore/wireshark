@@ -29,7 +29,6 @@ class QAction;
 class QMenu;
 class QSplitter;
 class QStackedWidget;
-class QTextCodec;
 
 class DataSourceTab;
 class DisplayFilterEntry;
@@ -39,6 +38,7 @@ class InterfaceListManager;
 class MainStatusBar;
 class PacketDiagram;
 class PacketList;
+class PacketListPane;
 class ProfileSwitcher;
 class ProtoTree;
 class WelcomePage;
@@ -89,6 +89,13 @@ public:
     QList<int> selectedRows(bool useFrameNum = false);
 
     /**
+     * @brief Retrieves the selected packets, including any selected in
+     * the pinned-row strip that are filtered out of the packet list.
+     * @return The selected packets, or the current one if none is selected.
+     */
+    QList<frame_data *> selectedFrames();
+
+    /**
      * @brief Inserts a column into the view.
      * @param name The name of the column.
      * @param abbrev The abbreviation of the column.
@@ -102,12 +109,6 @@ public:
      */
     void gotoFrame(int packet_num);
 
-    /**
-     * @brief Retrieves frame data for a specific row.
-     * @param row The index of the row.
-     * @return Pointer to the frame data for the specified row.
-     */
-    frame_data* frameDataForRow(int row) const;
 
     /**
      * @brief Retrieves the current display filter.
@@ -120,6 +121,12 @@ public:
      * @return Pointer to the MainStatusBar.
      */
     MainStatusBar *statusBar();
+
+    /**
+     * @brief Returns a pointer to the current capture file object.
+     * @return Pointer to the internal CaptureFile instance.
+     */
+    CaptureFile *captureFile() { return &capture_file_; }
 
     /**
      * @brief Returns the local interface enumeration/statistics coordinator.
@@ -156,6 +163,9 @@ public:
      * @return True if menus were successfully added, false otherwise.
      */
     bool addPacketMenus(QMenu * ctx_menu, GPtrArray *finfo_array);
+
+    /** @brief Maximum number of graphs opened by showIOGraphDialogForFilters() callers. */
+    static constexpr int maxIOGraphFilters = 10;
 
 public slots:
     /**
@@ -194,6 +204,28 @@ public slots:
      * @param filtered True if the plot should be filtered.
      */
     virtual void showPlotDialog(const QString& y_field, bool filtered) = 0;
+
+    /**
+     * @brief Opens an I/O Graph dialog with one graph per filter.
+     * @param displayFilter Display filter of the first graph; empty for none.
+     * @param filters       Display filters, one extra graph each (at most maxIOGraphFilters).
+     * @param names         Legend names for @p filters; the filter text where missing.
+     */
+    virtual void showIOGraphDialogForFilters(const QString &displayFilter,
+                                             const QVector<QString> &filters,
+                                             const QVector<QString> &names = QVector<QString>()) = 0;
+
+    /**
+     * @brief Opens the Distribution statistics dialog.
+     * @param fields Comma-separated field list to prefill; empty for none.
+     */
+    void showDistributionDialog(const QString &fields = QString());
+
+    /**
+     * @brief Opens the Distribution statistics dialog for a stat command.
+     * @param arg Comma-separated field list, may be empty.
+     */
+    void statCommandDistribution(const char *arg, void *);
 
     /**
      * @brief Recalculates and lays out the panes.
@@ -305,8 +337,8 @@ protected:
     /** Pointer to the welcome page widget. */
     WelcomePage *welcome_page_;
 
-    /** Master splitter for the main layout (defined in the main window .ui). */
-    QSplitter *master_split_;
+    /** Master splitter for the main layout. */
+    QSplitter master_split_;
 
     /** Extra splitter for additional pane layout. */
     QSplitter extra_split_;
@@ -319,6 +351,14 @@ protected:
 
     /** Pointer to the packet list widget. */
     PacketList *packet_list_;
+
+    /** Pointer to the pane that contains the packet list widget along
+     * with its pinned-rows strip. This is the widget actually inserted
+     * into the splitter hierarchy by getLayoutWidget()/layoutPanes(); it
+     * owns and constructs packet_list_ itself, so every other reference
+     * to packet_list_ elsewhere keeps operating on the real PacketList,
+     * only its container in the splitter changes. */
+    PacketListPane *packet_list_pane_;
 
     /** Pointer to the protocol tree widget. */
     ProtoTree *proto_tree_;
@@ -344,8 +384,8 @@ protected:
     /** Flag indicating if the capturing title is used. */
     bool use_capturing_title_;
 
-    /** Map of text codecs used for different strings. */
-    QMap<QString, QTextCodec *> text_codec_map_;
+    /** Map of display name to iconv encoding name. */
+    QMap<QString, const char *> text_codec_map_;
 
     // Recent captures menu support - set by subclasses
 
@@ -354,7 +394,7 @@ protected:
 
     /** Action representing no recent files available. */
     QAction *no_recent_files_action_;
-#if defined(Q_OS_MAC)
+#if defined(Q_OS_MACOS)
     /** The dock menu specific to macOS. */
     QMenu *dock_menu_;
 #endif

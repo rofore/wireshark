@@ -30,8 +30,6 @@
 #include <string.h>
 #include <fcntl.h>
 
-#include <cli_main.h>
-
 static char* wifidump_extcap_interface;
 #define DEFAULT_WIFIDUMP_EXTCAP_INTERFACE "wifidump"
 
@@ -45,18 +43,9 @@ enum {
 	EXTCAP_BASE_OPTIONS_ENUM,
 	OPT_HELP,
 	OPT_VERSION,
-	OPT_REMOTE_HOST,
-	OPT_REMOTE_PORT,
-	OPT_REMOTE_USERNAME,
-	OPT_REMOTE_PASSWORD,
-	OPT_REMOTE_INTERFACE,
+	SSH_BASE_PACKET_OPTIONS_ENUM,
 	OPT_REMOTE_CHANNEL_FREQUENCY,
 	OPT_REMOTE_CHANNEL_WIDTH,
-	OPT_REMOTE_FILTER,
-	OPT_SSHKEY,
-	OPT_SSHKEY_PASSPHRASE,
-	OPT_PROXYCOMMAND,
-	OPT_SSH_SHA1,
 	OPT_REMOTE_COUNT
 };
 
@@ -101,10 +90,14 @@ static const char * remote_capture_functions =
 "  local freq=$2\n"
 "  local ch_width=$3\n"
 "  local center_freq=$4\n"
-"  if [ $freq -eq $center_freq ]; then\n"
-"    sudo iw dev $1 set freq $freq $ch_width 2>&1\n"
+"  if [ $ch_width -le 16 ]; then\n"
+"    sudo iw dev $1 set freq_khz $freq $ch_width $center_freq 2>&1\n"
 "  else\n"
-"    sudo iw dev $1 set freq $freq $ch_width $center_freq 2>&1\n"
+"    if [ $freq -eq $center_freq ]; then\n"
+"      sudo iw dev $1 set freq $freq $ch_width 2>&1\n"
+"    else\n"
+"      sudo iw dev $1 set freq $freq $ch_width $center_freq 2>&1\n"
+"    fi\n"
 "  fi\n"
 "}\n"
 "\n"
@@ -126,7 +119,7 @@ static const char * remote_capture_functions =
 "  local center_freq=$4\n"
 "  local count=$5\n"
 "  local filter=\"${@:6}\"\n"
-"  if ! { iwconfig $iface | grep Monitor > /dev/null 2>&1; }; then\n"
+"  if ! { sudo iw dev $iface info | grep -q \"type monitor\" > /dev/null 2>&1; }; then\n"
 "    iface_down    $iface &&\n"
 "    iface_monitor $iface &&\n"
 "    iface_up      $iface\n"
@@ -174,7 +167,7 @@ static const char * remote_capture_functions =
 "}\n"
 "\n";
 
-static unsigned int wifi_freqs_2dot4_5ghz[] = {
+static uint32_t wifi_freqs_2dot4_5ghz[] = {
 	2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462,
 	2467, 2472, 2484,
 	5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320, 5500, 5520, 5540, 5560, 5580,
@@ -182,7 +175,7 @@ static unsigned int wifi_freqs_2dot4_5ghz[] = {
 	0
 };
 
-static unsigned int freq_to_channel(unsigned int freq_mhz) {
+static uint32_t freq_to_channel(uint32_t freq_mhz) {
 	if (freq_mhz == 2484)
 		return 14;
 	else if (freq_mhz >= 2412 && freq_mhz <= 2484)
@@ -191,11 +184,13 @@ static unsigned int freq_to_channel(unsigned int freq_mhz) {
 		return ((freq_mhz - 5180) / 5) + 36;
 	else if (freq_mhz >= 5955 && freq_mhz <= 7115)
 		return ((freq_mhz - 5955) / 5) + 1;
+	else if (freq_mhz >= 902500 && freq_mhz <= 927500)
+		return ((freq_mhz - 902000) * 2 / 1000);
 	else
 		return 0;
 }
 
-static const char *freq_to_band(unsigned int freq_mhz)
+static const char *freq_to_band(uint32_t freq_mhz)
 {
 	if (freq_mhz >= 2412 && freq_mhz <= 2484)
 		return "2.4 GHz";
@@ -203,117 +198,86 @@ static const char *freq_to_band(unsigned int freq_mhz)
 		return "5 GHz";
 	else if (freq_mhz >= 5955 && freq_mhz <= 7115)
 		return "6 GHz";
+	else if (freq_mhz >= 902500 && freq_mhz <= 927500)
+		return "S1G (US)";
 	else
 	 return NULL;
 }
 
-static unsigned int center_freq(unsigned int freq_mhz, unsigned int ch_width_mhz) {
+static uint32_t center_freq(uint32_t freq_mhz, uint32_t ch_width_mhz) {
 
-	unsigned int start_freq;
+	uint32_t start_freq;
 
 	if (ch_width_mhz == 20) {
 		return freq_mhz;
 	}
-  else if (ch_width_mhz == 40) {
-    if (freq_mhz >= 5180 && freq_mhz <= 5720) {
+  	else if (ch_width_mhz == 40) {
+    	if (freq_mhz >= 5180 && freq_mhz <= 5720) {
 			for (start_freq = 5180; start_freq <= 5700; start_freq += ch_width_mhz) {
-      	if (freq_mhz >= start_freq && freq_mhz <= (start_freq + 20))
-        	return ((start_freq * 2) + 20) / 2;
+      			if (freq_mhz >= start_freq && freq_mhz <= (start_freq + 20))
+        			return ((start_freq * 2) + 20) / 2;
 			}
 		}
-    else if (freq_mhz >= 5745 && freq_mhz <= 5765)
-      return 5755;
-    else if (freq_mhz >= 5785 && freq_mhz <= 5805)
-      return 5795;
-    else if (freq_mhz >= 5955 && freq_mhz <= 7095) {
+    	else if (freq_mhz >= 5745 && freq_mhz <= 5765)
+      		return 5755;
+    	else if (freq_mhz >= 5785 && freq_mhz <= 5805)
+      		return 5795;
+    	else if (freq_mhz >= 5955 && freq_mhz <= 7095) {
 			for (start_freq = 5955; start_freq <= 7075; start_freq += ch_width_mhz) {
-        if (freq_mhz >= start_freq && freq_mhz <= (start_freq + 20))
-          return ((start_freq * 2) + 20) / 2;
+        		if (freq_mhz >= start_freq && freq_mhz <= (start_freq + 20))
+          			return ((start_freq * 2) + 20) / 2;
 			}
 		}
 	}
-  else if (ch_width_mhz == 80) {
-    if (freq_mhz >= 5180 && freq_mhz <= 5660) {
+  	else if (ch_width_mhz == 80) {
+    	if (freq_mhz >= 5180 && freq_mhz <= 5660) {
 			for (start_freq = 5180; start_freq <= 5660; start_freq += ch_width_mhz) {
-      	if (freq_mhz >= start_freq && freq_mhz <= (start_freq + 60))
-        	return ((start_freq * 2) + 60) / 2;
+      			if (freq_mhz >= start_freq && freq_mhz <= (start_freq + 60))
+        			return ((start_freq * 2) + 60) / 2;
 			}
 		}
-    else if (freq_mhz >= 5745 && freq_mhz <= 5805)
-      return 5775;
-    else if (freq_mhz >= 5955 && freq_mhz <= 7055) {
+    	else if (freq_mhz >= 5745 && freq_mhz <= 5805)
+      		return 5775;
+    	else if (freq_mhz >= 5955 && freq_mhz <= 7055) {
 			for (start_freq = 5955; start_freq <= 6995; start_freq += ch_width_mhz) {
-        if (freq_mhz >= start_freq && freq_mhz <= (start_freq + 60))
-        	return ((start_freq * 2) + 60) / 2;
+        		if (freq_mhz >= start_freq && freq_mhz <= (start_freq + 60))
+        			return ((start_freq * 2) + 60) / 2;
 			}
 		}
 	}
-  else if (ch_width_mhz == 160) {
-    if (freq_mhz >= 5180 && freq_mhz <= 5640) {
+  	else if (ch_width_mhz == 160) {
+    	if (freq_mhz >= 5180 && freq_mhz <= 5640) {
 			for (start_freq = 5180; start_freq <= 5500; start_freq += ch_width_mhz) {
-        if (freq_mhz >= start_freq && freq_mhz <= (start_freq + 140))
-          return ((start_freq * 2) + 140) / 2;
+        		if (freq_mhz >= start_freq && freq_mhz <= (start_freq + 140))
+          			return ((start_freq * 2) + 140) / 2;
 			}
 		}
-    else if (freq_mhz >= 5955 && freq_mhz <= 7055) {
+    	else if (freq_mhz >= 5955 && freq_mhz <= 7055) {
 			for (start_freq = 5955; start_freq <= 6915; start_freq += ch_width_mhz) {
-      	if (freq_mhz >= start_freq && freq_mhz <= (start_freq + 140))
-        	return ((start_freq * 2) + 140) / 2;
+      			if (freq_mhz >= start_freq && freq_mhz <= (start_freq + 140))
+        			return ((start_freq * 2) + 140) / 2;
 			}
 		}
+	}
+	else if (ch_width_mhz == 1) {
+		return freq_mhz;
+	}
+	else if (ch_width_mhz == 2) {
+		return freq_mhz + 500;
+	}
+	else if (ch_width_mhz == 4) {
+		return freq_mhz + 1500;
+	}
+	else if (ch_width_mhz == 8) {
+		return freq_mhz + 3500;
 	}
 
   return -1;
 }
 
-static int ssh_loop_read(ssh_channel channel, FILE* fp)
-{
-	int nbytes;
-	int ret = EXIT_SUCCESS;
-	char buffer[SSH_READ_BLOCK_SIZE];
-
-	/* read from stdin until data are available */
-	while (ssh_channel_is_open(channel) && !ssh_channel_is_eof(channel)) {
-		nbytes = ssh_channel_read(channel, buffer, SSH_READ_BLOCK_SIZE, 0);
-		if (nbytes < 0) {
-			ws_warning("Error reading from channel");
-			goto end;
-		}
-		if (nbytes == 0) {
-			break;
-		}
-		if (fwrite(buffer, 1, nbytes, fp) != (unsigned)nbytes) {
-			ws_warning("Error writing to fifo");
-			ret = EXIT_FAILURE;
-			goto end;
-		}
-		fflush(fp);
-	}
-
-	/* read loop finished... maybe something wrong happened. Read from stderr */
-	while (ssh_channel_is_open(channel) && !ssh_channel_is_eof(channel)) {
-		nbytes = ssh_channel_read(channel, buffer, SSH_READ_BLOCK_SIZE, 1);
-		if (nbytes < 0) {
-			ws_warning("Error reading from channel");
-			goto end;
-		}
-		if (fwrite(buffer, 1, nbytes, stderr) != (unsigned)nbytes) {
-			ws_warning("Error writing to stderr");
-			break;
-		}
-	}
-
-end:
-	if (ssh_channel_send_eof(channel) != SSH_OK) {
-		ws_warning("Error sending EOF in ssh channel");
-		ret = EXIT_FAILURE;
-	}
-	return ret;
-}
-
 static ssh_channel run_ssh_command(ssh_session sshs, const char* capture_functions,
-	const char* iface, const uint16_t channel_frequency, const uint16_t channel_width,
-	const uint16_t center_frequency, const char* cfilter, const uint32_t count)
+	const char* iface, const uint32_t channel_frequency, const uint32_t channel_width,
+	const uint32_t center_frequency, const char* cfilter, const uint32_t count)
 {
 	char* cmdline;
 	ssh_channel channel;
@@ -364,8 +328,8 @@ static ssh_channel run_ssh_command(ssh_session sshs, const char* capture_functio
 }
 
 static int ssh_open_remote_connection(const ssh_params_t* params, const char* capture_functions,
-	const char* iface, const uint16_t channel_frequency, const uint16_t channel_width,
-	const uint16_t center_frequency, const char* cfilter, const uint32_t count, const char* fifo)
+	const char* iface, const uint32_t channel_frequency, const uint16_t channel_width,
+	const uint32_t center_frequency, const char* cfilter, const uint32_t count, const char* fifo)
 {
 	ssh_session sshs = NULL;
 	ssh_channel channel = NULL;
@@ -398,7 +362,7 @@ static int ssh_open_remote_connection(const ssh_params_t* params, const char* ca
 	}
 
 	/* read from channel and write into fp */
-	if (ssh_loop_read(channel, fp) != EXIT_SUCCESS) {
+	if (ssh_async_loop_read(sshs, channel, fp) != EXIT_SUCCESS) {
 		ws_warning("Error in read loop.");
 		ret = EXIT_FAILURE;
 		goto cleanup;
@@ -433,31 +397,8 @@ static int list_config(char *interface)
 		return EXIT_FAILURE;
 	}
 
-	// Server tab
-	printf("arg {number=%u}{call=--remote-host}{display=Remote SSH server address}"
-		"{type=string}{tooltip=The remote SSH host. It can be both "
-		"an IP address or a hostname}{required=true}{group=Server}\n", inc++);
-	printf("arg {number=%u}{call=--remote-port}{display=Remote SSH server port}"
-		"{type=unsigned}{tooltip=The remote SSH host port (1-65535)}"
-		"{range=1,65535}{group=Server}\n", inc++);
-
-	// Authentication tab
-	printf("arg {number=%u}{call=--remote-username}{display=Remote SSH server username}"
-		"{type=string}{tooltip=The remote SSH username. If not provided, "
-		"the current user will be used}{group=Authentication}\n", inc++);
-	printf("arg {number=%u}{call=--remote-password}{display=Remote SSH server password}"
-		"{type=password}{tooltip=The SSH password, used when other methods (SSH agent "
-		"or key files) are unavailable.}{group=Authentication}\n", inc++);
-	printf("arg {number=%u}{call=--sshkey}{display=Path to SSH private key}"
-		"{type=fileselect}{tooltip=The path on the local filesystem of the private ssh key}"
-		"{mustexist=true}{group=Authentication}\n", inc++);
-	printf("arg {number=%u}{call=--sshkey-passphrase}{display=SSH key passphrase}"
-		"{type=password}{tooltip=Passphrase to unlock the SSH private key}{group=Authentication}\n",
-		inc++);
-	printf("arg {number=%u}{call=--ssh-sha1}{display=Support SHA-1 keys (deprecated)}"
-	       "{type=boolflag}{tooltip=Support keys and key exchange algorithms using SHA-1 (deprecated)}{group=Authentication}"
-	       "\n", inc++);
-
+	// Server & Authentication tabs
+	ssh_base_list_config(&inc);
 
 	// Capture tab
 	printf("arg {number=%u}{call=--remote-interface}{display=Remote interface}"
@@ -466,7 +407,33 @@ static int list_config(char *interface)
 	printf("arg {number=%u}{call=--remote-channel-frequency}{display=Remote channel}"
 		"{type=selector}{tooltip=The remote channel used to capture}{group=Capture}\n", inc);
 
-	unsigned int freq = 0;
+	uint8_t s1g_bw = 0;
+	uint32_t freq = 0;
+	for (freq = 902500; freq <= 927500; freq += 500) {
+		if (freq % 1000 == 500) {
+			s1g_bw = 1;
+			printf("value {arg=%u}{value=%u}{display=%s, Channel %u (%d MHz)}\n", inc, freq,
+				freq_to_band(freq), freq_to_channel(freq), s1g_bw);
+		}
+		else if ((freq_to_channel(freq) + 2) % 4 == 0) {
+			s1g_bw = 2;
+			printf("value {arg=%u}{value=%u}{display=%s, Channel %u (%d MHz)}\n", inc, freq - 500,
+				freq_to_band(freq), freq_to_channel(freq), s1g_bw);
+		}
+		else if (freq_to_channel(freq) % 8 == 0) {
+			s1g_bw = 4;
+			printf("value {arg=%u}{value=%u}{display=%s, Channel %u (%d MHz)}\n", inc, freq - 1500,
+				freq_to_band(freq), freq_to_channel(freq), s1g_bw);
+		}
+		else if ((freq_to_channel(freq) % 4) == 0) {
+			s1g_bw = 8;
+			printf("value {arg=%u}{value=%u}{display=%s, Channel %u (%d MHz)}\n", inc, freq - 3500,
+				freq_to_band(freq), freq_to_channel(freq), s1g_bw);
+		}
+		if (freq_to_channel(freq) == 16) // No one implements 16 MHz channels yet
+			continue;
+	}
+
 	for (i = 0; (freq = wifi_freqs_2dot4_5ghz[i]); i++) {
 		printf("value {arg=%u}{value=%u}{display=%s, Channel %u}\n", inc, freq, freq_to_band(freq), freq_to_channel(freq));
 	}
@@ -475,11 +442,16 @@ static int list_config(char *interface)
 		printf("value {arg=%u}{value=%u}{display=%s, Channel %u%s}\n", inc, freq,
 			freq_to_band(freq), freq_to_channel(freq), (psc % 4 == 0) ? " (PSC)" : "");
 	}
+
 	inc++;
 
 	printf("arg {number=%u}{call=--remote-channel-width}{display=Remote channel width}"
 		"{type=selector}{tooltip=The remote channel width used to capture}"
 		"{group=Capture}\n", inc);
+	printf("value {arg=%u}{value=1}{display=1 MHz}\n", inc);
+	printf("value {arg=%u}{value=2}{display=2 MHz}\n", inc);
+	printf("value {arg=%u}{value=4}{display=4 MHz}\n", inc);
+	printf("value {arg=%u}{value=8}{display=8 MHz}\n", inc);
 	printf("value {arg=%u}{value=20}{display=20 MHz}\n", inc);
 	printf("value {arg=%u}{value=40}{display=40 MHz}\n", inc);
 	printf("value {arg=%u}{value=80}{display=80 MHz}\n", inc);
@@ -518,9 +490,9 @@ int main(int argc, char *argv[])
 	int option_idx = 0;
 	ssh_params_t* ssh_params = ssh_params_new();
 	char* remote_interface = NULL;
-	uint16_t remote_channel_frequency = 0;
-	uint16_t remote_channel_width = 0;
-	uint16_t remote_center_frequency = 0;
+	uint32_t remote_channel_frequency = 0;
+	uint32_t remote_channel_width = 0;
+	uint32_t remote_center_frequency = 0;
 	char* remote_filter = NULL;
 	uint32_t count = 0;
 	int ret = EXIT_FAILURE;
@@ -533,7 +505,7 @@ int main(int argc, char *argv[])
 	g_set_prgname("wifidump");
 
 	/* Initialize log handler early so we can have proper logging during startup. */
-	extcap_log_init();
+	extcap_log_init(extcap_conf);
 
 	wifidump_extcap_interface = g_path_get_basename(argv[0]);
 	if (g_str_has_suffix(wifidump_extcap_interface, ".exe")) {
@@ -566,7 +538,7 @@ int main(int argc, char *argv[])
 		interface_description = ws_strdup_printf("%s, custom version", interface_description);
 		g_free(temp);
 	}
-	extcap_base_register_interface(extcap_conf, wifidump_extcap_interface, interface_description, 147, "Remote capture dependent DLT");
+	extcap_base_register_interface_ext(extcap_conf, wifidump_extcap_interface, interface_description, 147, NULL, "Remote capture dependent DLT", EXTCAP_CONTROL_QUIT);
 	g_free(interface_description);
 
 	help_header = ws_strdup_printf(
@@ -581,13 +553,7 @@ int main(int argc, char *argv[])
 	g_free(help_header);
 	extcap_help_add_option(extcap_conf, "--help", "print this help");
 	extcap_help_add_option(extcap_conf, "--version", "print the version");
-	extcap_help_add_option(extcap_conf, "--remote-host <host>", "the remote SSH host");
-	extcap_help_add_option(extcap_conf, "--remote-port <port>", "the remote SSH port");
-	extcap_help_add_option(extcap_conf, "--remote-username <username>", "the remote SSH username");
-	extcap_help_add_option(extcap_conf, "--remote-password <password>", "the remote SSH password. If not specified, ssh-agent and ssh-key are used");
-	extcap_help_add_option(extcap_conf, "--sshkey <public key path>", "the path of the ssh key");
-	extcap_help_add_option(extcap_conf, "--sshkey-passphrase <public key passphrase>", "the passphrase to unlock public ssh");
-	extcap_help_add_option(extcap_conf, "--ssh-sha1", "support keys and key exchange using SHA-1 (deprecated)");
+	ssh_base_add_help_options(extcap_conf);
 	extcap_help_add_option(extcap_conf, "--remote-interface <iface>", "the remote capture interface");
 	extcap_help_add_option(extcap_conf, "--remote-channel-frequency <channel_frequency>", "the remote channel frequency in MHz");
 	extcap_help_add_option(extcap_conf, "--remote-channel-width <channel_width>", "the remote channel width in MHz");
@@ -599,6 +565,12 @@ int main(int argc, char *argv[])
 
 	if (argc == 1) {
 		extcap_help_print(extcap_conf);
+		goto end;
+	}
+
+	// Do this before reading the options, which sets up the control pipe
+	if (!ssh_base_setup_graceful_shutdown(extcap_conf)) {
+		ret = EXIT_FAILURE;
 		goto end;
 	}
 
@@ -650,8 +622,17 @@ int main(int argc, char *argv[])
 			memset(ws_optarg, 'X', strlen(ws_optarg));
 			break;
 
+		case OPT_PROXYCOMMAND:
+			g_free(ssh_params->proxycommand);
+			ssh_params->proxycommand = g_strdup(ws_optarg);
+			break;
+
 		case OPT_SSH_SHA1:
 			ssh_params->ssh_sha1 = true;
+			break;
+
+		case OPT_UPDATE_KNOWN_HOSTS:
+			ssh_params->update_known_hosts = true;
 			break;
 
 		case OPT_REMOTE_INTERFACE:
@@ -660,14 +641,14 @@ int main(int argc, char *argv[])
 			break;
 
 		case OPT_REMOTE_CHANNEL_FREQUENCY:
-			if (!ws_strtou16(ws_optarg, NULL, &remote_channel_frequency)) {
+			if (!ws_strtou32(ws_optarg, NULL, &remote_channel_frequency)) {
 				ws_warning("Invalid channel frequency: %s", ws_optarg);
 				goto end;
 			}
 			break;
 
 		case OPT_REMOTE_CHANNEL_WIDTH:
-			if (!ws_strtou16(ws_optarg, NULL, &remote_channel_width)) {
+			if (!ws_strtou32(ws_optarg, NULL, &remote_channel_width)) {
 				ws_warning("Invalid channel width: %s", ws_optarg);
 				goto end;
 			}

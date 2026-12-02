@@ -32,8 +32,6 @@
 #include <wsutil/time_util.h>
 #include <wsutil/ws_strptime.h>
 
-#include <cli_main.h>
-
 #define CISCODUMP_VERSION_MAJOR "1"
 #define CISCODUMP_VERSION_MINOR "0"
 #define CISCODUMP_VERSION_RELEASE "0"
@@ -96,16 +94,7 @@ enum {
 	EXTCAP_BASE_OPTIONS_ENUM,
 	OPT_HELP,
 	OPT_VERSION,
-	OPT_REMOTE_HOST,
-	OPT_REMOTE_PORT,
-	OPT_REMOTE_USERNAME,
-	OPT_REMOTE_PASSWORD,
-	OPT_REMOTE_INTERFACE,
-	OPT_REMOTE_FILTER,
-	OPT_SSHKEY,
-	OPT_SSHKEY_PASSPHRASE,
-	OPT_PROXYCOMMAND,
-	OPT_SSH_SHA1,
+	SSH_BASE_PACKET_OPTIONS_ENUM,
 	OPT_REMOTE_COUNT
 };
 
@@ -218,6 +207,7 @@ static int read_output_bytes(ssh_channel channel, int bytes, char* outbuf)
 			outbuf[bytes_read] = chr;
 		bytes_read++;
 	}
+	/* read_output_bytes_any NUL terminates here. */
 	return EXIT_SUCCESS;
 }
 
@@ -636,14 +626,14 @@ static int parse_line_ios(uint8_t* packet, unsigned* offset, char* line, int sta
 		struct tm tm;
 		/* Date without msec, with timezone */
 		char* d1 = g_strdup_printf("%s %s %s", *(parts+1), *(parts+3), *(parts+4));
-		/* Date without msec, without timezone */
-		char* d2 = g_strdup_printf("%s %s", *(parts+1), *(parts+4));
 
 		memset(&tm, 0x0, sizeof(struct tm));
 
 		cp = ws_strptime_p(d1, "%H:%M:%S %Z %b %d %Y", &tm);
 		if (!cp || (*cp != '\0')) {
 			/* Time zone parse failed */
+			/* Date without msec, without timezone */
+			char* d2 = g_strdup_printf("%s %s", *(parts+1), *(parts+4));
 			cp = ws_strptime_p(d2, "%H:%M:%S %b %d %Y", &tm);
 			if (!cp || (*cp != '\0')) {
 				/* Time parse failed, use now */
@@ -654,11 +644,13 @@ static int parse_line_ios(uint8_t* packet, unsigned* offset, char* line, int sta
 				tm2 = localtime(&t);
 				memcpy(&tm, tm2, sizeof(struct tm));
 			}
+			g_free(d2);
 		}
 		ws_strtou32(*(parts+2), NULL, pkt_usec);
 		*pkt_usec *= 1000;
 		*pkt_time = mktime(&tm);
 
+		g_free(d1);
 		g_strfreev(parts);
 		return CISCODUMP_PARSER_IN_HEADER;
 	}
@@ -1483,7 +1475,7 @@ static int check_ios_version(ssh_channel channel, CISCO_SW_TYPE *sw_type)
 	int sw_minor = 0;
 	char* cur;
 
-	memset(version, 0x0, 255);
+	memset(version, 0x0, sizeof(version));
 
 	/* Discard any login message */
 	if (read_output_bytes(channel, -1, NULL) == EXIT_FAILURE)
@@ -1491,7 +1483,8 @@ static int check_ios_version(ssh_channel channel, CISCO_SW_TYPE *sw_type)
 
 	if (ssh_channel_write(channel, cmdline_version, (uint32_t)strlen(cmdline_version)) == SSH_ERROR)
 		return false;
-	if (read_output_bytes(channel, 255, version) == EXIT_FAILURE)
+	/* Leave room for the terminating NUL */
+	if (read_output_bytes(channel, sizeof(version) - 1, version) == EXIT_FAILURE)
 		return false;
 
 	/* Discard any subsequent text */
@@ -1674,18 +1667,13 @@ static bool run_capture_ios(ssh_channel channel, const char* iface, const char* 
 			goto error;
 		}
 
+		g_free(wscp_str);
 		g_free(cmdline);
 		cmdline = NULL;
 	}
 
-	wscp_cnt = 1;
-	for (str = iface_copy; ; str = NULL) {
-		iface_one = strtok(str, ",");
-		if (iface_one == NULL)
-			break;
-
-		wscp_str = g_strdup_printf("%s_%d", WIRESHARK_CAPTURE_POINT, wscp_cnt);
-		wscp_cnt++;
+	for (int i = 1; i < wscp_cnt; i++) {
+		wscp_str = g_strdup_printf("%s_%d", WIRESHARK_CAPTURE_POINT, i);
 
 		if (ssh_channel_printf(channel, "monitor capture point start %s\n", wscp_str) == EXIT_FAILURE)
 			goto error;
@@ -1696,7 +1684,6 @@ static bool run_capture_ios(ssh_channel channel, const char* iface, const char* 
 		}
 
 		g_free(wscp_str);
-		wscp_str = NULL;
 	}
 
 	g_free(iface_copy);
@@ -2065,13 +2052,18 @@ static bool run_capture_asa(ssh_channel channel, const char* iface, const char* 
 		while((chr = g_strstr_len(start, strlen(start), ",")) != NULL) {
 			chr[0] = '\0';
 			ws_debug("Splitting filter into multiline");
-			if (ssh_channel_printf(channel, "access-list %s %s\n", WIRESHARK_CAPTURE_ACCESSLIST, start) == EXIT_FAILURE)
+			if (ssh_channel_printf(channel, "access-list %s %s\n", WIRESHARK_CAPTURE_ACCESSLIST, start) == EXIT_FAILURE) {
+				g_free(multiline_filter);
 				goto error;
+			}
 			start = chr+1;
 		}
 
-		if (ssh_channel_printf(channel, "access-list %s %s\n", WIRESHARK_CAPTURE_ACCESSLIST, start) == EXIT_FAILURE)
+		if (ssh_channel_printf(channel, "access-list %s %s\n", WIRESHARK_CAPTURE_ACCESSLIST, start) == EXIT_FAILURE) {
+			g_free(multiline_filter);
 			goto error;
+		}
+		g_free(multiline_filter);
 
 		if (ssh_channel_printf(channel, "\nend\n") == EXIT_FAILURE)
 			goto error;
@@ -2144,7 +2136,7 @@ static bool run_capture(ssh_channel channel, const char* iface, const char* cfil
 		case CISCO_ASA:
 			return run_capture_asa(channel, iface, cfilter);
 		case CISCO_UNKNOWN:
-			ws_warning("Unsupported cisco software. It will not collect any data most probably!");
+			ws_warning("Unsupported cisco software. It will not collect any data most probably.");
 			return false;
 	}
 
@@ -2268,30 +2260,8 @@ static int list_config(char *interface, unsigned int remote_port)
 
 	ipfilter = local_interfaces_to_filter(remote_port);
 
-	printf("arg {number=%u}{call=--remote-host}{display=Remote SSH server address}"
-		"{type=string}{tooltip=The remote SSH host. It can be both "
-		"an IP address or a hostname}{required=true}{group=Server}\n", inc++);
-	printf("arg {number=%u}{call=--remote-port}{display=Remote SSH server port}"
-		"{type=unsigned}{default=22}{tooltip=The remote SSH host port (1-65535)}"
-		"{range=1,65535}{group=Server}\n", inc++);
-	printf("arg {number=%u}{call=--remote-username}{display=Remote SSH server username}"
-		"{type=string}{default=%s}{tooltip=The remote SSH username. If not provided, "
-		"the current user will be used}{group=Authentication}\n", inc++, g_get_user_name());
-	printf("arg {number=%u}{call=--remote-password}{display=Remote SSH server password}"
-		"{type=password}{tooltip=The SSH password, used when other methods (SSH agent "
-		"or key files) are unavailable.}{group=Authentication}\n", inc++);
-	printf("arg {number=%u}{call=--sshkey}{display=Path to SSH private key}"
-		"{type=fileselect}{tooltip=The path on the local filesystem of the private ssh key}"
-		"{group=Authentication}\n", inc++);
-	printf("arg {number=%u}{call=--proxycommand}{display=ProxyCommand}"
-		"{type=string}{tooltip=The command to use as proxy for the SSH connection}"
-		"{group=Authentication}\n", inc++);
-	printf("arg {number=%u}{call--sshkey-passphrase}{display=SSH key passphrase}"
-		"{type=password}{tooltip=Passphrase to unlock the SSH private key}"
-		"{group=Authentication\n", inc++);
-	printf("arg {number=%u}{call=--ssh-sha1}{display=Support SHA-1 keys (deprecated)}"
-	       "{type=boolflag}{tooltip=Support keys and key exchange algorithms using SHA-1 (deprecated)}{group=Authentication}"
-	       "\n", inc++);
+	ssh_base_list_config(&inc);
+
 	printf("arg {number=%u}{call=--remote-interface}{display=Remote interface}"
 		"{type=string}{required=true}{tooltip=The remote network interface used for capture"
 		"}{group=Capture}\n", inc++);
@@ -2329,7 +2299,7 @@ int main(int argc, char *argv[])
 	g_set_prgname("ciscodump");
 
 	/* Initialize log handler early so we can have proper logging during startup. */
-	extcap_log_init();
+	extcap_log_init(extcap_conf);
 
 	/*
 	 * Get credential information for later use.
@@ -2352,7 +2322,7 @@ int main(int argc, char *argv[])
 		CISCODUMP_VERSION_RELEASE, help_url);
 	add_libssh_info(extcap_conf);
 	g_free(help_url);
-	extcap_base_register_interface(extcap_conf, CISCODUMP_EXTCAP_INTERFACE, "Cisco remote capture", 147, "Remote capture dependent DLT");
+	extcap_base_register_interface_ext(extcap_conf, CISCODUMP_EXTCAP_INTERFACE, "Cisco remote capture", 147, NULL, "Remote capture dependent DLT", EXTCAP_CONTROL_QUIT);
 	if (!extcap_base_register_graceful_shutdown_cb(extcap_conf, graceful_shutdown_cb)) {
 		ret = EXIT_FAILURE;
 		goto end;
@@ -2371,15 +2341,7 @@ int main(int argc, char *argv[])
 
 	extcap_help_add_option(extcap_conf, "--help", "print this help");
 	extcap_help_add_option(extcap_conf, "--version", "print the version");
-	extcap_help_add_option(extcap_conf, "--remote-host <host>", "the remote SSH host");
-	extcap_help_add_option(extcap_conf, "--remote-port <port>", "the remote SSH port (default: 22)");
-	extcap_help_add_option(extcap_conf, "--remote-username <username>", "the remote SSH username (default: the current user)");
-	extcap_help_add_option(extcap_conf, "--remote-password <password>", "the remote SSH password. "
-		"If not specified, ssh-agent and ssh-key are used");
-	extcap_help_add_option(extcap_conf, "--sshkey <public key path>", "the path of the ssh key");
-	extcap_help_add_option(extcap_conf, "--sshkey-passphrase <public key passphrase>", "the passphrase to unlock public ssh");
-	extcap_help_add_option(extcap_conf, "--proxycommand <proxy command>", "the command to use as proxy for the ssh connection");
-	extcap_help_add_option(extcap_conf, "--ssh-sha1", "support keys and key exchange using SHA-1 (deprecated)");
+	ssh_base_add_help_options(extcap_conf);
 	extcap_help_add_option(extcap_conf, "--remote-interface <iface>", "the remote capture interface");
 	extcap_help_add_option(extcap_conf, "--remote-filter <filter>", "a filter for remote capture "
 		"(default: don't capture data for all interfaces IPs)");
@@ -2446,6 +2408,10 @@ int main(int argc, char *argv[])
 
 		case OPT_SSH_SHA1:
 			ssh_params->ssh_sha1 = true;
+			break;
+
+		case OPT_UPDATE_KNOWN_HOSTS:
+			ssh_params->update_known_hosts = true;
 			break;
 
 		case OPT_REMOTE_INTERFACE:

@@ -31,6 +31,8 @@
 #include <epan/expert.h>
 #include <epan/asn1.h>
 #include <epan/tfs.h>
+#include <epan/proto_data.h>
+#include <epan/prefs.h>
 
 #include <wsutil/str_util.h>
 #include <wsutil/array.h>
@@ -632,6 +634,10 @@ static int hf_gsm_a_bssmap_trace_reference;
 static int hf_gsm_a_bssmap_trace_omc_id;
 static int hf_gsm_a_bssmap_be_rnc_id;
 static int hf_gsm_a_bssmap_apdu_protocol_id;
+static int hf_gsm_a_bssmap_segmentation_spare_bits;
+static int hf_gsm_a_bssmap_segment_number;
+static int hf_gsm_a_bssmap_msg_id;
+static int hf_gsm_a_bssmap_segmentation_info;
 static int hf_gsm_a_bssmap_periodicity;
 static int hf_gsm_a_bssmap_sm;
 static int hf_gsm_a_bssmap_tarr;
@@ -786,6 +792,8 @@ static int hf_gsm_a_bssmap_layer3_message_contents;
 static int hf_gsm_a_bssmap_forward_indicator;
 
 static expert_field ei_gsm_a_bssmap_extraneous_data;
+static expert_field ei_gsm_a_bssmap_fe_nesting;
+static expert_field ei_gsm_a_bssmap_fe_len_too_long;
 static expert_field ei_gsm_a_bssmap_not_decoded_yet;
 static expert_field ei_gsm_a_bssap_unknown_codec;
 static expert_field ei_gsm_a_bssmap_bogus_length;
@@ -800,9 +808,9 @@ static int ett_bss_to_bss_info;
 
 static dissector_handle_t gsm_bsslap_handle;
 static dissector_handle_t dtap_handle;
-static dissector_handle_t bssgp_handle;
-static dissector_handle_t rrc_handle;
-static dissector_handle_t bicc_mst_handle;
+//static dissector_handle_t bssgp_handle;
+//static dissector_handle_t rrc_handle;
+//static dissector_handle_t bicc_mst_handle;
 static dissector_handle_t bssmap_handle;
 
 static proto_tree *g_tree;
@@ -1109,17 +1117,15 @@ be_res_avail(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_, uint32_t o
     uint32_t curr_offset;
     uint16_t value;
     int     i;
-    proto_item* ti;
 
     curr_offset = offset;
 
     for (i=0; i < 5; i++) {
-        value = tvb_get_ntohl(tvb, curr_offset);
-        ti = proto_tree_add_uint_format(tree, hf_gsm_a_bssmap_full_rate_channels_available, tvb, curr_offset, 2, value, "Number of full rate channels available in band %u %u",i+1,value);
-        proto_item_set_len(ti, len);
+        value = tvb_get_ntohs(tvb, curr_offset);
+        proto_tree_add_uint_format(tree, hf_gsm_a_bssmap_full_rate_channels_available, tvb, curr_offset, 2, value, "Number of full rate channels available in band %u %u",i+1,value);
         curr_offset+=2;
-        ti = proto_tree_add_uint_format(tree, hf_gsm_a_bssmap_half_rate_channels_available, tvb, curr_offset, 2, value, "Number of half rate channels available in band %u %u",i+1, value);
-        proto_item_set_len(ti, len);
+        value = tvb_get_ntohs(tvb, curr_offset);
+        proto_tree_add_uint_format(tree, hf_gsm_a_bssmap_half_rate_channels_available, tvb, curr_offset, 2, value, "Number of half rate channels available in band %u %u",i+1, value);
         curr_offset+=2;
     }
 
@@ -1852,7 +1858,10 @@ be_cell_id_type(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t of
                     g_free(str);
                 }
             }
-            break;
+            if (disc != 0x0c) {
+                break;
+            }
+            /* FALLTHRU */
         }
 
         if ((disc == 0x04) || (disc == 0x05) || (disc == 0x08)) break;
@@ -2252,7 +2261,9 @@ be_cell_id_list_seg(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_
     /* Cell identification discriminator */
     proto_tree_add_item(tree, hf_gsm_a_bssap_cell_id_list_seg_cell_id_disc, tvb, curr_offset, 1, ENC_BIG_ENDIAN);
     curr_offset++;
-    proto_tree_add_expert(tree, pinfo, &ei_gsm_a_bssmap_not_decoded_yet, tvb, curr_offset, len-2);
+    if (len > 2) {
+        proto_tree_add_expert(tree, pinfo, &ei_gsm_a_bssmap_not_decoded_yet, tvb, curr_offset, len-2);
+    }
 
 
     return len;
@@ -2273,7 +2284,9 @@ be_cell_id_lst_seg_f_est_cells(tvbuff_t *tvb, proto_tree *tree, packet_info *pin
     proto_tree_add_item(tree, hf_gsm_a_bssap_cell_id_list_seg_cell_id_disc, tvb, curr_offset, 1, ENC_BIG_ENDIAN);
     curr_offset++;
 
-    proto_tree_add_expert(tree, pinfo, &ei_gsm_a_bssmap_not_decoded_yet, tvb, curr_offset, len-1);
+    if (len > 1) {
+        proto_tree_add_expert(tree, pinfo, &ei_gsm_a_bssmap_not_decoded_yet, tvb, curr_offset, len-1);
+    }
 
 
     return len;
@@ -2293,7 +2306,9 @@ be_cell_id_lst_seg_f_cell_tb_est(tvbuff_t *tvb, proto_tree *tree, packet_info *p
     proto_tree_add_item(tree, hf_gsm_a_bssap_cell_id_list_seg_cell_id_disc, tvb, curr_offset, 1, ENC_BIG_ENDIAN);
     curr_offset++;
 
-    proto_tree_add_expert(tree, pinfo, &ei_gsm_a_bssmap_not_decoded_yet, tvb, curr_offset, len-1);
+    if (len > 1) {
+        proto_tree_add_expert(tree, pinfo, &ei_gsm_a_bssmap_not_decoded_yet, tvb, curr_offset, len-1);
+    }
 
 
     return len;
@@ -2316,7 +2331,9 @@ be_cell_id_lst_seg_f_rel_cell(tvbuff_t *tvb, proto_tree *tree, packet_info *pinf
     proto_tree_add_item(tree, hf_gsm_a_bssap_cell_id_list_seg_cell_id_disc, tvb, curr_offset, 1, ENC_BIG_ENDIAN);
     curr_offset++;
 
-    proto_tree_add_expert(tree, pinfo, &ei_gsm_a_bssmap_not_decoded_yet, tvb, curr_offset, len-1);
+    if (len > 1) {
+        proto_tree_add_expert(tree, pinfo, &ei_gsm_a_bssmap_not_decoded_yet, tvb, curr_offset, len-1);
+    }
 
 
     return len;
@@ -2336,7 +2353,9 @@ be_cell_id_lst_seg_f_not_est_cell(tvbuff_t *tvb, proto_tree *tree, packet_info *
     proto_tree_add_item(tree, hf_gsm_a_bssap_cell_id_list_seg_cell_id_disc, tvb, curr_offset, 1, ENC_BIG_ENDIAN);
     curr_offset++;
 
-    proto_tree_add_expert(tree, pinfo, &ei_gsm_a_bssmap_not_decoded_yet, tvb, curr_offset, len-1);
+    if (len > 1) {
+        proto_tree_add_expert(tree, pinfo, &ei_gsm_a_bssmap_not_decoded_yet, tvb, curr_offset, len-1);
+    }
 
 
     return len;
@@ -2386,7 +2405,9 @@ be_cic_list(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_, uint32_t of
     curr_offset = offset;
 
     proto_tree_add_item(tree, hf_gsm_a_bssap_cic_list_range, tvb, curr_offset, 1, ENC_BIG_ENDIAN);
-    proto_tree_add_item(tree, hf_gsm_a_bssap_cic_list_status, tvb, (curr_offset+1), (len-1), ENC_NA);
+    if (len > 1) {
+        proto_tree_add_item(tree, hf_gsm_a_bssap_cic_list_status, tvb, (curr_offset+1), (len-1), ENC_NA);
+    }
 
     return len;
 }
@@ -2744,9 +2765,7 @@ be_cct_pool(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_, uint32_t of
 
     curr_offset = offset;
 
-    oct = tvb_get_uint8(tvb, curr_offset);
-
-    ti = proto_tree_add_item(tree, hf_gsm_a_bssmap_circuit_pool_number, tvb, curr_offset, 1, ENC_NA);
+    ti = proto_tree_add_item_ret_uint8(tree, hf_gsm_a_bssmap_circuit_pool_number, tvb, curr_offset, 1, ENC_NA, &oct);
     if (oct <= 50)
     {
         /* No extra string */
@@ -3247,14 +3266,32 @@ be_ret_err_cause(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t o
  * 3.2.2.74 Segmentation
  * Segmentation element of 3GPP TS 49.031 BSSAP-LE.
  */
+
+static const true_false_string tfs_gsm_a_bssmap_segmented = { "non-final segment of a segmented message", "final segment of a segmented message" };
+
 static uint16_t
-be_seg(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t offset, unsigned len _U_, char *add_string _U_, int string_len _U_)
+be_seg(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_, uint32_t offset, unsigned len, char *add_string _U_, int string_len _U_)
 {
     uint32_t curr_offset;
 
     curr_offset = offset;
-
-    proto_tree_add_expert(tree, pinfo, &ei_gsm_a_bssmap_not_decoded_yet, tvb, curr_offset, len);
+    /* There are two options for the coding of the Segmentation and Message Information portion;
+     * 1 octet containing segmentation information only and 3 octets containing segmentation and message information.
+     */
+    /* Octet 3	Spare	S	Segment Number */
+    static int* const oct3_flags[] = {
+        &hf_gsm_a_bssmap_segmentation_spare_bits,
+        &hf_gsm_a_bssmap_segmentation_info,
+        &hf_gsm_a_bssmap_segment_number,
+        NULL
+    };
+    proto_tree_add_bitmask_list(tree, tvb, curr_offset, 1, oct3_flags, ENC_NA);
+    curr_offset++;
+    if (len >= 3) {
+        /* Octet 4-5	Message ID */
+        proto_tree_add_item(tree, hf_gsm_a_bssmap_msg_id, tvb, curr_offset, 2, ENC_BIG_ENDIAN);
+        //curr_offset += 2;
+    }
 
     return len;
 }
@@ -3350,7 +3387,9 @@ be_geran_cls_m(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t off
     if (len > 2) {
         de_sup_codec_list(tvb, tree, pinfo, curr_offset, (len-2), NULL, 0);
     }
-    curr_offset += len-2;
+    if (len > 2) {
+        curr_offset += len-2;
+    }
     proto_tree_add_bits_item(tree, hf_gsm_a_bssmap_spare_bits, tvb, curr_offset<<3, 5, ENC_BIG_ENDIAN);
     proto_tree_add_item(tree, hf_gsm_a_bssmap_max_nb_traffic_chan, tvb, curr_offset, 1, ENC_BIG_ENDIAN);
     curr_offset++;
@@ -3608,7 +3647,9 @@ be_talker_id(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_, uint32_t o
     proto_tree_add_bits_item(tree, hf_gsm_a_bssmap_spare_bits, tvb, curr_offset<<3, 5, ENC_BIG_ENDIAN);
     proto_tree_add_item(tree, hf_gsm_a_bssmap_filler_bits, tvb, curr_offset, 1, ENC_BIG_ENDIAN);
     curr_offset++;
-    proto_tree_add_item(tree, hf_gsm_a_bssmap_talker_identity_field, tvb, curr_offset, len-1, ENC_NA);
+    if (len > 1) {
+        proto_tree_add_item(tree, hf_gsm_a_bssmap_talker_identity_field, tvb, curr_offset, len-1, ENC_NA);
+    }
 
     return len;
 }
@@ -3865,8 +3906,7 @@ be_aoip_trans_lay_add(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint3
             proto_tree_add_expert_format(tree, pinfo, &ei_gsm_a_bssmap_bogus_length, tvb, curr_offset, len, "Bogus length %u",len);
             return len;
     }
-    proto_tree_add_item(tree, hf_gsm_a_bssmap_aoip_trans_port, tvb, curr_offset, 2, ENC_BIG_ENDIAN);
-    rtp_port = tvb_get_ntohs(tvb,curr_offset);
+    proto_tree_add_item_ret_uint16(tree, hf_gsm_a_bssmap_aoip_trans_port, tvb, curr_offset, 2, ENC_BIG_ENDIAN, &rtp_port);
     curr_offset+=2;
 
     switch (addr_type) {
@@ -4092,8 +4132,8 @@ be_speech_codec_lst(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_
                 consumed+=2;
                 break;
         }
+        proto_item_set_len(item, consumed);
     }
-    proto_item_set_len(item, consumed);
     return len;
 }
 /*
@@ -4242,8 +4282,8 @@ be_speech_codec(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t of
                 consumed+=2;
                 break;
         }
+        proto_item_set_len(item, consumed);
     }
-    proto_item_set_len(item, consumed);
     return len;
 }
 /*
@@ -4985,7 +5025,18 @@ be_fe_cell_load_info_group(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, 
 
     curr_offset = offset;
     curr_offset += be_cell_id(tvb, tree, pinfo, curr_offset, len, NULL, 0);
+    if (curr_offset - offset >= len) {
+        /* The cell id used up the whole element */
+        return curr_offset-offset;
+    }
+    if (pinfo->dissection_depth >= 32 ||
+        pinfo->dissection_depth + 16 >= prefs.gui_max_tree_depth) {
+        proto_tree_add_expert(tree, pinfo, &ei_gsm_a_bssmap_fe_nesting, tvb, curr_offset, len + offset - curr_offset);
+        return len;
+    }
+    increment_dissection_depth(pinfo);
     curr_offset += be_field_element_dissect(tvb, tree, pinfo, curr_offset, len + offset - curr_offset, NULL, 0);
+    decrement_dissection_depth(pinfo);
 
     return curr_offset-offset;
 }
@@ -5121,6 +5172,13 @@ be_field_element_dissect(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, ui
 
         if (!str)
             str = "Unknown";
+
+        /* The field element must fit in the enclosing element */
+        if (ie_len > len - (curr_offset - offset)) {
+            proto_tree_add_expert_format(tree, pinfo, &ei_gsm_a_bssmap_fe_len_too_long, tvb, ie_id_off, curr_offset - ie_id_off,
+                "Field Element length %u exceeds the %u octets left", ie_len, len - (curr_offset - offset));
+            ie_len = len - (curr_offset - offset);
+        }
 
         /* Add subtree */
         bss_to_bss_tree = proto_tree_add_subtree_format(tree, tvb, ie_id_off, ie_len + 1 + len_len, ett_bss_to_bss_info, NULL, "%s", str);
@@ -6886,7 +6944,14 @@ bssmap_conn_oriented(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32
     ELEM_MAND_TLV_E(BE_APDU, GSM_A_PDU_TYPE_BSSMAP, BE_APDU, NULL, ei_gsm_a_bssmap_missing_mandatory_element);
 
     ELEM_OPT_TLV(BE_SEG, GSM_A_PDU_TYPE_BSSMAP, BE_SEG, NULL);
-
+    /* Multilateration Positioning Method	Multilateration Positioning Method	C (Note 2)	TLV	2
+     * Cell Identifier 	Cell Identifier	C (Note 3)	TLV	7
+     * Multilateration Timing Advance	Multilateration Timing Advance	C (Note 3)	TV	3
+     * MS Sync Accuracy	MS Sync Accuracy	C (Note 4)	TV	2
+     * BTS Reception Accuracy Level	BTS Reception Accuracy Level	C (Note 3)	TV	2
+     * Short ID	Short ID	C (Note 5)	TV	2
+     * Random ID	Random ID	C (Note 4)	TV	3
+     */
     EXTRANEOUS_DATA_CHECK(curr_len, 0, pinfo, &ei_gsm_a_bssmap_extraneous_data);
 }
 
@@ -7522,9 +7587,7 @@ static void (* const bssmap_msg_fcn[])(tvbuff_t *tvb, proto_tree *tree, packet_i
 static int
 dissect_bssmap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
 {
-    static gsm_a_tap_rec_t  tap_rec[4];
-    static gsm_a_tap_rec_t  *tap_p;
-    static unsigned   tap_current = 0;
+    gsm_a_tap_rec_t  *tap_p;
     uint8_t           oct;
     uint32_t          offset, saved_offset;
     uint32_t          len;
@@ -7543,12 +7606,10 @@ dissect_bssmap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
     /*
      * set tap record pointer
      */
-    tap_current++;
-    if (tap_current >= 4)
-    {
-        tap_current = 0;
-    }
-    tap_p = &tap_rec[tap_current];
+    tap_p = wmem_new0(pinfo->pool, gsm_a_tap_rec_t);
+
+    /* An earlier exception may have left the association set */
+    sccp_assoc = NULL;
 
 
     offset = 0;
@@ -7621,13 +7682,23 @@ dissect_bssmap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
         proto_tree_add_bytes_format(bssmap_tree, hf_gsm_a_bssmap_message_elements,
             tvb, offset, len - offset, NULL, "Message Elements");
     }else{
-        if (sccp_msg_p && ((sccp_msg_p->data.co.assoc->app_info & 0xCD00) == 0xCD00)) {
-            cell_discriminator = sccp_msg_p->data.co.assoc->app_info & 0xFF;
-        }else{
+        if (sccp_msg_p && !PINFO_FD_VISITED(pinfo)) {
+            if ((sccp_msg_p->data.co.assoc->app_info & 0xCD00) == 0xCD00) {
+                cell_discriminator = sccp_msg_p->data.co.assoc->app_info & 0xFF;
+            } else {
+                cell_discriminator = 0xFF;
+            }
+            /* Keep the value this frame started with for later passes */
+            p_add_proto_data(wmem_file_scope(), pinfo, proto_a_bssmap, pinfo->curr_layer_num,
+                             GUINT_TO_POINTER((unsigned)cell_discriminator | 0x100));
+        } else if (sccp_msg_p) {
+            void *saved = p_get_proto_data(wmem_file_scope(), pinfo, proto_a_bssmap, pinfo->curr_layer_num);
+            cell_discriminator = saved ? (uint8_t)(GPOINTER_TO_UINT(saved) & 0xFF) : 0xFF;
+        } else {
             cell_discriminator = 0xFF;
         }
         (*bssmap_msg_fcn[idx])(tvb, bssmap_tree, pinfo, offset, len - offset);
-        if (sccp_msg_p) {
+        if (sccp_msg_p && !PINFO_FD_VISITED(pinfo)) {
             sccp_msg_p->data.co.assoc->app_info = cell_discriminator | 0xCDF0;
         }
     }
@@ -7845,6 +7916,26 @@ proto_register_gsm_a_bssmap(void)
         { "Protocol ID", "gsm_a.bssmap.apdu_protocol_id",
         FT_UINT8, BASE_DEC, VALS(gsm_a_apdu_protocol_id_strings), 0x0,
         "APDU embedded protocol id", HFILL }
+    },
+    { &hf_gsm_a_bssmap_segmentation_spare_bits ,
+        { "Spare bits", "gsm_a.bssmap.segmentation_spare_bits",
+        FT_UINT8, BASE_HEX, NULL, 0xe0,
+        NULL, HFILL }
+    },
+    { &hf_gsm_a_bssmap_segmentation_info,
+        { "Segmentation indicator", "gsm_a.bssmap.segmentation_indicator",
+        FT_BOOLEAN, 8, TFS(&tfs_gsm_a_bssmap_segmented), 0x10,
+        NULL, HFILL }
+    },
+    { &hf_gsm_a_bssmap_segment_number,
+        { "Segment Number", "gsm_a.bssmap.segment_number",
+        FT_UINT8, BASE_DEC, NULL, 0x0f,
+        NULL, HFILL }
+    },
+    { &hf_gsm_a_bssmap_msg_id,
+        { "Message ID", "gsm_a.bssmap.msg_id",
+        FT_UINT16, BASE_DEC, NULL, 0x0,
+        NULL, HFILL }
     },
     { &hf_gsm_a_bssmap_periodicity,
         { "Periodicity", "gsm_a.bssmap.periodicity",
@@ -8367,8 +8458,8 @@ proto_register_gsm_a_bssmap(void)
       /* Generated from convert_proto_tree_add_text.pl */
       { &hf_gsm_a_bssmap_pcm_multiplexer, { "PCM Multiplexer", "gsm_a_bssmap.pcm_multiplexer", FT_UINT16, BASE_DEC, NULL, 0xffe0, NULL, HFILL }},
       { &hf_gsm_a_bssmap_timeslot, { "Timeslot", "gsm_a_bssmap.timeslot", FT_UINT16, BASE_DEC, NULL, 0x001f, NULL, HFILL }},
-      { &hf_gsm_a_bssmap_full_rate_channels_available, { "Number of full rate channels available in band", "gsm_a_bssmap.full_rate_channels_available", FT_UINT32, BASE_DEC, NULL, 0x0, NULL, HFILL }},
-      { &hf_gsm_a_bssmap_half_rate_channels_available, { "Number of half rate channels available in band", "gsm_a_bssmap.half_rate_channels_available", FT_UINT32, BASE_DEC, NULL, 0x0, NULL, HFILL }},
+      { &hf_gsm_a_bssmap_full_rate_channels_available, { "Number of full rate channels available in band", "gsm_a_bssmap.full_rate_channels_available", FT_UINT16, BASE_DEC, NULL, 0x0, NULL, HFILL }},
+      { &hf_gsm_a_bssmap_half_rate_channels_available, { "Number of half rate channels available in band", "gsm_a_bssmap.half_rate_channels_available", FT_UINT16, BASE_DEC, NULL, 0x0, NULL, HFILL }},
       { &hf_gsm_a_bssmap_cause_class, { "Cause Class", "gsm_a_bssmap.cause_class", FT_UINT8, BASE_DEC, VALS(cause_class_vals), 0x70, NULL, HFILL }},
       { &hf_gsm_a_bssmap_national_cause, { "National Cause", "gsm_a_bssmap.national_cause", FT_UINT8, BASE_DEC, NULL, 0x0f, NULL, HFILL }},
       { &hf_gsm_a_bssmap_cause_value, { "Cause Value", "gsm_a_bssmap.cause_value", FT_UINT8, BASE_DEC, NULL, 0x0, NULL, HFILL }},
@@ -8417,6 +8508,8 @@ proto_register_gsm_a_bssmap(void)
     expert_module_t* expert_gsm_a_bssmap;
 
     static ei_register_info ei[] = {
+        { &ei_gsm_a_bssmap_fe_nesting, { "gsm_a_bssmap.fe_nesting", PI_MALFORMED, PI_ERROR, "Field Element nesting too deep", EXPFILL }},
+        { &ei_gsm_a_bssmap_fe_len_too_long, { "gsm_a_bssmap.fe_len_too_long", PI_MALFORMED, PI_ERROR, "Field Element length exceeds the enclosing element", EXPFILL }},
         { &ei_gsm_a_bssmap_extraneous_data, { "gsm_a_bssmap.extraneous_data", PI_PROTOCOL, PI_NOTE, "Extraneous Data, dissector bug or later version spec (report to wireshark.org)", EXPFILL }},
         { &ei_gsm_a_bssmap_not_decoded_yet, { "gsm_a_bssmap.not_decoded_yet", PI_UNDECODED, PI_WARN, "Not decoded yet", EXPFILL }},
         { &ei_gsm_a_bssap_unknown_codec, { "gsm_a_bssmap.unknown_codec", PI_PROTOCOL, PI_WARN, "Unknown codec - the rest of the dissection my be suspect", EXPFILL }},
@@ -8470,9 +8563,9 @@ proto_reg_handoff_gsm_a_bssmap(void)
 
     dtap_handle       = find_dissector_add_dependency("gsm_a_dtap", proto_a_bssmap);
     gsm_bsslap_handle = find_dissector_add_dependency("gsm_bsslap", proto_a_bssmap);
-    bssgp_handle      = find_dissector_add_dependency("bssgp", proto_a_bssmap);
-    rrc_handle        = find_dissector_add_dependency("rrc", proto_a_bssmap);
-    bicc_mst_handle   = find_dissector_add_dependency("bicc_mst", proto_a_bssmap);
+    /* bssgp_handle = */ find_dissector_add_dependency("bssgp", proto_a_bssmap);
+    /* rrc_handle = */ find_dissector_add_dependency("rrc", proto_a_bssmap);
+    /* bicc_mst_handle = */ find_dissector_add_dependency("bicc_mst", proto_a_bssmap);
 }
 
 /*

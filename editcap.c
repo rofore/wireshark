@@ -58,7 +58,6 @@
 #include <wsutil/privileges.h>
 #include <wsutil/strnatcmp.h>
 #include <wsutil/str_util.h>
-#include <cli_main.h>
 #include <wsutil/version_info.h>
 #include <wsutil/pint.h>
 #include <wsutil/strtoi.h>
@@ -160,6 +159,8 @@ static bool                   dup_detect;
 static bool                   dup_detect_by_time;
 static bool                   skip_radiotap;
 static bool                   discard_all_secrets;
+static bool                   discard_name_resolution;
+static bool                   discard_process_info;
 static bool                   discard_cap_comments;
 static bool                   set_unused;
 static bool                   discard_pkt_comments;
@@ -179,6 +180,7 @@ static const struct {
     { "wg",     SECRETS_TYPE_WIREGUARD },
     { "opcua",  SECRETS_TYPE_OPCUA },
     { "esp",    SECRETS_TYPE_ESP },
+    { "krb5",   SECRETS_TYPE_KRB5 },
 };
 
 static unsigned find_dct2000_real_data(const uint8_t *buf);
@@ -1002,26 +1004,42 @@ sctp_split_and_write(wtap_dumper *pdh, wtap_rec *rec, int *write_err,
             wtap_rec new_rec;
             uint16_t new_ip_total_len;
 
+            /*
+             * Handle truncated captures: if the chunk extends beyond
+             * the captured data, only copy what was actually captured.
+             * Set caplen to reflect the truncated size while len
+             * reflects the full on-wire size.
+             */
+            unsigned chunk_captured = chunk_len;
+            if (chunk_offset + chunk_len > caplen) {
+                if (chunk_offset >= caplen)
+                    chunk_captured = 0;
+                else
+                    chunk_captured = caplen - chunk_offset;
+            }
+            unsigned new_caplen = headers_len + chunk_captured;
+
             wtap_rec_init(&new_rec, new_pkt_len);
             new_rec.rec_type = REC_TYPE_PACKET;
             new_rec.presence_flags = rec->presence_flags;
             new_rec.ts = rec->ts;
             new_rec.tsprec = rec->tsprec;
-            new_rec.rec_header.packet_header.caplen = new_pkt_len;
+            new_rec.rec_header.packet_header.caplen = new_caplen;
             new_rec.rec_header.packet_header.len = new_pkt_len;
             new_rec.rec_header.packet_header.pkt_encap = rec->rec_header.packet_header.pkt_encap;
             new_rec.rec_header.packet_header.interface_id = rec->rec_header.packet_header.interface_id;
             new_rec.rec_header.packet_header.pseudo_header = rec->rec_header.packet_header.pseudo_header;
 
-            ws_buffer_assure_space(&new_rec.data, new_pkt_len);
+            ws_buffer_assure_space(&new_rec.data, new_caplen);
             new_buf = ws_buffer_start_ptr(&new_rec.data);
 
             /* Copy Eth + IP + SCTP common header */
             memcpy(new_buf, buf, headers_len);
-            /* Copy this DATA chunk */
-            memcpy(new_buf + headers_len, buf + chunk_offset, chunk_len);
+            /* Copy this DATA chunk (only the captured portion) */
+            if (chunk_captured > 0)
+                memcpy(new_buf + headers_len, buf + chunk_offset, chunk_captured);
 
-            /* Fix IP total length */
+            /* Fix IP total length (reflects full on-wire size) */
             new_ip_total_len = (uint16_t)(new_pkt_len - ip_hdr_offset);
             new_buf[ip_hdr_offset + 2] = (uint8_t)(new_ip_total_len >> 8);
             new_buf[ip_hdr_offset + 3] = (uint8_t)(new_ip_total_len & 0xFF);
@@ -1030,7 +1048,7 @@ sctp_split_and_write(wtap_dumper *pdh, wtap_rec *rec, int *write_err,
             new_buf[ip_hdr_offset + 10] = 0;
             new_buf[ip_hdr_offset + 11] = 0;
 
-            ws_buffer_increase_length(&new_rec.data, new_pkt_len);
+            ws_buffer_increase_length(&new_rec.data, new_caplen);
 
             /* Add comment with original frame number */
             {
@@ -1174,6 +1192,14 @@ print_usage(FILE *output)
     fprintf(output, "                         when writing the output file.  Does not discard\n");
     fprintf(output, "                         secrets added by \"--inject-secrets\" in the same\n");
     fprintf(output, "                         command line.\n");
+    fprintf(output, "  --discard-process-info\n");
+    fprintf(output, "                         Discard the process information from the input file\n");
+    fprintf(output, "                         when writing the output file: the blocks describing\n");
+    fprintf(output, "                         processes and the options of the packets that refer\n");
+    fprintf(output, "                         to them.\n");
+    fprintf(output, "  --discard-name-resolution\n");
+    fprintf(output, "                         Discard all name resolution records from the input\n");
+    fprintf(output, "                         file when writing the output file.\n");
     fprintf(output, "  --capture-comment <comment>\n");
     fprintf(output, "                         Add a capture file comment, if supported.\n");
     fprintf(output, "  --discard-capture-comment\n");
@@ -1423,8 +1449,10 @@ process_new_idbs(wtap *wth, wtap_dumper *pdh, GArray *idbs_seen,
              * Add this possibly-modified IDB to the file to which
              * we're currently writing.
              */
-            if (!wtap_dump_add_idb(pdh, if_data_copy, err, err_info))
+            if (!wtap_dump_add_idb(pdh, if_data_copy, err, err_info)) {
+                wtap_block_unref(if_data_copy);
                 return false;
+            }
 
             /*
              * Release the copy - wtap_dump_add_idb() makes its own copy.
@@ -1459,7 +1487,6 @@ extract_secrets(wtap *wth, char* filename, int *err, char **err_info)
          * Probably more confusing than it's worth, because a user might
          * not know if a DSB is at the end of the file.
          */
-        wtap_rec_reset(&read_rec);
     }
     wtap_rec_cleanup(&read_rec);
 
@@ -1543,6 +1570,8 @@ main(int argc, char *argv[])
 #define LONGOPT_EXTRACT_SECRETS          LONGOPT_BASE_APPLICATION+11
 #define LONGOPT_COMPRESS                 LONGOPT_BASE_APPLICATION+12
 #define LONGOPT_SCTP_SPLIT               LONGOPT_BASE_APPLICATION+13
+#define LONGOPT_DISCARD_NAME_RESOLUTION  LONGOPT_BASE_APPLICATION+14
+#define LONGOPT_DISCARD_PROCESS_INFO     LONGOPT_BASE_APPLICATION+15
 
     static const struct ws_option long_options[] = {
         {"novlan", ws_no_argument, NULL, LONGOPT_NO_VLAN},
@@ -1550,6 +1579,8 @@ main(int argc, char *argv[])
         {"seed", ws_required_argument, NULL, LONGOPT_SEED},
         {"inject-secrets", ws_required_argument, NULL, LONGOPT_INJECT_SECRETS},
         {"discard-all-secrets", ws_no_argument, NULL, LONGOPT_DISCARD_ALL_SECRETS},
+        {"discard-name-resolution", ws_no_argument, NULL, LONGOPT_DISCARD_NAME_RESOLUTION},
+        {"discard-process-info", ws_no_argument, NULL, LONGOPT_DISCARD_PROCESS_INFO},
         {"help", ws_no_argument, NULL, 'h'},
         {"version", ws_no_argument, NULL, 'v'},
         {"capture-comment", ws_required_argument, NULL, LONGOPT_CAPTURE_COMMENT},
@@ -1717,6 +1748,18 @@ main(int argc, char *argv[])
         case LONGOPT_DISCARD_ALL_SECRETS:
         {
             discard_all_secrets = true;
+            break;
+        }
+
+        case LONGOPT_DISCARD_NAME_RESOLUTION:
+        {
+            discard_name_resolution = true;
+            break;
+        }
+
+        case LONGOPT_DISCARD_PROCESS_INFO:
+        {
+            discard_process_info = true;
             break;
         }
 
@@ -2250,6 +2293,14 @@ main(int argc, char *argv[])
         wtap_dump_params_discard_decryption_secrets(&params);
     }
 
+    if (discard_name_resolution) {
+        wtap_dump_params_discard_name_resolution(&params);
+    }
+
+    if (discard_process_info) {
+        wtap_dump_params_discard_process_info(&params);
+    }
+
     /*
      * Discard capture file comments.
      */
@@ -2725,6 +2776,24 @@ main(int argc, char *argv[])
                 }
             }
 
+            /*
+             * Discard the process information of the packet when writing:
+             * the standard option, and the Darwin ones that refer to a
+             * process, as the blocks they refer to are being discarded.
+             */
+            if (discard_process_info && read_rec.block != NULL) {
+                /* The standard option can appear several times, the Darwin ones once. */
+                while (WTAP_OPTTYPE_SUCCESS == wtap_block_remove_nth_option_instance(read_rec.block, OPT_PKT_PROCIDTHRDID, 0)) {
+                    read_rec.block_was_modified = true;
+                }
+                if (WTAP_OPTTYPE_SUCCESS == wtap_block_remove_option(read_rec.block, OPT_PKT_DARWIN_PIB_ID)) {
+                    read_rec.block_was_modified = true;
+                }
+                if (WTAP_OPTTYPE_SUCCESS == wtap_block_remove_option(read_rec.block, OPT_PKT_DARWIN_EFFECTIVE_PIB_ID)) {
+                    read_rec.block_was_modified = true;
+                }
+            }
+
             /* Find a packet comment we may need to write */
             if (frames_user_comments) {
                 const char *comment =
@@ -2819,7 +2888,6 @@ main(int argc, char *argv[])
             written_count++;
         }
         count++;
-        wtap_rec_reset(&read_rec);
     }
 
     if (verbose)

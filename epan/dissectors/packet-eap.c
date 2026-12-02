@@ -17,6 +17,7 @@
 #include <epan/expert.h>
 #include <epan/proto_data.h>
 #include <wsutil/strtoi.h>
+#include <wsutil/wsjson.h>
 
 #include "packet-eap.h"
 #include "packet-eapol.h"
@@ -51,6 +52,9 @@ static int hf_eap_notification;
 static int hf_eap_md5_value_size;
 static int hf_eap_md5_value;
 static int hf_eap_md5_extra_data;
+
+static int hf_eap_gtc_challenge;
+static int hf_eap_gtc_response;
 
 static int hf_eap_sim_subtype;
 static int hf_eap_sim_reserved;
@@ -156,6 +160,12 @@ static int hf_eap_gpsk_pd_payload;
 static int hf_eap_gpsk_payload_mac;
 static int hf_eap_gpsk_failure_code;
 
+static int hf_eap_noob_type;
+static int hf_eap_noob_peer_id;
+static int hf_eap_noob_peer_state;
+static int hf_eap_noob_error_code;
+static int hf_eap_noob_error_info;
+
 static int hf_eap_msauth_tlv_mandatory;
 static int hf_eap_msauth_tlv_reserved;
 static int hf_eap_msauth_tlv_type;
@@ -190,6 +200,7 @@ static expert_field ei_eap_identity_invalid;
 static expert_field ei_eap_retransmission;
 static expert_field ei_eap_bad_length;
 static expert_field ei_eap_tls_fragment_missing;
+static expert_field ei_eap_noob_invalid_json;
 
 static dissector_table_t eap_expanded_type_dissector_table;
 
@@ -201,6 +212,7 @@ static dissector_handle_t peap_handle;
 static dissector_handle_t teap_handle;
 
 static dissector_handle_t ike_handle;
+static dissector_handle_t json_handle;
 
 const value_string eap_code_vals[] = {
   { EAP_REQUEST,  "Request" },
@@ -277,6 +289,7 @@ static const value_string eap_type_vals[] = {
     {  52,         "Password EAP (EAP-pwd)" },
     {  53,         "Encrypted Key Exchange v1 EAP (EAP-EKEv1)" },
     {  55,         "Tunneled EAP protocol" },
+    {  56,         "Nimble Out-of-Band Authentication EAP (EAP-NOOB)" },
     { 254,         "Expanded Type" },
     { 255,         "Experimental" },
     { 0,           NULL }
@@ -553,6 +566,53 @@ static const value_string eap_gpsk_failure_code_vals[] = {
   { 0, NULL }
 };
 
+/* EAP-NOOB Message Types (RFC 9140, Section 5.2) */
+static const value_string eap_noob_type_vals[] = {
+    { 0, "Error notification" },
+    { 1, "PeerId and PeerState discovery" },
+    { 2, "Initial: Version, cryptosuite, and parameter negotiation" },
+    { 3, "Initial: Exchange of ECDHE keys and nonces" },
+    { 4, "Waiting: Server has not yet received an OOB message" },
+    { 5, "Completion: NoobId discovery" },
+    { 6, "Completion: Authentication and key confirmation with HMAC" },
+    { 7, "Reconnect: Version, cryptosuite, and parameter negotiation" },
+    { 8, "Reconnect: Exchange of ECDHE keys and nonces" },
+    { 9, "Reconnect: Authentication and key confirmation with HMAC" },
+    { 0, NULL }
+};
+
+/* EAP-NOOB peer states (RFC 9140, Section 3.1, Figure 1) */
+static const value_string eap_noob_peer_state_vals[] = {
+    { 0, "Unregistered" },
+    { 1, "Waiting for OOB" },
+    { 2, "OOB Received" },
+    { 3, "Reconnecting" },
+    { 4, "Registered" },
+    { 0, NULL }
+};
+
+/* EAP-NOOB Error Codes (RFC 9140, Section 5.3) */
+static const value_string eap_noob_error_code_vals[] = {
+    { 1001, "Invalid NAI" },
+    { 1002, "Invalid message structure" },
+    { 1003, "Invalid data" },
+    { 1004, "Unexpected message type" },
+    { 1005, "Invalid ECDHE key" },
+    { 2001, "Unwanted peer" },
+    { 2002, "State mismatch, user action required" },
+    { 2003, "Unrecognized OOB message identifier" },
+    { 2004, "Unexpected peer identifier" },
+    { 3001, "No mutually supported protocol version" },
+    { 3002, "No mutually supported cryptosuite" },
+    { 3003, "No mutually supported OOB direction" },
+    { 4001, "HMAC verification failure" },
+    { 5001, "Application-specific error" },
+    { 5002, "Invalid server info" },
+    { 5003, "Invalid server URL" },
+    { 5004, "Invalid peer info" },
+    { 0, NULL }
+};
+
 #define MSAUTH_TLV_MANDATORY 0x8000
 #define MSAUTH_TLV_RESERVED  0x4000
 #define MSAUTH_TLV_TYPE      0x3FFF
@@ -818,8 +878,7 @@ dissect_eap_mschapv2(proto_tree *eap_tree, tvbuff_t *tvb, packet_info *pinfo, un
   if (left <= 0)
     return;
 
-  item = proto_tree_add_item(eap_tree, hf_eap_ms_chap_v2_length, tvb, offset, 2, ENC_BIG_ENDIAN);
-  ms_len = tvb_get_ntohs(tvb, offset);
+  item = proto_tree_add_item_ret_uint(eap_tree, hf_eap_ms_chap_v2_length, tvb, offset, 2, ENC_BIG_ENDIAN, &ms_len);
   if (ms_len != size)
     expert_add_info(pinfo, item, &ei_eap_ms_chap_v2_length);
   offset += 2;
@@ -1012,6 +1071,19 @@ dissect_eap_identity_3gpp(tvbuff_t *tvb, packet_info* pinfo, proto_tree* tree, u
     if (!realm_is_3gpp(realm_tokens, &nrealm_tokens)) {
       goto end;
     }
+
+    /* Move to the "Realm=" token (after the certificate serial number and
+     * the ',') so that the search for the '@' below cannot match inside the
+     * certificate serial number. */
+    unsigned skip = (unsigned)(strlen(tokens[0]) + 1 + strlen("CertificateSerialNumber=")
+                               + strlen(cert) + 1);
+    if (skip > size) {
+      goto end;
+    }
+    /* offset has already been advanced to the start of the certificate
+     * serial number, past the identity and "CertificateSerialNumber=". */
+    offset += (unsigned)strlen(cert) + 1;
+    size -= skip;
   } else {
     /* Check if identity string complies with ASCII character set */
     if (tvb_ascii_isprint(tvb, offset, size) == false) {
@@ -1302,8 +1374,12 @@ dissect_eap_aka(proto_tree *eap_tree, tvbuff_t *tvb, packet_info* pinfo, unsigne
         proto_tree_add_item(attr_tree, hf_eap_aka_autn, tvb, aoffset, aleft, ENC_NA);
         break;
       case AT_RES:
-        proto_tree_add_item_ret_uint(attr_tree, hf_eap_aka_res_len, tvb, aoffset, 2, ENC_BIG_ENDIAN, &actual_length);
+        pi = proto_tree_add_item_ret_uint(attr_tree, hf_eap_aka_res_len, tvb, aoffset, 2, ENC_BIG_ENDIAN, &actual_length);
         aoffset += 2;
+        if (actual_length == 0) {
+          expert_add_info(pinfo, pi, &ei_eap_bad_length);
+          break;
+        }
         proto_tree_add_bits_item(attr_tree, hf_eap_aka_res, tvb, aoffset << 3, actual_length, ENC_NA);
         break;
       case AT_AUTS:
@@ -1543,10 +1619,10 @@ dissect_eap_gpsk_csuite_list(proto_tree *eap_tree, tvbuff_t *tvb, unsigned offse
   return offset;
 }
 
-static unsigned
+static int
 dissect_eap_sake_attribute(proto_tree *eap_tree, packet_info* pinfo, tvbuff_t *tvb, unsigned offset, unsigned size)
 {
-  int start_offset = offset;
+  unsigned start_offset = offset;
   uint8_t type;
   uint8_t len;
   proto_tree *attr_tree;
@@ -1596,15 +1672,15 @@ dissect_eap_sake_attribute(proto_tree *eap_tree, packet_info* pinfo, tvbuff_t *t
       offset += len;
       break;
   }
-  return offset - start_offset;
+  return (int)(offset - start_offset);
 }
 
 static void
-dissect_eap_sake_attributes(proto_tree *eap_tree, packet_info* pinfo, tvbuff_t *tvb, unsigned offset, unsigned size)
+dissect_eap_sake_attributes(proto_tree *eap_tree, packet_info* pinfo, tvbuff_t *tvb, unsigned offset, unsigned end)
 {
   int attr_size;
-  while (offset < size) {
-    attr_size = dissect_eap_sake_attribute(eap_tree, pinfo, tvb, offset, size);
+  while (offset < end) {
+    attr_size = dissect_eap_sake_attribute(eap_tree, pinfo, tvb, offset, end - offset);
     if (attr_size == -1) {
       break;
     }
@@ -1617,6 +1693,7 @@ dissect_eap_sake(proto_tree *eap_tree, tvbuff_t *tvb, packet_info *pinfo _U_, un
 {
   uint32_t version;
   uint32_t subtype;
+  unsigned end = offset + size;
 
   proto_tree_add_item_ret_uint(eap_tree, hf_eap_sake_version, tvb, offset, 1, ENC_NA, &version);
   offset++;
@@ -1634,7 +1711,7 @@ dissect_eap_sake(proto_tree *eap_tree, tvbuff_t *tvb, packet_info *pinfo _U_, un
     case SAKE_CONFIRM:
     case SAKE_AUTH_REJECT:
     case SAKE_IDENTITY:
-      dissect_eap_sake_attributes(eap_tree, pinfo, tvb, offset, size + 5 - offset);
+      dissect_eap_sake_attributes(eap_tree, pinfo, tvb, offset, end);
       break;
     default:
       break;
@@ -1736,16 +1813,97 @@ dissect_eap_gpsk(proto_tree *eap_tree, tvbuff_t *tvb, packet_info *pinfo, unsign
   return offset;
 }
 
+/*
+ * Add the integer member "name" of a JSON object as an unsigned field.
+ * Returns true and sets *value if the member exists and fits in 32 bits.
+ */
+static bool
+eap_noob_add_uint(proto_tree *tree, int hf, tvbuff_t *json_tvb, char *json,
+                  jsmntok_t *object, const char *name, uint32_t *value)
+{
+  int64_t val;
+
+  if (!json_get_int(json, object, name, &val) || val < 0 || val > UINT32_MAX) {
+    return false;
+  }
+  proto_tree_add_uint(tree, hf, json_tvb, 0, tvb_reported_length(json_tvb), (uint32_t)val);
+  if (value) {
+    *value = (uint32_t)val;
+  }
+  return true;
+}
+
+/*
+ * EAP-NOOB - RFC 9140
+ *
+ * Every EAP-NOOB message is a JSON object in UTF-8 (Section 3.3.2). Pull
+ * out the members that identify the message, then hand the whole object
+ * to the JSON dissector so that the remaining members are shown too.
+ */
+static void
+dissect_eap_noob(proto_tree *eap_tree, tvbuff_t *tvb, packet_info *pinfo, unsigned offset, unsigned size)
+{
+  tvbuff_t  *json_tvb = tvb_new_subset_length(tvb, offset, size);
+  char      *json;
+  char      *str;
+  int        num_tokens;
+  jsmntok_t *tokens;
+  uint32_t   msg_type;
+
+  json = (char *)tvb_get_string_enc(pinfo->pool, json_tvb, 0, size, ENC_UTF_8);
+  num_tokens = json_parse_len(json, strlen(json), NULL, 0);
+  if (num_tokens <= 0) {
+    proto_tree_add_expert(eap_tree, pinfo, &ei_eap_noob_invalid_json, json_tvb, 0, size);
+    call_data_dissector(json_tvb, pinfo, eap_tree);
+    return;
+  }
+
+  tokens = wmem_alloc_array(pinfo->pool, jsmntok_t, num_tokens);
+  if (json_parse_len(json, strlen(json), tokens, (unsigned)num_tokens) <= 0 ||
+      tokens[0].type != JSMN_OBJECT) {
+    proto_tree_add_expert(eap_tree, pinfo, &ei_eap_noob_invalid_json, json_tvb, 0, size);
+    call_data_dissector(json_tvb, pinfo, eap_tree);
+    return;
+  }
+
+  if (eap_noob_add_uint(eap_tree, hf_eap_noob_type, json_tvb, json, &tokens[0], "Type", &msg_type)) {
+    col_append_fstr(pinfo->cinfo, COL_INFO, ", %s",
+                    val_to_str(pinfo->pool, msg_type, eap_noob_type_vals, "Unknown message type (%u)"));
+  }
+
+  str = json_get_string(json, &tokens[0], "PeerId");
+  if (str) {
+    proto_tree_add_string(eap_tree, hf_eap_noob_peer_id, json_tvb, 0, size, str);
+  }
+
+  eap_noob_add_uint(eap_tree, hf_eap_noob_peer_state, json_tvb, json, &tokens[0], "PeerState", NULL);
+  eap_noob_add_uint(eap_tree, hf_eap_noob_error_code, json_tvb, json, &tokens[0], "ErrorCode", NULL);
+
+  str = json_get_string(json, &tokens[0], "ErrorInfo");
+  if (str) {
+    proto_tree_add_string(eap_tree, hf_eap_noob_error_info, json_tvb, 0, size, str);
+  }
+
+  /* Keep the JSON dissector from changing the Protocol and Info columns. */
+  col_set_writable(pinfo->cinfo, COL_PROTOCOL, false);
+  col_set_writable(pinfo->cinfo, COL_INFO, false);
+  call_dissector(json_handle, json_tvb, pinfo, eap_tree);
+  col_set_writable(pinfo->cinfo, COL_PROTOCOL, true);
+  col_set_writable(pinfo->cinfo, COL_INFO, true);
+}
+
 static unsigned
 dissect_eap_msauth_tlv(proto_tree *eap_tree, tvbuff_t *tvb, packet_info *pinfo, unsigned offset, unsigned size)
 {
-  unsigned tlv_type, tlv_len;
+  unsigned tlv_type, tlv_len, tlv_start;
+  unsigned end = offset + size;
   proto_tree *tlv_tree, *tree, *ti_len;
 
   tlv_tree = proto_tree_add_subtree(eap_tree, tvb, offset, size, ett_eap_msauth_tlv,
                                     NULL, "Tag Length Values");
 
 next_tlv:
+  tlv_start = offset;
   tlv_type = tvb_get_uint16(tvb, offset, ENC_BIG_ENDIAN) & MSAUTH_TLV_TYPE;
   tlv_len = tvb_get_uint16(tvb, offset + 2, ENC_BIG_ENDIAN);
 
@@ -1765,7 +1923,6 @@ next_tlv:
   switch (tlv_type) {
   case MSAUTH_TLV_TYPE_EXTENSION_RESULT:
     proto_tree_add_item(tree, hf_eap_msauth_tlv_status, tvb, offset, 2, ENC_BIG_ENDIAN);
-    offset += 2;
     break;
 
   case MSAUTH_TLV_TYPE_EXTENSION_CRYPTOBINDING:
@@ -1780,18 +1937,17 @@ next_tlv:
     proto_tree_add_item(tree, hf_eap_msauth_tlv_crypto_nonce, tvb, offset, 32, ENC_NA);
     offset += 32;
     proto_tree_add_item(tree, hf_eap_msauth_tlv_crypto_cmac, tvb, offset, 20, ENC_NA);
-    offset += 20;
     break;
 
   default:
     ti_len = proto_tree_add_item(tree, hf_eap_msauth_tlv_val, tvb, offset, tlv_len, ENC_NA);
-    if (4 + tlv_len > (unsigned)size - offset) {
+    if (tlv_len > end - offset) {
       expert_add_info(pinfo, ti_len, &ei_eap_bad_length);
     }
-    offset += tlv_len;
   }
+  offset = tlv_start + 4 + tlv_len;
 
-  if (offset < size) {
+  if (offset < end) {
     goto next_tlv;
   }
 
@@ -1807,17 +1963,27 @@ dissect_eap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
   uint16_t        eap_len;
   uint8_t         eap_type;
   unsigned        len;
-  conversation_t *conversation       = NULL;
-  conv_state_t   *conversation_state = NULL;
+  conversation_t *conversation;
+  conv_state_t   *conversation_state;
+  wmem_map_t     *conversation_state_map;
   frame_state_t  *packet_state;
   int             leap_state;
   proto_tree     *ti, *ti_id, *ti_len;
   proto_tree     *eap_tree;
   proto_tree     *eap_tls_flags_tree;
   proto_item     *eap_type_item;
-  static address null_address = ADDRESS_INIT_NONE;
-  static uint8_t pae_group_address_mac_addr[6] = { 0x01, 0x80, 0xC2, 0x00, 0x00, 0x03 };
-  static address pae_group_address = ADDRESS_INIT(AT_ETHER, sizeof(pae_group_address_mac_addr), pae_group_address_mac_addr);
+  uint8_t curr_layer_num = p_get_proto_depth(pinfo, proto_eap);
+
+  /*
+   * we could use a wmem_map again here but it is a little excessive for
+   * a few flags, so instead we note that curr_layer_num is
+   * uint8_t and the key for proto_data is at least uint32_t (though only
+   * the bottom 24bits are usable due to PROTO_DEPTH_KEY) whilst our
+   * flag space is small so we partition by curr_layer_num
+   */
+  uint32_t p_proto_data_layer = curr_layer_num << 8;
+
+  p_set_proto_depth(pinfo, proto_eap, curr_layer_num + 1);
 
   col_set_str(pinfo->cinfo, COL_PROTOCOL, "EAP");
   col_clear(pinfo->cinfo, COL_INFO);
@@ -1831,12 +1997,8 @@ dissect_eap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
   /*
    * Find a conversation to which we belong; create one if we don't find it.
    *
-   * EAP runs over RADIUS (which runs over UDP), EAPOL (802.1X Authentication)
-   * or other transports. In case of RADIUS, a single "session" may consist
-   * of two UDP associations (one for authorization, one for accounting) which
-   * results in two separate conversations. This wastes memory, but won't affect
-   * the use cases below. In case of EAPOL, there are no ports. In any case,
-   * force a new conversation when the EAP-Request/Identity message is found.
+   * EAP runs over RADIUS (which runs over UDP), EAPOL (Ethernet and 802.11,
+   * known as 802.1X), PPP and other transports.
    *
    * Conversation tracking is required for 1) EAP-TLS reassembly and 2) tracking
    * the stage in the LEAP protocol. In both cases, the protocol starts with an
@@ -1844,65 +2006,49 @@ dissect_eap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
    * session. Use it as a signal to start a new conversation. This ensures that
    * the TLS dissector associates new TLS messages with a unique TLS session.
    *
-   * For EAPOL frames we need to massage the source/destination addresses into
-   * something stable for the TLS decoder as wireshark typically thinks there
-   * are three conversations occurring when there is only one:
-   *  * src ether = server mac -> dst ether = PAE multicast group address
-   *  * src ether = server mac -> dst ether = client mac
-   *  * src ether = client mac -> dst ether = PAE multicast group address
-   * We set the port so the TLS decoder can figure out which side is the server
+   * For EAPOL frames the destination MAC in both directions can be the PAE
+   * multicast group address which leads up to three conversations being
+   * created instead of the single one so blast away those addresses but
+   * fake the server port to provide something for ssl_packet_from_server
    */
-  address conv_src, conv_dst;
-  uint32_t tls_group = pinfo->curr_proto_layer_num << 16;
-  uint32_t conv_srcport = pinfo->srcport;
-  uint32_t conv_destport = pinfo->destport;
   if (pinfo->src.type == AT_ETHER) {
+    address *conv_src, *conv_dst;
+    uint32_t conv_srcport = 0, conv_destport = 0;
+    static address null_address = ADDRESS_INIT_NONE;
+    static uint8_t pae_group_address_mac_addr[6] = { 0x01, 0x80, 0xC2, 0x00, 0x00, 0x03 };
+    static address pae_group_address = ADDRESS_INIT(AT_ETHER, sizeof(pae_group_address_mac_addr), pae_group_address_mac_addr);
     if (eap_code == EAP_REQUEST) {	/* server -> client */
-      copy_address_shallow(&conv_src, &null_address);
-      copy_address_shallow(&conv_dst, &pae_group_address);
+      conv_src = &pae_group_address;
+      conv_dst = &null_address;
       conv_srcport = 443;
     } else {				/* client -> server */
-      copy_address_shallow(&conv_src, &pae_group_address);
-      copy_address_shallow(&conv_dst, &null_address);
+      conv_src = &null_address;
+      conv_dst = &pae_group_address;
       conv_destport = 443;
     }
-  }
-  else {
-    copy_address_shallow(&conv_src, &pinfo->src);
-    copy_address_shallow(&conv_dst, &pinfo->dst);
+    conversation_set_conv_addr_port_endpoints(pinfo, conv_src, conv_dst,
+      conversation_pt_to_conversation_type(pinfo->ptype), conv_srcport, conv_destport);
   }
 
   /*
-   * To support tunneled EAP-TLS (e.g. {TTLS,PEAP,TEAP,...}/EAP-TLS) we
-   * group our TLS frames by the depth they are found at and use this
-   * as offsets for p_get_proto_data/p_add_proto_data and as done for
-   * EAPOL above we massage the client port using this too
+   * TEAP supports chained authentications so we are unable to forcible
+   * create a new conversation each time we see a EAP-Request/Identity
    */
-
-  if (eap_code == EAP_REQUEST) {	/* server -> client */
-    conv_destport |= tls_group;
-  }
-  else {				/* client -> server */
-    conv_srcport |= tls_group;
-  }
-
-  conversation_set_conv_addr_port_endpoints(pinfo, &conv_src, &conv_dst,
-    conversation_pt_to_conversation_type(pinfo->ptype), conv_srcport, conv_destport);
-
-  if (PINFO_FD_VISITED(pinfo) || !(eap_code == EAP_REQUEST && tvb_get_uint8(tvb, 4) == EAP_TYPE_ID)) {
-    conversation = find_or_create_conversation(pinfo);
-  }
-  if (conversation == NULL) {
-    conversation = conversation_new(pinfo->num, &conv_src,
-		      &conv_dst, conversation_pt_to_conversation_type(pinfo->ptype),
-		      conv_srcport, conv_destport, 0);
-  }
+  conversation = find_or_create_conversation(pinfo);
 
   /*
    * Get the state information for the conversation; attach some if
    * we don't find it.
+   *
+   * EAP can also be nested (such as EAP-TEAP or EAP-TTLS/EAP-MSCHAPv2) so
+   * conversations need to be partitioned by curr_layer_num.
    */
-  conversation_state = (conv_state_t *)conversation_get_proto_data(conversation, proto_eap);
+  conversation_state_map = conversation_get_proto_data(conversation, proto_eap);
+  if (conversation_state_map == NULL) {
+    conversation_state_map = wmem_map_new(wmem_file_scope(), g_direct_hash, g_direct_equal);
+    conversation_add_proto_data(conversation, proto_eap, conversation_state_map);
+  }
+  conversation_state = wmem_map_lookup(conversation_state_map, GUINT_TO_POINTER(curr_layer_num));
   if (conversation_state == NULL) {
     /*
      * Attach state information to the conversation.
@@ -1913,14 +2059,16 @@ dissect_eap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
     conversation_state->leap_state       = -1;
     conversation_state->last_eap_id_req  = -1;
     conversation_state->last_eap_id_resp = -1;
-    conversation_add_proto_data(conversation, proto_eap, conversation_state);
+    wmem_map_insert(conversation_state_map, GUINT_TO_POINTER(curr_layer_num), conversation_state);
   }
+
+  bool visited = !!p_get_proto_data(wmem_file_scope(), pinfo, proto_eap, PROTO_DATA_EAP_VISITED | p_proto_data_layer);
 
   /*
    * Set this now, so that it gets remembered even if we throw an exception
    * later.
    */
-  if (eap_code == EAP_FAILURE)
+  if (eap_code == EAP_FAILURE && !visited)
     conversation_state->leap_state = -1;
 
   eap_len = tvb_get_ntohs(tvb, 2);
@@ -1940,25 +2088,22 @@ dissect_eap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
    * reordering is not expected. If retransmissions somehow occur, we would have
    * to detect retransmissions via a bitmap. */
   bool is_duplicate_id = false;
-  if (conversation_state) {
-    if (eap_code == EAP_REQUEST || eap_code == EAP_RESPONSE ||
-        eap_code == EAP_INITIATE || eap_code == EAP_FINISH) {
-      if (!PINFO_FD_VISITED(pinfo)) {
-        int16_t *last_eap_id = eap_code == EAP_REQUEST || eap_code == EAP_INITIATE ?
-          &conversation_state->last_eap_id_req :
-          &conversation_state->last_eap_id_resp;
-        is_duplicate_id = *last_eap_id == eap_identifier;
-        *last_eap_id = eap_identifier;
-        if (is_duplicate_id) {
-          // Use a dummy value to remember that this packet is a duplicate.
-          p_add_proto_data(wmem_file_scope(), pinfo, proto_eap, PROTO_DATA_EAP_DUPLICATE_ID | tls_group, GINT_TO_POINTER(1));
-        }
-      } else {
-        is_duplicate_id = !!p_get_proto_data(wmem_file_scope(), pinfo, proto_eap, PROTO_DATA_EAP_DUPLICATE_ID | tls_group);
-      }
+  if (eap_code == EAP_REQUEST || eap_code == EAP_RESPONSE ||
+      eap_code == EAP_INITIATE || eap_code == EAP_FINISH) {
+    if (!visited) {
+      int16_t *last_eap_id = eap_code == EAP_REQUEST || eap_code == EAP_INITIATE ?
+        &conversation_state->last_eap_id_req :
+        &conversation_state->last_eap_id_resp;
+      is_duplicate_id = *last_eap_id == eap_identifier;
+      *last_eap_id = eap_identifier;
       if (is_duplicate_id) {
-        expert_add_info(pinfo, ti_id, &ei_eap_retransmission);
+        p_add_proto_data(wmem_file_scope(), pinfo, proto_eap, PROTO_DATA_EAP_DUPLICATE_ID | p_proto_data_layer, GINT_TO_POINTER(1));
       }
+    } else {
+      is_duplicate_id = !!p_get_proto_data(wmem_file_scope(), pinfo, proto_eap, PROTO_DATA_EAP_DUPLICATE_ID | p_proto_data_layer);
+    }
+    if (is_duplicate_id) {
+      expert_add_info(pinfo, ti_id, &ei_eap_retransmission);
     }
   }
 
@@ -1988,7 +2133,7 @@ dissect_eap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
         if (size > 0) {
           dissect_eap_identity(tvb, pinfo, eap_tree, offset, size);
         }
-        if (conversation_state && !PINFO_FD_VISITED(pinfo)) {
+        if (!visited) {
           conversation_state->leap_state  =  0;
           conversation_state->eap_tls_seq = -1;
         }
@@ -2012,7 +2157,7 @@ dissect_eap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
       case EAP_TYPE_MD5:
       {
         uint8_t     value_size = tvb_get_uint8(tvb, offset);
-        unsigned    extra_len  = size - 1 - value_size;
+        unsigned    extra_len;
         proto_item *item;
 
         /* Warn that this is an insecure EAP type. */
@@ -2024,6 +2169,7 @@ dissect_eap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
           expert_add_info(pinfo, item, &ei_eap_md5_value_size_overflow);
           value_size = size - 1;
         }
+        extra_len = size - 1 - value_size;
 
         offset += 1;
         proto_tree_add_item(eap_tree, hf_eap_md5_value, tvb, offset, value_size, ENC_NA);
@@ -2033,6 +2179,12 @@ dissect_eap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
         }
       }
       break;
+
+      case EAP_TYPE_GTC:
+        /* Warn that this is an insecure EAP type. */
+        expert_add_info(pinfo, eap_type_item, &ei_eap_mitm_attacks);
+        proto_tree_add_item(eap_type_item, eap_code == EAP_REQUEST ? hf_eap_gtc_challenge : hf_eap_gtc_response, tvb, offset, size, ENC_BIG_ENDIAN);
+        break;
 
       /*********************************************************************
                                 EAP-TLS
@@ -2053,12 +2205,6 @@ dissect_eap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
         uint32_t eap_reass_cookie =  0;
         bool needs_reassembly =  false;
 
-        if (!conversation_state) {
-          // XXX expert info? There cannot be another EAP-TTLS message within
-          // the EAP-Message inside EAP-TTLS.
-          break;
-        }
-
         /* Flags field, 1 byte */
         ti = proto_tree_add_item(eap_tree, hf_eap_tls_flags, tvb, offset, 1, ENC_BIG_ENDIAN);
         eap_tls_flags_tree = proto_item_add_subtree(ti, ett_eap_tls_flags);
@@ -2076,11 +2222,19 @@ dissect_eap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
           proto_tree_add_item(eap_tls_flags_tree, hf_eap_tls_flags_version, tvb, offset, 1, ENC_BIG_ENDIAN);
           break;
         }
+        if (size < 1) {
+          expert_add_info(pinfo, eap_tree, &ei_eap_bad_length);
+          break;
+        }
         size   -= 1;
         offset += 1;
 
         /* Length field, 4 bytes, OPTIONAL. */
         if (has_length) {
+          if (size < 4) {
+            expert_add_info(pinfo, eap_tree, &ei_eap_bad_length);
+            break;
+          }
           proto_tree_add_item_ret_uint(eap_tree, hf_eap_tls_len, tvb, offset, 4, ENC_BIG_ENDIAN, &eap_tls_len);
           size   -= 4;
           offset += 4;
@@ -2088,12 +2242,16 @@ dissect_eap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 
         /* Outer TLV Length field, 4 bytes, OPTIONAL. */
         if (outer_tlvs) {
+          if (size < 4) {
+            expert_add_info(pinfo, eap_tree, &ei_eap_bad_length);
+            break;
+          }
           proto_tree_add_item_ret_uint(eap_tree, hf_eap_tls_outer_tlvs_len, tvb, offset, 4, ENC_BIG_ENDIAN, &outer_tlvs_length);
           size   -= 4;
           offset += 4;
         }
 
-        if (is_start)
+        if (is_start && !visited)
           conversation_state->eap_tls_seq = -1;
 
         /* 4.1.1 Authority ID Data https://datatracker.ietf.org/doc/html/rfc4851#section-4.1.1 */
@@ -2164,12 +2322,12 @@ dissect_eap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
             first pass through the capture.
           */
           /* See if we have a remembered defragmentation EAP ID. */
-          packet_state = (frame_state_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_eap, PROTO_DATA_EAP_FRAME_STATE | tls_group);
+          packet_state = (frame_state_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_eap, PROTO_DATA_EAP_FRAME_STATE | p_proto_data_layer);
           if (packet_state == NULL) {
             /*
              * We haven't - does this message require reassembly?
              */
-            if (!pinfo->fd->visited) {
+            if (!visited) {
               /*
                * This is the first time we've looked at this frame,
                * so it wouldn't have any remembered information.
@@ -2234,7 +2392,7 @@ dissect_eap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
                 packet_state->info = eap_reass_cookie;
                 packet_state->eap_tls_len = eap_tls_len;
                 packet_state->outer_tlvs_length = outer_tlvs_length;
-                p_add_proto_data(wmem_file_scope(), pinfo, proto_eap, PROTO_DATA_EAP_FRAME_STATE | tls_group, packet_state);
+                p_add_proto_data(wmem_file_scope(), pinfo, proto_eap, PROTO_DATA_EAP_FRAME_STATE | p_proto_data_layer, packet_state);
               }
             }
           } else {
@@ -2314,7 +2472,7 @@ dissect_eap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
                  * We're finished reassembling this frame.
                  * Reinitialize the reassembly state.
                  */
-                if (!pinfo->fd->visited)
+                if (!visited)
                   conversation_state->eap_tls_seq = -1;
               } else {
                 ti = proto_tree_add_uint(eap_tree, hf_eap_tls_reassembled_in, tvb,
@@ -2335,7 +2493,7 @@ dissect_eap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
                 tls_set_appdata_dissector(tls_handle, pinfo, diameter_avps_handle);
                 break;
               case EAP_TYPE_PEAP:
-                p_add_proto_data(pinfo->pool, pinfo, proto_eap, PROTO_DATA_EAP_TVB | tls_group, tvb);
+                p_add_proto_data(pinfo->pool, pinfo, proto_eap, PROTO_DATA_EAP_TVB | p_proto_data_layer, tvb);
                 tls_set_appdata_dissector(tls_handle, pinfo, peap_handle);
                 break;
               case EAP_TYPE_TEAP:
@@ -2349,14 +2507,18 @@ dissect_eap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
                   } else {
                     teap_tvb = tvb_new_subset_length(next_tvb, tvb_reported_length(next_tvb) - outer_tlvs_length, outer_tlvs_length);
                   }
+                  increment_dissection_depth(pinfo);
                   call_dissector(teap_handle, teap_tvb, pinfo, eap_tree);
+                  decrement_dissection_depth(pinfo);
                   if (tvb_reported_length(next_tvb) <= outer_tlvs_length) goto skip_tls_dissector;
                   next_tvb = tvb_new_subset_length(next_tvb, 0, tvb_reported_length_remaining(next_tvb, outer_tlvs_length));
                 }
                 tls_set_appdata_dissector(tls_handle, pinfo, teap_handle);
                 break;
             }
+            increment_dissection_depth(pinfo);
             call_dissector(tls_handle, next_tvb, pinfo, eap_tree);
+            decrement_dissection_depth(pinfo);
           }
         }
       }
@@ -2369,7 +2531,8 @@ skip_tls_dissector:
       **********************************************************************/
       case EAP_TYPE_LEAP:
       {
-        uint8_t count, namesize;
+        uint8_t count;
+        unsigned namesize;
 
         /* Warn that this is an insecure EAP type. */
         expert_add_info(pinfo, eap_type_item, &ei_eap_dictionary_attacks);
@@ -2389,15 +2552,11 @@ skip_tls_dissector:
         /* Data    (byte*Count) */
         /* This part is state-dependent. */
 
-        if (!conversation_state) {
-          // XXX expert info? LEAP is not expected within the EAP-Message within EAP-TTLS.
-          break;
-        }
         /* XXX - are duplicates possible (is_duplicate_id)?
          * If so, should we stop here to avoid modifying conversation_state? */
 
         /* See if we've already remembered the state. */
-        packet_state = (frame_state_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_eap, PROTO_DATA_EAP_FRAME_STATE | tls_group);
+        packet_state = (frame_state_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_eap, PROTO_DATA_EAP_FRAME_STATE_LEAP | p_proto_data_layer);
         if (packet_state == NULL) {
           /*
            * We haven't - compute the state based on the current
@@ -2418,7 +2577,7 @@ skip_tls_dissector:
            */
           packet_state = wmem_new(wmem_file_scope(), frame_state_t);
           packet_state->info = leap_state;
-          p_add_proto_data(wmem_file_scope(), pinfo, proto_eap, PROTO_DATA_EAP_FRAME_STATE | tls_group, packet_state);
+          p_add_proto_data(wmem_file_scope(), pinfo, proto_eap, PROTO_DATA_EAP_FRAME_STATE_LEAP | p_proto_data_layer, packet_state);
 
           /*
            * Update the conversation's state.
@@ -2454,7 +2613,7 @@ skip_tls_dissector:
         offset += count;
 
         /* Name    (Length-(8+Count)) */
-        namesize = eap_len - (8+count);
+        namesize = (eap_len > 8 + count) ? eap_len - (8 + count) : 0;
         proto_tree_add_item(eap_tree, hf_eap_leap_name, tvb, offset, namesize, ENC_ASCII);
       }
 
@@ -2523,6 +2682,13 @@ skip_tls_dissector:
         break; /* EAP_TYPE_GPSK */
 
       /*********************************************************************
+            EAP-NOOB - RFC 9140
+      **********************************************************************/
+      case EAP_TYPE_NOOB:
+        dissect_eap_noob(eap_tree, tvb, pinfo, offset, size);
+        break; /* EAP_TYPE_NOOB */
+
+      /*********************************************************************
             EAP-IKEv2 - RFC 5106
       **********************************************************************/
       case EAP_TYPE_IKEV2:
@@ -2533,16 +2699,24 @@ skip_tls_dissector:
 
         /* Flags field, 1 byte */
         ti = proto_tree_add_item(eap_tree, hf_eap_ikev2_flags, tvb, offset, 1, ENC_BIG_ENDIAN);
-        eap_tls_flags_tree = proto_item_add_subtree(ti, hf_eap_ikev2_flags);
+        eap_tls_flags_tree = proto_item_add_subtree(ti, ett_eap_ikev2_flags);
         proto_tree_add_item_ret_boolean(eap_tls_flags_tree, hf_eap_ikev2_flag_l, tvb, offset, 1, ENC_BIG_ENDIAN, &has_length);
         proto_tree_add_item_ret_boolean(eap_tls_flags_tree, hf_eap_ikev2_flag_m, tvb, offset, 1, ENC_BIG_ENDIAN, &more_fragments);
         proto_tree_add_item_ret_boolean(eap_tls_flags_tree, hf_eap_ikev2_flag_i, tvb, offset, 1, ENC_BIG_ENDIAN, &icv_present);
 
+        if (size < 1) {
+          expert_add_info(pinfo, eap_tree, &ei_eap_bad_length);
+          break;
+        }
         size -= 1;
         offset += 1;
 
         /* Length field, 4 bytes, OPTIONAL. */
         if (has_length) {
+          if (size < 4) {
+            expert_add_info(pinfo, eap_tree, &ei_eap_bad_length);
+            break;
+          }
           proto_tree_add_item(eap_tree, hf_eap_ikev2_len, tvb, offset, 4, ENC_BIG_ENDIAN);
           size -= 4;
           offset += 4;
@@ -2590,6 +2764,11 @@ skip_tls_dissector:
     }
 
   } /* switch (eap_code) */
+
+  if (!visited)
+    p_add_proto_data(wmem_file_scope(), pinfo, proto_eap, PROTO_DATA_EAP_VISITED | p_proto_data_layer, GINT_TO_POINTER(1));
+
+  p_set_proto_depth(pinfo, proto_eap, curr_layer_num);
 
   return tvb_captured_length(tvb);
 }
@@ -2688,6 +2867,16 @@ proto_register_eap(void)
     { &hf_eap_md5_extra_data, {
       "EAP-MD5 Extra Data", "eap.md5.extra_data",
       FT_BYTES, BASE_NONE, NULL, 0x0,
+      NULL, HFILL }},
+
+    { &hf_eap_gtc_challenge, {
+      "Challenge", "eap.gtc.challenge",
+      FT_STRING, BASE_NONE, NULL, 0x0,
+      NULL, HFILL }},
+
+    { &hf_eap_gtc_response, {
+      "Response", "eap.gtc.response",
+      FT_STRING, BASE_NONE, NULL, 0x0,
       NULL, HFILL }},
 
     { &hf_eap_tls_flags, {
@@ -3260,6 +3449,31 @@ proto_register_eap(void)
       FT_UINT32, BASE_HEX, VALS(eap_gpsk_failure_code_vals), 0x0,
       NULL, HFILL }},
 
+    { &hf_eap_noob_type, {
+      "EAP-NOOB Message Type", "eap.noob.type",
+      FT_UINT32, BASE_DEC, VALS(eap_noob_type_vals), 0x0,
+      NULL, HFILL }},
+
+    { &hf_eap_noob_peer_id, {
+      "EAP-NOOB PeerId", "eap.noob.peer_id",
+      FT_STRING, BASE_NONE, NULL, 0x0,
+      NULL, HFILL }},
+
+    { &hf_eap_noob_peer_state, {
+      "EAP-NOOB PeerState", "eap.noob.peer_state",
+      FT_UINT32, BASE_DEC, VALS(eap_noob_peer_state_vals), 0x0,
+      NULL, HFILL }},
+
+    { &hf_eap_noob_error_code, {
+      "EAP-NOOB ErrorCode", "eap.noob.error_code",
+      FT_UINT32, BASE_DEC, VALS(eap_noob_error_code_vals), 0x0,
+      NULL, HFILL }},
+
+    { &hf_eap_noob_error_info, {
+      "EAP-NOOB ErrorInfo", "eap.noob.error_info",
+      FT_STRING, BASE_NONE, NULL, 0x0,
+      NULL, HFILL }},
+
     { &hf_eap_data, {
       "EAP Data", "eap.data",
       FT_BYTES, BASE_NONE, NULL, 0x0,
@@ -3412,6 +3626,7 @@ proto_register_eap(void)
      { &ei_eap_retransmission, { "eap.retransmission", PI_SEQUENCE, PI_NOTE, "This packet is a retransmission", EXPFILL }},
      { &ei_eap_bad_length, { "eap.bad_length", PI_PROTOCOL, PI_WARN, "Bad length (too small or too large)", EXPFILL }},
      { &ei_eap_tls_fragment_missing, { "eap.tls.fragment.missing", PI_REASSEMBLE, PI_ERROR, "Fragment missing", EXPFILL }},
+     { &ei_eap_noob_invalid_json, { "eap.noob.invalid_json", PI_MALFORMED, PI_ERROR, "EAP-NOOB message is not a valid JSON object", EXPFILL }},
   };
 
   expert_module_t* expert_eap;
@@ -3448,6 +3663,7 @@ proto_reg_handoff_eap(void)
   teap_handle = find_dissector_add_dependency("teap", proto_eap);
 
   ike_handle = find_dissector_add_dependency("ike", proto_eap);
+  json_handle = find_dissector_add_dependency("json", proto_eap);
 
   dissector_add_uint("ppp.protocol", PPP_EAP, eap_handle);
   dissector_add_uint("eapol.type", EAPOL_EAP, eap_handle);

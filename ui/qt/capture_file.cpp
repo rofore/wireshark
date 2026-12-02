@@ -291,6 +291,9 @@ void CaptureFile::captureFileEvent(int event, void *data)
     case(cf_cb_file_read_finished):
         emit captureEvent(CaptureEvent(CaptureEvent::File, CaptureEvent::Finished));
         break;
+    case(cf_cb_file_reload_pending):
+        emit captureEvent(CaptureEvent(CaptureEvent::Reload, CaptureEvent::Prepared));
+        break;
     case(cf_cb_file_reload_started):
         emit captureEvent(CaptureEvent(CaptureEvent::Reload, CaptureEvent::Started));
         break;
@@ -378,6 +381,9 @@ void CaptureFile::captureSessionEvent(int event, capture_session *cap_session)
         break;
     case(capture_cb_capture_failed):
         emit captureEvent(CaptureEvent(CaptureEvent::Capture, CaptureEvent::Failed, cap_session));
+        break;
+    case(capture_cb_capture_toolbar):
+        emit captureEvent(CaptureEvent(CaptureEvent::Capture, CaptureEvent::Toolbar, cap_session));
         break;
     default:
         qWarning() << "main_capture_callback: event " << event << " unknown";

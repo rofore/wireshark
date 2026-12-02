@@ -79,7 +79,7 @@ static int hf_x509af_notAfter;                    /* T_notAfter */
 static int hf_x509af_algorithm;                   /* AlgorithmIdentifier */
 static int hf_x509af_subjectPublicKey;            /* T_subjectPublicKey */
 static int hf_x509af_utcTime;                     /* T_utcTime */
-static int hf_x509af_generalizedTime;             /* GeneralizedTime */
+static int hf_x509af_generalizedTime;             /* T_generalizedTime */
 static int hf_x509af_Extensions_item;             /* Extension */
 static int hf_x509af_extnId;                      /* T_extnId */
 static int hf_x509af_critical;                    /* BOOLEAN */
@@ -183,6 +183,7 @@ typedef struct _x509af_private_data_t {
   nstime_t last_time;
   nstime_t not_before;
   nstime_t not_after;
+  int time_hf;
 #if 0
   // TODO: Move static global algorithm_id here.
   // (Why is the algorithm_id string wmem_file_scope()? That makes
@@ -240,18 +241,12 @@ dissect_x509af_T_algorithmId(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned 
     offset = dissect_ber_object_identifier_str(implicit_tag, actx, tree, tvb, offset, hf_x509af_algorithm_id, &actx->external.direct_reference);
 
 
-  if (algorithm_id) {
-    wmem_free(wmem_file_scope(), (void*)algorithm_id);
-  }
-
   if(actx->external.direct_reference) {
     algorithm_id = (const char *)wmem_strdup(wmem_file_scope(), actx->external.direct_reference);
 
     name = oid_resolved_from_string(actx->pinfo->pool, actx->external.direct_reference);
 
     proto_item_append_text(tree, " (%s)", name ? name : actx->external.direct_reference);
-  } else {
-    algorithm_id = NULL;
   }
 
 
@@ -277,6 +272,11 @@ static const ber_sequence_t AlgorithmIdentifier_sequence[] = {
 
 unsigned
 dissect_x509af_AlgorithmIdentifier(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
+  if (algorithm_id) {
+    wmem_free(wmem_file_scope(), (void*)algorithm_id);
+    algorithm_id = NULL;
+  }
+
   offset = dissect_ber_sequence(implicit_tag, actx, tree, tvb, offset,
                                    AlgorithmIdentifier_sequence, hf_index, ett_x509af_AlgorithmIdentifier);
 
@@ -305,7 +305,11 @@ dissect_x509af_T_utcTime(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offs
     old_offset = get_ber_identifier(tvb, old_offset, NULL, NULL, NULL);
     old_offset = get_ber_length(tvb, old_offset, NULL, NULL);
 
-    proto_tree_add_time(tree, hf_index, tvb, old_offset, offset - old_offset, &time_val);
+    if (x509af_data->time_hf) {
+        proto_tree_add_time(tree, x509af_data->time_hf, tvb, old_offset, offset - old_offset, &time_val);
+    } else {
+        proto_tree_add_time(tree, hf_index, tvb, old_offset, offset - old_offset, &time_val);
+    }
 
     nstime_copy(&x509af_data->last_time, &time_val);
   }
@@ -317,7 +321,12 @@ dissect_x509af_T_utcTime(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offs
 
 
 static unsigned
-dissect_x509af_GeneralizedTime(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
+dissect_x509af_T_generalizedTime(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
+  x509af_private_data_t *x509af_data = x509af_get_private_data(actx->pinfo);
+  if (x509af_data->time_hf) {
+    hf_index = x509af_data->time_hf;
+  }
+
   offset = dissect_ber_GeneralizedTime(implicit_tag, actx, tree, tvb, offset, hf_index);
 
   return offset;
@@ -332,7 +341,7 @@ const value_string x509af_Time_vals[] = {
 
 static const ber_choice_t Time_choice[] = {
   {   0, &hf_x509af_utcTime      , BER_CLASS_UNI, BER_UNI_TAG_UTCTime, BER_FLAGS_NOOWNTAG, dissect_x509af_T_utcTime },
-  {   1, &hf_x509af_generalizedTime, BER_CLASS_UNI, BER_UNI_TAG_GeneralizedTime, BER_FLAGS_NOOWNTAG, dissect_x509af_GeneralizedTime },
+  {   1, &hf_x509af_generalizedTime, BER_CLASS_UNI, BER_UNI_TAG_GeneralizedTime, BER_FLAGS_NOOWNTAG, dissect_x509af_T_generalizedTime },
   { 0, NULL, 0, 0, 0, NULL }
 };
 
@@ -345,6 +354,8 @@ dissect_x509af_Time(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U
                                  Time_choice, hf_index, ett_x509af_Time,
                                  NULL);
 
+  x509af_data->time_hf = 0;
+
   return offset;
 }
 
@@ -352,10 +363,14 @@ dissect_x509af_Time(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U
 
 static unsigned
 dissect_x509af_T_notBefore(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
+  x509af_private_data_t *x509af_data = x509af_get_private_data(actx->pinfo);
+  x509af_data->time_hf = hf_x509af_notBeforeTime;
+
   offset = dissect_x509af_Time(implicit_tag, tvb, offset, actx, tree, hf_index);
 
-  x509af_private_data_t *x509af_data = x509af_get_private_data(actx->pinfo);
+
   nstime_copy(&x509af_data->not_before, &x509af_data->last_time);
+
 
   return offset;
 }
@@ -364,9 +379,11 @@ dissect_x509af_T_notBefore(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned of
 
 static unsigned
 dissect_x509af_T_notAfter(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
+  x509af_private_data_t *x509af_data = x509af_get_private_data(actx->pinfo);
+  x509af_data->time_hf = hf_x509af_notAfterTime;
+
   offset = dissect_x509af_Time(implicit_tag, tvb, offset, actx, tree, hf_index);
 
-  x509af_private_data_t *x509af_data = x509af_get_private_data(actx->pinfo);
   nstime_copy(&x509af_data->not_after, &x509af_data->last_time);
   if (actx->pinfo->presence_flags & PINFO_HAS_TS &&
       !nstime_is_unset(&x509af_data->not_before) &&
@@ -421,7 +438,7 @@ dissect_x509af_SubjectName(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned of
   proto_item_append_text(proto_item_get_parent(tree), " (%s)", str?str:"");
   x509af_eo_t *eo_info = p_get_proto_data(actx->pinfo->pool, actx->pinfo, proto_x509af, X509AF_EO_INFO_KEY);
   if (eo_info) {
-    eo_info->subjectname = str;
+    eo_info->subjectname = str ? wmem_strdup(actx->pinfo->pool, str) : NULL;
   }
 
 
@@ -609,7 +626,6 @@ dissect_x509af_Certificate(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned of
   }
 
 
-
   return offset;
 }
 
@@ -763,6 +779,16 @@ dissect_x509af_CertificateList(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigne
 }
 
 
+
+unsigned
+dissect_x509af_AvlSerialNumber(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
+  offset = dissect_ber_constrained_integer64(implicit_tag, actx, tree, tvb, offset,
+                                                            0U, NO_BOUND, hf_index, NULL);
+
+  return offset;
+}
+
+
 static const ber_sequence_t IssuerSerial_sequence[] = {
   { &hf_x509af_issuerName   , BER_CLASS_UNI, BER_UNI_TAG_SEQUENCE, BER_FLAGS_NOOWNTAG, dissect_x509ce_GeneralNames },
   { &hf_x509af_serial       , BER_CLASS_UNI, BER_UNI_TAG_INTEGER, BER_FLAGS_NOOWNTAG, dissect_x509af_CertificateSerialNumber },
@@ -796,6 +822,15 @@ dissect_x509af_InfoSubject(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned of
   offset = dissect_ber_choice(actx, tree, tvb, offset,
                                  InfoSubject_choice, hf_index, ett_x509af_InfoSubject,
                                  NULL);
+
+  return offset;
+}
+
+
+
+static unsigned
+dissect_x509af_GeneralizedTime(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
+  offset = dissect_ber_GeneralizedTime(implicit_tag, actx, tree, tvb, offset, hf_index);
 
   return offset;
 }
@@ -1064,7 +1099,7 @@ x509af_eo_packet(void *tapdata, packet_info *pinfo, epan_dissect_t *edt _U_, con
     entry->pkt_num = pinfo->num;
 
     // There should be a commonName
-    char *name = strstr(eo_info->subjectname, "id-at-commonName=");
+    const char *name = eo_info->subjectname ? strstr(eo_info->subjectname, "id-at-commonName=") : NULL;
     if (name) {
       name += strlen("id-at-commonName=");
       entry->hostname = g_strndup(name, strcspn(name, ","));

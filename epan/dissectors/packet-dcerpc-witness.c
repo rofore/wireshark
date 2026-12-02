@@ -221,13 +221,19 @@ static unsigned witness_dissect_element_RegisterEx_timeout(tvbuff_t *tvb _U_, un
 static unsigned
 witness_dissect_notifyResponse_message(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *parent_tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_, int hf_index _U_, uint32_t param _U_);
 static unsigned
-witness_dissect_notifyResponse_message_(tvbuff_t *tvb, unsigned offset, unsigned length _U_, packet_info *pinfo,
+witness_dissect_notifyResponse_message_(tvbuff_t *tvb, unsigned offset, unsigned length, packet_info *pinfo,
 				        proto_tree *tree, dcerpc_info *di, uint8_t *drep _U_)
 {
 	uint32_t *type = (uint32_t *)di->private_data;
 	uint8_t le_drep[4] = { DREP_LITTLE_ENDIAN, };
-	return witness_dissect_notifyResponse_message(tvb, offset, pinfo, tree, di, le_drep,
-						      hf_witness_witness_notifyResponse_messages_, *type);
+	tvbuff_t *msg_tvb;
+	/* The messages are a buffer of length octets: an unknown type,
+	 * which takes the remaining data, must not take what follows. */
+	tvb_ensure_bytes_exist64(tvb, offset, length);
+	msg_tvb = tvb_new_subset_length(tvb, offset, length);
+	witness_dissect_notifyResponse_message(msg_tvb, 0, pinfo, tree, di, le_drep,
+					       hf_witness_witness_notifyResponse_messages_, *type);
+	return offset + length;
 }
 static unsigned
 witness_dissect_element_notifyResponse_messages(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info *di _U_, uint8_t *drep _U_)
@@ -287,7 +293,7 @@ witness_dissect_struct_IPaddrInfoList(tvbuff_t *tvb _U_, unsigned offset _U_, pa
 	}
 	offset = witness_dissect_element_IPaddrInfoList_length(tvb, offset, pinfo, tree, di, drep);
 	offset = witness_dissect_element_IPaddrInfoList_reserved(tvb, offset, pinfo, tree, di, drep);
-	num = tvb_get_letohl(tvb, offset);
+	num = tvb_get_uint32(tvb, offset, DREP_ENC_INTEGER(drep));
 	offset = witness_dissect_element_IPaddrInfoList_num(tvb, offset, pinfo, tree, di, drep);
 	for (i = 0; i < num; i++) {
 		offset = witness_dissect_element_IPaddrInfoList_addr(tvb, offset, pinfo, tree, di, drep);
@@ -696,7 +702,9 @@ witness_dissect_element_ResourceChange_type(tvbuff_t *tvb _U_, unsigned offset _
 static unsigned
 witness_dissect_element_ResourceChange_name(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_witness_witness_ResourceChange_name , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_witness_witness_ResourceChange_name , 0);
+	}
 
 	return offset;
 }

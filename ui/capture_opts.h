@@ -50,6 +50,7 @@ extern "C" {
 #define LONGOPT_CAPTURE_TMPDIR    LONGOPT_BASE_CAPTURE+4
 #define LONGOPT_UPDATE_INTERVAL   LONGOPT_BASE_CAPTURE+5
 #define LONGOPT_NO_OPTIMIZE       LONGOPT_BASE_CAPTURE+6
+#define LONGOPT_PROCESS_INFO      LONGOPT_BASE_CAPTURE+7
 
 /*
  * Options for capturing common to all capturing programs.
@@ -84,7 +85,8 @@ extern "C" {
     {"time-stamp-type",       ws_required_argument, NULL, LONGOPT_SET_TSTAMP_TYPE}, \
     {"compress-type",         ws_required_argument, NULL, LONGOPT_COMPRESS_TYPE}, \
     {"temp-dir",              ws_required_argument, NULL, LONGOPT_CAPTURE_TMPDIR},\
-    {"update-interval",       ws_required_argument, NULL, LONGOPT_UPDATE_INTERVAL},
+    {"update-interval",       ws_required_argument, NULL, LONGOPT_UPDATE_INTERVAL}, \
+    {"process-info",          ws_optional_argument, NULL, LONGOPT_PROCESS_INFO},
 
 
 #define OPTSTRING_CAPTURE_COMMON \
@@ -217,6 +219,9 @@ typedef struct interface_options_tag {
 #endif
     char             *extcap_control_in;    /**< Path to the extcap control input FIFO. */
     char             *extcap_control_out;   /**< Path to the extcap control output FIFO. */
+    unsigned          extcap_control_in_watch;  /**< GLib I/O watch ID for the extcap control input FIFO. */
+    unsigned          extcap_control_out_watch;  /**< GLib I/O watch ID for the extcap control input FIFO. */
+    GAsyncQueue      *extcap_control_out_q; /**< Asynchronous queue to receive control out to send */
     int               buffer_size;          /**< Capture buffer size in megabytes requested from the kernel. */
     bool              monitor_mode;         /**< Whether monitor mode (rfmon) is requested for this interface. */
 #ifdef HAVE_PCAP_REMOTE
@@ -237,6 +242,18 @@ typedef struct interface_options_tag {
     char             *timestamp_type;       /**< Requested timestamp type as a string; NULL if using the default. */
     int               timestamp_type_id;    /**< Numeric timestamp type passed to pcap_set_tstamp_type(); valid only when @p timestamp_type is non-NULL. */
 } interface_options;
+
+/**
+ * @brief What to record of the processes that sent or received each packet.
+ *
+ * The path, command line and user of a process can be sensitive, so they
+ * are only recorded, and only looked at, when explicitly asked for.
+ */
+typedef enum {
+    PROCESS_INFO_NONE,   /**< Nothing */
+    PROCESS_INFO_BASIC,  /**< What identifies a process: its ID, name and start time */
+    PROCESS_INFO_FULL    /**< Also its path, command line, parent and user */
+} process_info_level_e;
 
 /** Capture options coming from user interface */
 typedef struct capture_options_tag {
@@ -276,6 +293,7 @@ typedef struct capture_options_tag {
     char              *save_file;             /**< the capture file name */
     bool               group_read_access;     /**< true is group read permission needs to be set */
     bool               use_pcapng;            /**< true if file format is pcapng */
+    process_info_level_e process_info;        /**< What to record of the processes that sent or received each packet (pcapng only) */
     unsigned           update_interval;       /**< Time in milliseconds. How often to notify parent of new packet counts, check file duration, etc. */
 
     /* GUI related */
@@ -320,6 +338,11 @@ typedef struct capture_options_tag {
                                                    files as we close them */
     char              *print_name_to;         /**< output file name */
     char              *temp_dir;              /**< temporary directory path */
+    bool               temp_dir_from_prefs;   /**< true if temp_dir came from the
+                                                   capture.temp_dir preference rather
+                                                   than from --temp-dir or the Capture
+                                                   Options dialog, and so may be
+                                                   overridden by either */
 
     /* internally used (don't touch from outside) */
     bool               output_to_pipe;        /**< save_file is a pipe (named or stdout) */
@@ -377,6 +400,19 @@ capture_opts_add_opt(const char* app_env_var_prefix, capture_options *capture_op
  */
 extern void
 capture_opts_log(const char *domain, enum ws_log_level level, capture_options *capture_opts);
+
+/**
+ * @brief Get the directory in which to write temporary capture files.
+ *
+ * Returns the directory the user asked for - from --temp-dir, the Capture
+ * Options dialog, or the capture.temp_dir preference - and the system
+ * default when none of those chose one. Never returns NULL.
+ *
+ * @param capture_opts Pointer to the capture options structure, which may be NULL.
+ * @return The directory. Owned by the callee; do not free.
+ */
+extern const char *
+capture_opts_get_temp_dir(const capture_options *capture_opts);
 
 /**
  * @brief Lists available file types for capture options.

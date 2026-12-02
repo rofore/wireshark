@@ -24,18 +24,13 @@
 #include "app/application_flavor.h"
 
 #include "epan/addr_resolv.h"
-#include "epan/column-utils.h"
-#include "epan/disabled_protos.h"
-#include "epan/ftypes/ftypes.h"
 #include "epan/prefs.h"
 #include "epan/proto.h"
 #include "epan/tap.h"
 #include "epan/timestamp.h"
-#include "epan/decode_as.h"
 #include "epan/dfilter/dfilter-macro.h"
 
 #include "ui/commandline.h"
-#include "ui/decode_as_utils.h"
 #include "ui/preference_utils.h"
 #include "ui/language.h"
 #include "ui/recent.h"
@@ -44,25 +39,20 @@
 
 #include <ui/qt/utils/qt_ui_utils.h>
 #include <ui/qt/utils/color_utils.h>
+#include <ui/qt/utils/font_manager.h>
 #include <ui/qt/utils/software_update.h>
 #include <ui/qt/utils/theme_manager.h>
-#include "coloring_rules_dialog.h"
 
 #include "epan/color_filters.h"
+#include "epan/tag_rules.h"
 
 #include "extcap.h"
 #ifdef HAVE_LIBPCAP
 #include <capture/iface_monitor.h>
 #endif
 
-#include "wsutil/filter_files.h"
 #include "ui/capture_globals.h"
-#include "ui/file_dialog.h"
 #include "ui/recent_utils.h"
-
-#ifdef HAVE_LIBPCAP
-#include "ui/capture.h"
-#endif
 
 #include "wsutil/utf8_entities.h"
 
@@ -127,7 +117,7 @@ QString MainApplication::window_title_separator_ = QString::fromUtf8(" " UTF8_MI
 class MimeDatabaseInitThread : public QRunnable
 {
 private:
-    void run()
+    void run() override
     {
         QMimeDatabase mime_db;
         mime_db.mimeTypeForData(QByteArray());
@@ -190,7 +180,7 @@ void MainApplication::helpTopicAction(topic_action_e action)
     }
 }
 
-void MainApplication::setConfigurationProfile(const char *profile_name, bool write_recent_file)
+void MainApplication::setConfigurationProfile(const char *profile_name, bool write_recent_file, bool reload)
 {
     char  *rf_path;
     int    rf_open_errno;
@@ -200,25 +190,11 @@ void MainApplication::setConfigurationProfile(const char *profile_name, bool wri
     /* First check if profile exists */
     if (!profile_exists(env_prefix, profile_name, false)) {
         if (profile_exists(env_prefix, profile_name, true)) {
-            char  *pf_dir_path, *pf_dir_path2, *pf_filename;
             /* Copy from global profile */
-            if (create_persconffile_profile(env_prefix, profile_name, &pf_dir_path) == -1) {
-                simple_dialog(ESD_TYPE_ERROR, ESD_BTN_OK,
-                    "Can't create directory\n\"%s\":\n%s.",
-                    pf_dir_path, g_strerror(errno));
-
-                g_free(pf_dir_path);
-            }
-
-            if (copy_persconffile_profile(env_prefix, profile_name, profile_name, true, &pf_filename,
-                    &pf_dir_path, &pf_dir_path2) == -1) {
-                simple_dialog(ESD_TYPE_ERROR, ESD_BTN_OK,
-                    "Can't copy file \"%s\" in directory\n\"%s\" to\n\"%s\":\n%s.",
-                    pf_filename, pf_dir_path2, pf_dir_path, g_strerror(errno));
-
-                g_free(pf_filename);
-                g_free(pf_dir_path);
-                g_free(pf_dir_path2);
+            char *err = NULL;
+            if (!copy_global_profile(env_prefix, profile_name, &err)) {
+                simple_dialog(ESD_TYPE_ERROR, ESD_BTN_OK, "%s", err);
+                g_free(err);
             }
         } else {
             /* No personal and no global profile exists */
@@ -227,7 +203,7 @@ void MainApplication::setConfigurationProfile(const char *profile_name, bool wri
     }
 
     /* Then check if changing to another profile */
-    if (profile_name && strcmp (profile_name, get_profile_name()) == 0) {
+    if (!reload && profile_name && strcmp (profile_name, get_profile_name()) == 0) {
         return;
     }
 
@@ -251,6 +227,11 @@ void MainApplication::setConfigurationProfile(const char *profile_name, bool wri
     /* Apply new preferences */
     readConfigurationFiles(true);
 
+    /* Reading the new profile's preferences reset every registered preference,
+     * including the ones that are shared by all of our profiles. Those aren't
+     * part of the profile we're leaving, so read them back in. */
+    extcap_read_preferences();
+
     /* Apply command-line preferences */
     commandline_options_reapply();
     extcap_register_preferences(NULL, NULL);
@@ -264,6 +245,7 @@ void MainApplication::setConfigurationProfile(const char *profile_name, bool wri
             rf_path, g_strerror(rf_open_errno));
         g_free(rf_path);
     }
+    FontManager::instance()->restoreZoomLevel();
     if (recent.gui_fileopen_remembered_dir &&
         test_for_directory(recent.gui_fileopen_remembered_dir) == EISDIR) {
         set_last_open_dir(recent.gui_fileopen_remembered_dir);
@@ -296,6 +278,9 @@ void MainApplication::setConfigurationProfile(const char *profile_name, bool wri
         simple_dialog(ESD_TYPE_ERROR, ESD_BTN_OK, "%s", err_msg);
         g_free(err_msg);
     }
+
+    /* Reload tag rules (profile-specific file changes; global file stays the same) */
+    tag_rules_reload();
 
     /* Capture-interface prefs are now watched by InterfaceListManager, which
        rescans when capture_no_interface_load / capture_no_extcap flips. A profile
@@ -419,7 +404,7 @@ MainApplication::MainApplication(int &argc,  char **argv) :
     is_reloading_lua_(false),
     if_notifier_(NULL),
     active_captures_(0)
-#if defined(Q_OS_MAC) || defined(Q_OS_WIN)
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
     , normal_icon_(windowIcon())
 #endif
 {
@@ -430,8 +415,6 @@ MainApplication::MainApplication(int &argc,  char **argv) :
 
     Q_INIT_RESOURCE(about);
     Q_INIT_RESOURCE(i18n);
-    Q_INIT_RESOURCE(layout);
-    Q_INIT_RESOURCE(stock_icons);
     Q_INIT_RESOURCE(languages);
 
     // Initialize the ThemeManager as early as possible so that any
@@ -473,6 +456,9 @@ MainApplication::MainApplication(int &argc,  char **argv) :
     connect(&tap_update_timer_, &QTimer::timeout, this, &MainApplication::updateTaps);
 
     setStyle(new ThemeStyler);
+    // setStyle() rebuilds Qt's per-class font table from the platform theme,
+    // dropping the zoomed or overridden class fonts pushed by ThemeManager.
+    FontManager::instance()->reapplyApplicationFonts();
 
     connect(qApp, &QApplication::aboutToQuit, this, &MainApplication::cleanup);
 }
@@ -825,22 +811,13 @@ static void switchTranslator(QTranslator& myTranslator, const QLocale &locale, c
          * locale.uiLanguages(); the first language in that list is not
          * necessarily locale.language(), especially on Windows (See #17221.)
          */
-        qWarning() << "Couldn't load" << filename << "translations!" << "Searched:" << searchPath;
+        qWarning() << "Couldn't load" << filename << "translations." << "Searched:" << searchPath;
     }
 }
 
-void MainApplication::loadLanguage(const QString newLanguage)
+QStringList MainApplication::getTranslationsPaths() const
 {
-    QLocale locale;
     const char* env_prefix = application_configuration_environment_prefix();
-
-    if (newLanguage.isEmpty() || newLanguage == USE_SYSTEM_LANGUAGE) {
-        locale = QLocale::system();
-    } else {
-        locale = QLocale(newLanguage);
-    }
-
-    QLocale::setDefault(locale);
 
     // Search path list ordered by priority. Prefer personal configuration
     // to global datadir to embedded resources to Qt global directory.
@@ -850,10 +827,27 @@ void MainApplication::loadLanguage(const QString newLanguage)
     searchPath.emplaceBack(QStringLiteral(":/i18n/"));
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
-    searchPath.append(QLibraryInfo::path(QLibraryInfo::TranslationsPath));
+    searchPath.append(QLibraryInfo::paths(QLibraryInfo::TranslationsPath));
 #else
     searchPath.emplaceBack(QLibraryInfo::path(QLibraryInfo::TranslationsPath));
 #endif
+
+    return searchPath;
+}
+
+void MainApplication::loadLanguage(const QString newLanguage)
+{
+    QLocale locale;
+
+    if (newLanguage.isEmpty() || newLanguage == USE_SYSTEM_LANGUAGE) {
+        locale = QLocale::system();
+    } else {
+        locale = QLocale(newLanguage);
+    }
+
+    QLocale::setDefault(locale);
+
+    QStringList searchPath = getTranslationsPaths();
 
     // Translations are searched for in the reverse order in which they were
     // installed, so install the Qt generic translator first and ours last.
@@ -863,6 +857,38 @@ void MainApplication::loadLanguage(const QString newLanguage)
     // There is a stratoshark_en.[ts|qm] file too (for plurals?) though I'm
     // not sure if it's used properly.
     switchTranslator(mainApp->translator, locale, QStringLiteral("wireshark"), searchPath);
+}
+
+QString MainApplication::translateSystemLocale(const char *context, const char *sourceText, const char *disambiguation, int n) const
+{
+    // If we called this a lot, we could store the system QTranslators as
+    // member variables, but we only call this when constructing the
+    // language preference QComboBox.
+    QTranslator systemTranslator;
+    QString translated;
+    QStringList searchPath = getTranslationsPaths();
+
+    // Search in our translations first
+    for (const QString &path : searchPath) {
+        if (systemTranslator.load(QLocale::system(), QStringLiteral("wireshark"), QStringLiteral("_"), path)) {
+            translated = systemTranslator.translate(context, sourceText, disambiguation, n);
+            if (!translated.isEmpty()) {
+                return translated;
+            }
+        }
+    }
+
+    // Try the generic Qt translations
+    for (const QString &path : searchPath) {
+        if (systemTranslator.load(QLocale::system(), QStringLiteral("qt"), QStringLiteral("_"), path)) {
+            translated = systemTranslator.translate(context, sourceText, disambiguation, n);
+            if (!translated.isEmpty()) {
+                return translated;
+            }
+        }
+    }
+
+    return QString::fromUtf8(sourceText);
 }
 
 void MainApplication::doTriggerMenuItem(MainMenuItem menuItem)

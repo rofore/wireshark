@@ -90,6 +90,8 @@ static int ett_matter_tlv;
 static int ett_matter_tlv_control;
 
 static expert_field ei_matter_tlv_unsupported_control;
+static expert_field ei_matter_short_secured_payload;
+static expert_field ei_matter_tlv_length;
 
 /* message flags + session ID + security flags + counter */
 #define MATTER_MIN_LENGTH 8
@@ -312,7 +314,14 @@ dissect_matter(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _
         offset += dissect_matter_payload(next_tvb, pinfo, payload_tree);
     } else {
         // Secured sessions not yet supported in the dissector.
-        uint32_t payload_length = tvb_reported_length_remaining(tvb, offset) - CRYPTO_AEAD_MIC_LENGTH;
+        unsigned remaining = tvb_reported_length_remaining(tvb, offset);
+        uint32_t payload_length;
+
+        if (remaining < CRYPTO_AEAD_MIC_LENGTH) {
+            proto_tree_add_expert_remaining(matter_tree, pinfo, &ei_matter_short_secured_payload, tvb, offset);
+            return tvb_captured_length(tvb);
+        }
+        payload_length = remaining - CRYPTO_AEAD_MIC_LENGTH;
         proto_tree_add_none_format(matter_tree, hf_payload, tvb, offset, payload_length, "Encrypted Payload (%u bytes)", payload_length);
         proto_tree_add_item(matter_tree, hf_payload_mic, tvb, offset + payload_length, CRYPTO_AEAD_MIC_LENGTH, ENC_NA);
     }
@@ -479,6 +488,11 @@ dissect_matter_tlv(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *da
             int size = elem_sizes[control_element & 0x03];
             proto_tree_add_item_ret_uint64(tree_element, hf_matter_tlv_elem_length, tvb, offset, size, ENC_LITTLE_ENDIAN, &str_length);
             offset += size;
+            if (str_length > (unsigned)tvb_reported_length_remaining(tvb, offset)) {
+                expert_add_info(pinfo, ti_element, &ei_matter_tlv_length);
+                proto_item_set_len(ti_element, offset - base_offset);
+                return length;
+            }
             proto_tree_add_item(tree_element, hf_matter_tlv_elem_value_bytes, tvb, offset, (int)str_length, ENC_NA);
             offset += (int)str_length;
             break;
@@ -488,7 +502,9 @@ dissect_matter_tlv(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *da
         case 0x15: // Structure
         case 0x16: // Array
         case 0x17: // List
+            increment_dissection_depth(pinfo);
             offset += dissect_matter_tlv(tvb_new_subset_remaining(tvb, offset), pinfo, tree_element, data);
+            decrement_dissection_depth(pinfo);
             break;
         default:
             goto unsupported_control;
@@ -727,6 +743,14 @@ proto_register_matter(void)
         { &ei_matter_tlv_unsupported_control,
           { "matter.tlv.control.unsupported", PI_UNDECODED, PI_WARN,
             "Unsupported Matter-TLV control byte", EXPFILL }
+        },
+        { &ei_matter_tlv_length,
+          { "matter.tlv.length.invalid", PI_MALFORMED, PI_ERROR,
+            "Matter-TLV string length exceeds the remaining data", EXPFILL }
+        },
+        { &ei_matter_short_secured_payload,
+          { "matter.payload.too_short", PI_MALFORMED, PI_ERROR,
+            "Secured payload shorter than the message integrity code", EXPFILL }
         },
     };
 

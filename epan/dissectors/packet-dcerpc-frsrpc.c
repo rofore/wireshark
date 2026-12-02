@@ -14,6 +14,7 @@
 #include <wsutil/array.h>
 #include <epan/packet.h>
 #include <epan/tfs.h>
+#include <epan/exceptions.h>
 
 #include "packet-dcerpc.h"
 #include "packet-dcerpc-nt.h"
@@ -638,15 +639,16 @@ static unsigned frsrpc_dissect_element_FrsStartPromotionParent_partner_guid__(tv
 static unsigned frsrpc_dissect_element_FrsStartPromotionParent_parent_guid(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_);
 static unsigned frsrpc_dissect_element_FrsStartPromotionParent_parent_guid_(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_);
 static unsigned frsrpc_dissect_element_FrsStartPromotionParent_parent_guid__(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_);
+	#include <epan/exceptions.h>
 static unsigned
 frsrpc_dissect_element_CommPktChangeOrderCommand_file_name(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di, uint8_t *drep _U_)
 {
 	int conformant = di->conformant_run;
 	if (!conformant) {
-		uint32_t soffset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_frsrpc_CommPktChangeOrderCommand_file_name, 0);
-		/* The difference has to be 4 due to the uint16 of the length  + null terminator utf16*/
-		DISSECTOR_ASSERT(soffset - offset < 261);
-		offset += 261;
+		/* uint16 file_name[FRSRPC_MAX_PATH+1], padded with zeros */
+		proto_tree_add_item(tree, hf_frsrpc_CommPktChangeOrderCommand_file_name, tvb,
+		    offset, 2*(260+1), ENC_UTF_16|DREP_ENC_INTEGER(drep));
+		offset += 2*(260+1);
 	}
 	return offset;
 }
@@ -713,7 +715,11 @@ frsrpc_dissect_struct_frsrpc_CommPktChunkCtr(tvbuff_t *tvb, unsigned offset, pac
 		proto_tree *subtree = proto_item_add_subtree(item, ett_ChunkCtr);
 		di->no_align = 1;
 		while (remaining > 0) {
+			unsigned old_offset = offset;
 			offset = frsrpc_dissect_struct_CommPktChunk(tvb, offset, pinfo, subtree, di, drep, hf_CommPktChunk, param);
+			/* A chunk size near 2^32 wraps the offset back */
+			if (offset <= old_offset)
+				THROW(ReportedBoundsError);
 			remaining = tvb_reported_length_remaining(tvb, offset);
 		}
 		di->no_align = align_status;
@@ -739,9 +745,12 @@ frsrpc_dissect_element_CommPktChunkGuidName_guid(tvbuff_t *tvb _U_, unsigned off
 		offset = dissect_ndr_uint3264(tvb, offset, pinfo, tree, di, drep, hf_frsrpc_frsrpc_CommPktChunkGuidName_guid_, &size);
 		di->call_data->flags &= ~DCERPC_IS_NDR64;
 		subtvb = tvb_new_subset_length(tvb, offset, (const unsigned)size);
-		frsrpc_dissect_element_CommPktChunkGuidName_guid_(subtvb, 0, pinfo, tree, di, drep);
+		TRY {
+			frsrpc_dissect_element_CommPktChunkGuidName_guid_(subtvb, 0, pinfo, tree, di, drep);
+		} FINALLY {
+			di->call_data->flags = saved_flags;
+		} ENDTRY;
 		offset += (unsigned)size;
-		di->call_data->flags = saved_flags;
 	}
 
 	return offset;
@@ -767,9 +776,12 @@ frsrpc_dissect_element_CommPktChunkGuidName_name(tvbuff_t *tvb _U_, unsigned off
 		offset = dissect_ndr_uint3264(tvb, offset, pinfo, tree, di, drep, hf_frsrpc_frsrpc_CommPktChunkGuidName_name_, &size);
 		di->call_data->flags &= ~DCERPC_IS_NDR64;
 		subtvb = tvb_new_subset_length(tvb, offset, (const unsigned)size);
-		frsrpc_dissect_element_CommPktChunkGuidName_name_(subtvb, 0, pinfo, tree, di, drep);
+		TRY {
+			frsrpc_dissect_element_CommPktChunkGuidName_name_(subtvb, 0, pinfo, tree, di, drep);
+		} FINALLY {
+			di->call_data->flags = saved_flags;
+		} ENDTRY;
 		offset += (unsigned)size;
-		di->call_data->flags = saved_flags;
 	}
 
 	return offset;
@@ -778,7 +790,9 @@ frsrpc_dissect_element_CommPktChunkGuidName_name(tvbuff_t *tvb _U_, unsigned off
 static unsigned
 frsrpc_dissect_element_CommPktChunkGuidName_name_(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_frsrpc_frsrpc_CommPktChunkGuidName_name , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_frsrpc_frsrpc_CommPktChunkGuidName_name , 0);
+	}
 
 	return offset;
 }
@@ -2150,9 +2164,12 @@ frsrpc_dissect_element_CommPktChunkData_join_guid(tvbuff_t *tvb _U_, unsigned of
 		offset = dissect_ndr_uint3264(tvb, offset, pinfo, tree, di, drep, hf_frsrpc_frsrpc_CommPktChunkData_join_guid_, &size);
 		di->call_data->flags &= ~DCERPC_IS_NDR64;
 		subtvb = tvb_new_subset_length(tvb, offset, (const unsigned)size);
-		frsrpc_dissect_element_CommPktChunkData_join_guid_(subtvb, 0, pinfo, tree, di, drep);
+		TRY {
+			frsrpc_dissect_element_CommPktChunkData_join_guid_(subtvb, 0, pinfo, tree, di, drep);
+		} FINALLY {
+			di->call_data->flags = saved_flags;
+		} ENDTRY;
 		offset += (unsigned)size;
-		di->call_data->flags = saved_flags;
 	}
 
 	return offset;
@@ -2186,9 +2203,12 @@ frsrpc_dissect_element_CommPktChunkData_vvector(tvbuff_t *tvb _U_, unsigned offs
 		offset = dissect_ndr_uint3264(tvb, offset, pinfo, tree, di, drep, hf_frsrpc_frsrpc_CommPktChunkData_vvector_, &size);
 		di->call_data->flags &= ~DCERPC_IS_NDR64;
 		subtvb = tvb_new_subset_length(tvb, offset, (const unsigned)size);
-		frsrpc_dissect_element_CommPktChunkData_vvector_(subtvb, 0, pinfo, tree, di, drep);
+		TRY {
+			frsrpc_dissect_element_CommPktChunkData_vvector_(subtvb, 0, pinfo, tree, di, drep);
+		} FINALLY {
+			di->call_data->flags = saved_flags;
+		} ENDTRY;
 		offset += (unsigned)size;
-		di->call_data->flags = saved_flags;
 	}
 
 	return offset;
@@ -2214,9 +2234,12 @@ frsrpc_dissect_element_CommPktChunkData_join_time(tvbuff_t *tvb _U_, unsigned of
 		offset = dissect_ndr_uint3264(tvb, offset, pinfo, tree, di, drep, hf_frsrpc_frsrpc_CommPktChunkData_join_time_, &size);
 		di->call_data->flags &= ~DCERPC_IS_NDR64;
 		subtvb = tvb_new_subset_length(tvb, offset, (const unsigned)size);
-		frsrpc_dissect_element_CommPktChunkData_join_time_(subtvb, 0, pinfo, tree, di, drep);
+		TRY {
+			frsrpc_dissect_element_CommPktChunkData_join_time_(subtvb, 0, pinfo, tree, di, drep);
+		} FINALLY {
+			di->call_data->flags = saved_flags;
+		} ENDTRY;
 		offset += (unsigned)size;
-		di->call_data->flags = saved_flags;
 	}
 
 	return offset;
@@ -2242,9 +2265,12 @@ frsrpc_dissect_element_CommPktChunkData_replica_version_guid(tvbuff_t *tvb _U_, 
 		offset = dissect_ndr_uint3264(tvb, offset, pinfo, tree, di, drep, hf_frsrpc_frsrpc_CommPktChunkData_replica_version_guid_, &size);
 		di->call_data->flags &= ~DCERPC_IS_NDR64;
 		subtvb = tvb_new_subset_length(tvb, offset, (const unsigned)size);
-		frsrpc_dissect_element_CommPktChunkData_replica_version_guid_(subtvb, 0, pinfo, tree, di, drep);
+		TRY {
+			frsrpc_dissect_element_CommPktChunkData_replica_version_guid_(subtvb, 0, pinfo, tree, di, drep);
+		} FINALLY {
+			di->call_data->flags = saved_flags;
+		} ENDTRY;
 		offset += (unsigned)size;
-		di->call_data->flags = saved_flags;
 	}
 
 	return offset;
@@ -2310,9 +2336,12 @@ frsrpc_dissect_element_CommPktChunkData_gvsn(tvbuff_t *tvb _U_, unsigned offset 
 		offset = dissect_ndr_uint3264(tvb, offset, pinfo, tree, di, drep, hf_frsrpc_frsrpc_CommPktChunkData_gvsn_, &size);
 		di->call_data->flags &= ~DCERPC_IS_NDR64;
 		subtvb = tvb_new_subset_length(tvb, offset, (const unsigned)size);
-		frsrpc_dissect_element_CommPktChunkData_gvsn_(subtvb, 0, pinfo, tree, di, drep);
+		TRY {
+			frsrpc_dissect_element_CommPktChunkData_gvsn_(subtvb, 0, pinfo, tree, di, drep);
+		} FINALLY {
+			di->call_data->flags = saved_flags;
+		} ENDTRY;
 		offset += (unsigned)size;
-		di->call_data->flags = saved_flags;
 	}
 
 	return offset;
@@ -2338,9 +2367,12 @@ frsrpc_dissect_element_CommPktChunkData_co_guid(tvbuff_t *tvb _U_, unsigned offs
 		offset = dissect_ndr_uint3264(tvb, offset, pinfo, tree, di, drep, hf_frsrpc_frsrpc_CommPktChunkData_co_guid_, &size);
 		di->call_data->flags &= ~DCERPC_IS_NDR64;
 		subtvb = tvb_new_subset_length(tvb, offset, (const unsigned)size);
-		frsrpc_dissect_element_CommPktChunkData_co_guid_(subtvb, 0, pinfo, tree, di, drep);
+		TRY {
+			frsrpc_dissect_element_CommPktChunkData_co_guid_(subtvb, 0, pinfo, tree, di, drep);
+		} FINALLY {
+			di->call_data->flags = saved_flags;
+		} ENDTRY;
 		offset += (unsigned)size;
-		di->call_data->flags = saved_flags;
 	}
 
 	return offset;
@@ -2374,9 +2406,12 @@ frsrpc_dissect_element_CommPktChunkData_remote_co(tvbuff_t *tvb _U_, unsigned of
 		offset = dissect_ndr_uint3264(tvb, offset, pinfo, tree, di, drep, hf_frsrpc_frsrpc_CommPktChunkData_remote_co_, &size);
 		di->call_data->flags &= ~DCERPC_IS_NDR64;
 		subtvb = tvb_new_subset_length(tvb, offset, (const unsigned)size);
-		frsrpc_dissect_element_CommPktChunkData_remote_co_(subtvb, 0, pinfo, tree, di, drep);
+		TRY {
+			frsrpc_dissect_element_CommPktChunkData_remote_co_(subtvb, 0, pinfo, tree, di, drep);
+		} FINALLY {
+			di->call_data->flags = saved_flags;
+		} ENDTRY;
 		offset += (unsigned)size;
-		di->call_data->flags = saved_flags;
 	}
 
 	return offset;
@@ -2402,9 +2437,12 @@ frsrpc_dissect_element_CommPktChunkData_co_ext_win2k(tvbuff_t *tvb _U_, unsigned
 		offset = dissect_ndr_uint3264(tvb, offset, pinfo, tree, di, drep, hf_frsrpc_frsrpc_CommPktChunkData_co_ext_win2k_, &size);
 		di->call_data->flags &= ~DCERPC_IS_NDR64;
 		subtvb = tvb_new_subset_length(tvb, offset, (const unsigned)size);
-		frsrpc_dissect_element_CommPktChunkData_co_ext_win2k_(subtvb, 0, pinfo, tree, di, drep);
+		TRY {
+			frsrpc_dissect_element_CommPktChunkData_co_ext_win2k_(subtvb, 0, pinfo, tree, di, drep);
+		} FINALLY {
+			di->call_data->flags = saved_flags;
+		} ENDTRY;
 		offset += (unsigned)size;
-		di->call_data->flags = saved_flags;
 	}
 
 	return offset;
@@ -2575,9 +2613,12 @@ frsrpc_dissect_element_CommPktChunk_data(tvbuff_t *tvb _U_, unsigned offset _U_,
 		offset = dissect_ndr_uint3264(tvb, offset, pinfo, tree, di, drep, hf_frsrpc_frsrpc_CommPktChunk_data_, &size);
 		di->call_data->flags &= ~DCERPC_IS_NDR64;
 		subtvb = tvb_new_subset_length(tvb, offset, (const unsigned)size);
-		frsrpc_dissect_element_CommPktChunk_data_(subtvb, 0, pinfo, tree, di, drep, type);
+		TRY {
+			frsrpc_dissect_element_CommPktChunk_data_(subtvb, 0, pinfo, tree, di, drep, type);
+		} FINALLY {
+			di->call_data->flags = saved_flags;
+		} ENDTRY;
 		offset += (unsigned)size;
-		di->call_data->flags = saved_flags;
 	}
 
 	return offset;
@@ -2725,9 +2766,12 @@ frsrpc_dissect_element_FrsSendCommPktReq_ctr_(tvbuff_t *tvb _U_, unsigned offset
 		offset = dissect_ndr_uint3264(tvb, offset, pinfo, tree, di, drep, hf_frsrpc_frsrpc_FrsSendCommPktReq_ctr_, &size);
 		di->call_data->flags &= ~DCERPC_IS_NDR64;
 		subtvb = tvb_new_subset_length(tvb, offset, (const unsigned)size);
-		frsrpc_dissect_element_FrsSendCommPktReq_ctr__(subtvb, 0, pinfo, tree, di, drep);
+		TRY {
+			frsrpc_dissect_element_FrsSendCommPktReq_ctr__(subtvb, 0, pinfo, tree, di, drep);
+		} FINALLY {
+			di->call_data->flags = saved_flags;
+		} ENDTRY;
 		offset += (unsigned)size;
-		di->call_data->flags = saved_flags;
 	}
 
 	return offset;
@@ -3160,9 +3204,12 @@ frsrpc_dissect_element_FrsStartPromotionParent_connection_guid_(tvbuff_t *tvb _U
 		offset = dissect_ndr_uint3264(tvb, offset, pinfo, tree, di, drep, hf_frsrpc_frsrpc_FrsStartPromotionParent_connection_guid_, &size);
 		di->call_data->flags &= ~DCERPC_IS_NDR64;
 		subtvb = tvb_new_subset_length(tvb, offset, (const unsigned)size);
-		frsrpc_dissect_element_FrsStartPromotionParent_connection_guid__(subtvb, 0, pinfo, tree, di, drep);
+		TRY {
+			frsrpc_dissect_element_FrsStartPromotionParent_connection_guid__(subtvb, 0, pinfo, tree, di, drep);
+		} FINALLY {
+			di->call_data->flags = saved_flags;
+		} ENDTRY;
 		offset += (unsigned)size;
-		di->call_data->flags = saved_flags;
 	}
 
 	return offset;
@@ -3196,9 +3243,12 @@ frsrpc_dissect_element_FrsStartPromotionParent_partner_guid_(tvbuff_t *tvb _U_, 
 		offset = dissect_ndr_uint3264(tvb, offset, pinfo, tree, di, drep, hf_frsrpc_frsrpc_FrsStartPromotionParent_partner_guid_, &size);
 		di->call_data->flags &= ~DCERPC_IS_NDR64;
 		subtvb = tvb_new_subset_length(tvb, offset, (const unsigned)size);
-		frsrpc_dissect_element_FrsStartPromotionParent_partner_guid__(subtvb, 0, pinfo, tree, di, drep);
+		TRY {
+			frsrpc_dissect_element_FrsStartPromotionParent_partner_guid__(subtvb, 0, pinfo, tree, di, drep);
+		} FINALLY {
+			di->call_data->flags = saved_flags;
+		} ENDTRY;
 		offset += (unsigned)size;
-		di->call_data->flags = saved_flags;
 	}
 
 	return offset;
@@ -3232,9 +3282,12 @@ frsrpc_dissect_element_FrsStartPromotionParent_parent_guid_(tvbuff_t *tvb _U_, u
 		offset = dissect_ndr_uint3264(tvb, offset, pinfo, tree, di, drep, hf_frsrpc_frsrpc_FrsStartPromotionParent_parent_guid_, &size);
 		di->call_data->flags &= ~DCERPC_IS_NDR64;
 		subtvb = tvb_new_subset_length(tvb, offset, (const unsigned)size);
-		frsrpc_dissect_element_FrsStartPromotionParent_parent_guid__(subtvb, 0, pinfo, tree, di, drep);
+		TRY {
+			frsrpc_dissect_element_FrsStartPromotionParent_parent_guid__(subtvb, 0, pinfo, tree, di, drep);
+		} FINALLY {
+			di->call_data->flags = saved_flags;
+		} ENDTRY;
 		offset += (unsigned)size;
-		di->call_data->flags = saved_flags;
 	}
 
 	return offset;
@@ -3495,7 +3548,7 @@ void proto_register_dcerpc_frsrpc(void)
 	{ &hf_CommPktChunk,
 	  { "Chunk", "frsrpc.chunk.ctr.chunk", FT_NONE, BASE_NONE, NULL, 0, NULL, HFILL }},
 	{ &hf_frsrpc_CommPktChangeOrderCommand_file_name,
-	  { "File Name", "frsrpc.CommPktChangeOrderCommand.file_name", FT_STRING, BASE_NONE, NULL, 0, NULL, HFILL }},
+	  { "File Name", "frsrpc.CommPktChangeOrderCommand.file_name", FT_STRINGZPAD, BASE_NONE, NULL, 0, NULL, HFILL }},
 	{ &hf_frsrpc_frsrpc_CommPktChangeOrderCommand_ack_version,
 	  { "Ack Version", "frsrpc.frsrpc_CommPktChangeOrderCommand.ack_version", FT_UINT64, BASE_DEC, NULL, 0, NULL, HFILL }},
 	{ &hf_frsrpc_frsrpc_CommPktChangeOrderCommand_change_order_guid,

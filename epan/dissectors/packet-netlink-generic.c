@@ -13,6 +13,7 @@
 #include "config.h"
 
 #include <epan/packet.h>
+#include <epan/proto_data.h>
 #include <wsutil/array.h>
 #include "packet-netlink.h"
 
@@ -167,6 +168,13 @@ static int ett_genl_nested_attr;
  * Maps family IDs (integers) to family names (strings) within a capture file.
  */
 static wmem_multimap_t *genl_family_map;
+
+/* Family resolved for a message on the first pass, kept per message so
+ * later passes decode it the same way. */
+typedef struct {
+	const char *family_name;
+	uint32_t    newfamily_frame_num;
+} genl_msg_family_t;
 
 static int * const genl_ctrl_op_flags_fields[] = {
 	&hf_genl_ctrl_op_flags_admin_perm,
@@ -329,7 +337,7 @@ dissect_genl_ctrl(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree _U_, void 
 	 * future packets can be linked to a protocol.
 	 * Do not allow overwriting our control protocol.
 	 */
-	if (info.family_id && info.family_id != WS_GENL_ID_CTRL && info.family_name) {
+	if (!PINFO_FD_VISITED(pinfo) && info.family_id && info.family_id != WS_GENL_ID_CTRL && info.family_name) {
 		wmem_multimap_insert32(genl_family_map, GUINT_TO_POINTER(info.family_id), pinfo->num, wmem_strdup(wmem_file_scope(), (char*)info.family_name));
 	}
 
@@ -365,7 +373,8 @@ dissect_netlink_generic(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
 	tvbuff_t *next_tvb;
 	unsigned offset = 0;
 
-	DISSECTOR_ASSERT(nl_data && nl_data->magic == PACKET_NETLINK_MAGIC);
+	if (!nl_data || nl_data->magic != PACKET_NETLINK_MAGIC)
+		return 0;
 
 	col_set_str(pinfo->cinfo, COL_PROTOCOL, "Netlink generic");
 	col_clear(pinfo->cinfo, COL_INFO);
@@ -375,7 +384,23 @@ dissect_netlink_generic(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
 
 	/* Netlink message header (nlmsghdr) */
 	offset = dissect_netlink_header(tvb, pinfo, nlmsg_tree, offset, nl_data->encoding, hf_genl_family_id, &pi_type);
-	family_name = (const char *)wmem_multimap_lookup32_le_full(genl_family_map, GUINT_TO_POINTER(nl_data->type), pinfo->num, &newfamily_frame_num);
+	{
+		unsigned msg_key = (unsigned)tvb_raw_offset(tvb);
+		genl_msg_family_t *mf = (genl_msg_family_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_netlink_generic, msg_key);
+		if (mf == NULL) {
+			newfamily_frame_num = 0;
+			family_name = (const char *)wmem_multimap_lookup32_le_full(genl_family_map, GUINT_TO_POINTER(nl_data->type), pinfo->num, &newfamily_frame_num);
+			if (!PINFO_FD_VISITED(pinfo)) {
+				mf = wmem_new(wmem_file_scope(), genl_msg_family_t);
+				mf->family_name = family_name;
+				mf->newfamily_frame_num = newfamily_frame_num;
+				p_add_proto_data(wmem_file_scope(), pinfo, proto_netlink_generic, msg_key, mf);
+			}
+		} else {
+			family_name = mf->family_name;
+			newfamily_frame_num = mf->newfamily_frame_num;
+		}
+	}
 	proto_item_append_text(pi_type, " (%s)", family_name ? family_name : "Unknown");
 
 	/* Populate info from Generic Netlink message header (genlmsghdr) */
@@ -402,8 +427,8 @@ dissect_netlink_generic(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
 
 	/* No subdissector added the genl header, do it now. */
 	offset = dissect_genl_header(next_tvb, &info, nl_data, -1);
-	if (tvb_reported_length_remaining(tvb, offset)) {
-		next_tvb = tvb_new_subset_remaining(tvb, offset);
+	if (tvb_reported_length_remaining(next_tvb, offset)) {
+		next_tvb = tvb_new_subset_remaining(next_tvb, offset);
 		call_data_dissector(next_tvb, pinfo, tree);
 	}
 

@@ -14,6 +14,7 @@
 
 #include <epan/packet.h>
 #include <epan/expert.h>
+#include <epan/exceptions.h>
 
 #include <wiretap/tnef.h>
 
@@ -262,17 +263,15 @@ static int dissect_counted_values(tvbuff_t *tvb, int offset, int hf_id,  packet_
 
 static int dissect_counted_address(tvbuff_t *tvb, int offset, packet_info *pinfo _U_, proto_tree *tree)
 {
-  uint16_t length;
+  uint32_t length;
 
-  length = tvb_get_letohs(tvb, offset);
-  proto_tree_add_item(tree, hf_tnef_value_length, tvb, offset, 2, ENC_LITTLE_ENDIAN);
+  proto_tree_add_item_ret_uint(tree, hf_tnef_value_length, tvb, offset, 2, ENC_LITTLE_ENDIAN, &length);
   offset += 2;
 
   proto_tree_add_item(tree, hf_tnef_attribute_display_name, tvb, offset, length, ENC_ASCII);
   offset += length;
 
-  length = tvb_get_letohs(tvb, offset);
-  proto_tree_add_item(tree, hf_tnef_value_length, tvb, offset, 2, ENC_LITTLE_ENDIAN);
+  proto_tree_add_item_ret_uint(tree, hf_tnef_value_length, tvb, offset, 2, ENC_LITTLE_ENDIAN, &length);
   offset += 2;
 
   proto_tree_add_item(tree, hf_tnef_attribute_email_address, tvb, offset, length, ENC_ASCII);
@@ -311,6 +310,11 @@ static void dissect_DTR(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree)
 }
 
 
+static void tnef_free_ndr_pointer_list(void *data)
+{
+  free_ndr_pointer_list((dcerpc_info *)data);
+}
+
 static void dissect_mapiprops(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned oem_encoding)
 {
   proto_item *item, *prop_item;
@@ -320,8 +324,8 @@ static void dissect_mapiprops(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tre
   int         offset, start_offset;
 
   uint8_t     drep[] = {0x10 /* LE */, /* DCE_RPC_DREP_FP_IEEE */ 0 };
-  static dcerpc_info di;
-  static dcerpc_call_value call_data;
+  dcerpc_info di = {0};
+  dcerpc_call_value call_data = {0};
 
   offset = 0;
 
@@ -329,6 +333,8 @@ static void dissect_mapiprops(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tre
   /* we need di->call_data->flags.NDR64 == 0 */
   di.call_data = &call_data;
   di.dcerpc_procedure_name = "";
+
+  CLEANUP_PUSH(tnef_free_ndr_pointer_list, &di);
 
   /* first the count */
   proto_tree_add_item(tree, hf_tnef_mapi_props_count, tvb, offset, 4, ENC_LITTLE_ENDIAN);
@@ -339,6 +345,10 @@ static void dissect_mapiprops(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tre
   while(tvb_reported_length_remaining(tvb, offset) > 0 ) {
 
     start_offset = offset;
+
+    /* The pointer list only has to live for one property; nothing
+     * dissects the deferred pointers.  This also frees the previous one. */
+    init_ndr_pointer_list(&di);
 
     /* get the property tag */
 
@@ -365,16 +375,14 @@ static void dissect_mapiprops(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tre
       proto_tree_add_item(tag_tree, hf_tnef_property_tag_set, tvb, offset, 16, ENC_LITTLE_ENDIAN);
       offset += 16;
 
-      tag_kind = tvb_get_letohl(tvb, offset);
-      proto_tree_add_item(tag_tree, hf_tnef_property_tag_kind, tvb, offset, 4, ENC_LITTLE_ENDIAN);
+      proto_tree_add_item_ret_uint(tag_tree, hf_tnef_property_tag_kind, tvb, offset, 4, ENC_LITTLE_ENDIAN, &tag_kind);
       offset += 4;
 
       if(tag_kind == 0) {
         proto_tree_add_item(tag_tree, hf_tnef_property_tag_name_id, tvb, offset, 4, ENC_LITTLE_ENDIAN);
         offset += 4;
       } else {
-        tag_length = tvb_get_letohl(tvb, offset);
-        proto_tree_add_item(tag_tree, hf_tnef_property_tag_name_length, tvb, offset, 4, ENC_LITTLE_ENDIAN);
+        proto_tree_add_item_ret_uint(tag_tree, hf_tnef_property_tag_name_length, tvb, offset, 4, ENC_LITTLE_ENDIAN, &tag_length);
         offset += 4;
 
         proto_tree_add_item_ret_string(tag_tree, hf_tnef_property_tag_name_string, tvb, offset, tag_length,
@@ -465,6 +473,8 @@ static void dissect_mapiprops(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tre
 
     proto_item_set_len(prop_item, offset - start_offset);
   }
+
+  CLEANUP_CALL_AND_POP;
 }
 
 
@@ -529,8 +539,7 @@ static int dissect_tnef(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
     /* remember the type for the value dissection */
     offset += 2;
 
-    length = tvb_get_letohl(tvb, offset);
-    proto_tree_add_item(attr_tree, hf_tnef_attribute_length, tvb, offset, 4, ENC_LITTLE_ENDIAN);
+    proto_tree_add_item_ret_uint(attr_tree, hf_tnef_attribute_length, tvb, offset, 4, ENC_LITTLE_ENDIAN, &length);
     offset += 4;
 
     switch(tag) {

@@ -37,6 +37,7 @@ typedef struct {
 	unsigned block_option;                     /* Indicates Block1 or Block2 option */
 	unsigned block_number;
 	unsigned block_mflag;
+	unsigned block_size;
 	wmem_strbuf_t *uri_host_strbuf;
 	wmem_strbuf_t *uri_path_strbuf;
 	wmem_strbuf_t *uri_query_strbuf;
@@ -87,6 +88,7 @@ typedef struct coap_common_dissect {
 		int opt_proxy_uri;
 		int opt_proxy_scheme;
 		int opt_size1;
+		int opt_size2;
 		int opt_etag;
 		int opt_uri_host;
 		int opt_location_path;
@@ -231,6 +233,11 @@ coap_common_dissect_t name
 	},									\
 	{ & name .hf.opt_size1,							\
 	  { "Size1",  prefix ".opt.size1",					\
+	    FT_UINT32, BASE_DEC, NULL, 0x0,					\
+	    NULL, HFILL }							\
+	},									\
+	{ & name .hf.opt_size2,							\
+	  { "Size2",  prefix ".opt.size2",					\
 	    FT_UINT32, BASE_DEC, NULL, 0x0,					\
 	    NULL, HFILL }							\
 	},									\

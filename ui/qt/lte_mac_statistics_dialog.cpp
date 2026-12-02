@@ -115,7 +115,7 @@ public:
         }
     }
 
-    bool operator< (const QTreeWidgetItem &other) const
+    bool operator< (const QTreeWidgetItem &other) const override
     {
         // We want rows with a UE to appear in the order they appear in the row_type enum.
         return type() < other.type();
@@ -384,7 +384,7 @@ public:
     }
 
     // < operator.  Compare this item with another item, using the column we are currently sorting on.
-    bool operator< (const QTreeWidgetItem &other) const
+    bool operator< (const QTreeWidgetItem &other) const override
     {
         if (other.type() != mac_whole_ue_row_type_) return QTreeWidgetItem::operator< (other);
         const MacUETreeWidgetItem *other_row = static_cast<const MacUETreeWidgetItem *>(&other);
@@ -718,7 +718,7 @@ void LteMacStatisticsDialog::updateCommonStats(const mac_3gpp_tap_info *tap_info
 void LteMacStatisticsDialog::drawCommonStats()
 {
     if (!commonStatsCurrent_) {
-        QString stats_tables = "<html><head></head><body>\n";
+        QString stats_tables = "<html><head><style>th { padding-right: 8px; }</style></head><body>\n";
         stats_tables += QStringLiteral("<table>\n");
         stats_tables += QStringLiteral("<tr><th align=\"left\">System</th> <td align=\"left\"> Max UL UEs/TTI=%1</td>").arg(commonStats_.max_ul_ues_in_tti);
         stats_tables += QStringLiteral("<td align=\"left\">Max DL UEs/TTI=%1</td></tr>\n").arg(commonStats_.max_dl_ues_in_tti);

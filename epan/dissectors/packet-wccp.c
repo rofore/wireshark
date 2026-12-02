@@ -812,8 +812,7 @@ dissect_wccp2_security_info(tvbuff_t *tvb, int offset, int length,
   if (length < SECURITY_INFO_LEN)
     return (length-SECURITY_INFO_LEN);
 
-  security_option = tvb_get_ntohl(tvb, offset);
-  proto_tree_add_item(info_tree, hf_security_info_option, tvb, offset, 4, ENC_BIG_ENDIAN);
+  proto_tree_add_item_ret_uint(info_tree, hf_security_info_option, tvb, offset, 4, ENC_BIG_ENDIAN, &security_option);
 
   if (security_option == WCCP2_MD5_SECURITY) {
     offset += 4;
@@ -992,8 +991,7 @@ dissect_wccp2_router_identity_info(tvbuff_t *tvb, int offset, int length,
   wccp_add_ipaddress_item(info_tree, hf_router_identity_send_to_ip_index, hf_router_identity_send_to_ipv4, hf_router_identity_send_to_ipv6, tvb, offset, 4, addr_table);
   EAT_AND_CHECK(4,4);
 
-  n_received_from = tvb_get_ntohl(tvb, offset);
-  proto_tree_add_item(info_tree, hf_router_identity_received_from_num, tvb, offset, 4, ENC_BIG_ENDIAN);
+  proto_tree_add_item_ret_uint(info_tree, hf_router_identity_received_from_num, tvb, offset, 4, ENC_BIG_ENDIAN, &n_received_from);
   EAT(4);
 
   for (i = 0; i < n_received_from; i++) {
@@ -1417,8 +1415,7 @@ dissect_wccp2_command_extension(tvbuff_t *tvb, int offset,
     if (length < ALT_COMMAND_EXTENSION_MIN_LEN )
       return length - ALT_COMMAND_EXTENSION_MIN_LEN ;
 
-    command_type = tvb_get_ntohs(tvb, offset);
-    proto_tree_add_item(info_tree, hf_command_element_type, tvb, offset, 2, ENC_BIG_ENDIAN);
+    proto_tree_add_item_ret_uint16(info_tree, hf_command_element_type, tvb, offset, 2, ENC_BIG_ENDIAN, &command_type);
     EAT_AND_CHECK(2,2);
 
     proto_tree_add_item_ret_uint(info_tree, hf_command_element_length, tvb, offset, 2, ENC_BIG_ENDIAN, &command_length);
@@ -1486,8 +1483,7 @@ dissect_wccp2r1_address_table_info(tvbuff_t *tvb, int offset, int length,
       break;
     case 2:
       if (wccp_wccp_address_table->table_ipv6 == NULL)
-        wccp_wccp_address_table->table_ipv6 = (ws_in6_addr *)
-          wmem_alloc0(pinfo->pool, wccp_wccp_address_table->table_length * sizeof(ws_in6_addr));
+        wccp_wccp_address_table->table_ipv6 = wmem_alloc0_array(pinfo->pool, ws_in6_addr, wccp_wccp_address_table->table_length);
       break;
     };
   }
@@ -1512,7 +1508,7 @@ dissect_wccp2r1_address_table_info(tvbuff_t *tvb, int offset, int length,
       break;
     default:
       expert_add_info_format(pinfo, tf, &ei_wccp_address_table_family_unknown,
-                      "Unknown address family: %u", wccp_wccp_address_table->family);
+                      "Unknown address family: %u", family);
       if (address_length % 4) {
         expert_add_info_format(pinfo, tf, &ei_wccp_length_bad,
                                "The Address length must be a multiple of 4. Correcting this.");
@@ -1550,7 +1546,7 @@ dissect_wccp2r1_address_table_info(tvbuff_t *tvb, int offset, int length,
         tvb_get_ipv6(tvb, offset, &(wccp_wccp_address_table->table_ipv6[i]));
       break;
     default:
-      addr = wmem_strdup_printf(pinfo->pool, "unknown family %d", wccp_wccp_address_table->family);
+      addr = wmem_strdup_printf(pinfo->pool, "unknown family %d", family);
     };
 
     proto_item *pi;
@@ -1558,7 +1554,7 @@ dissect_wccp2r1_address_table_info(tvbuff_t *tvb, int offset, int length,
     pi = proto_tree_add_string_format_value(element_tree, hf_address_table_element, tvb,
                                             offset, address_length, addr,
                                             "%d: %s", i+1, addr);
-    if (i > wccp_wccp_address_table->table_length)
+    if (i >= wccp_wccp_address_table->table_length)
       expert_add_info_format(pinfo, pi, &ei_wccp_length_bad, "Ran out of space to store address");
     EAT(address_length);
   }

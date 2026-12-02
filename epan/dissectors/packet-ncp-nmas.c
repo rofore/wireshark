@@ -181,7 +181,7 @@ nmas_string(packet_info *pinfo, tvbuff_t* tvb, int hfinfo, proto_tree *nmas_tree
     foffset += 4;
     if (str_length >= ITEM_LABEL_LENGTH) {
         length_remaining = tvb_reported_length_remaining(tvb, foffset);
-        proto_tree_add_string(nmas_tree, hfinfo, tvb, foffset,
+        proto_tree_add_string(nmas_tree, hfinfo, tvb, offset,
             length_remaining + 4, "<String too long to process>");
         foffset += length_remaining;
         return foffset;
@@ -282,7 +282,7 @@ dissect_nmas_request(tvbuff_t *tvb, packet_info *pinfo, proto_tree *ncp_tree, nc
             /* No Op */
             break;
         case 8:             /* Login Store Management */
-            proto_tree_add_item(atree, hf_reply_buffer_size, tvb, foffset, 1, ENC_LITTLE_ENDIAN);
+            proto_tree_add_item(atree, hf_reply_buffer_size, tvb, foffset, 4, ENC_LITTLE_ENDIAN);
             foffset += 4;
             msgverb = tvb_get_uint8(tvb, foffset);
             if (request_value) {
@@ -364,6 +364,13 @@ dissect_nmas_request(tvbuff_t *tvb, packet_info *pinfo, proto_tree *ncp_tree, nc
                         foffset = nmas_string(pinfo, tvb, hf_login_sequence, atree, foffset, false);
                         break;
                     default:
+                        /* Unknown attribute: skip the length and the string */
+                        foffset += 4;
+                        if (cur_string_len > (uint32_t)tvb_reported_length_remaining(tvb, foffset)) {
+                            foffset += tvb_reported_length_remaining(tvb, foffset);
+                        } else {
+                            foffset += cur_string_len;
+                        }
                         break;
                     }
                     msg_length -= cur_string_len;
@@ -620,7 +627,7 @@ proto_register_nmas(void)
 
         { &hf_verb,
         { "Verb", "nmas.verb",
-            FT_UINT8, BASE_HEX, VALS(nmas_subverb_enum), 0x0, NULL, HFILL }},
+            FT_UINT32, BASE_HEX, VALS(nmas_subverb_enum), 0x0, NULL, HFILL }},
 
         { &hf_msg_verb,
         { "Message Verb", "nmas.msg_verb",

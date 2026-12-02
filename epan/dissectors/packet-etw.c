@@ -19,6 +19,7 @@
 
 #include <epan/conversation.h>
 #include <epan/packet.h>
+#include <epan/expert.h>
 #include <wiretap/wtap.h>
 
 #include "packet-windows-common.h"
@@ -127,6 +128,9 @@ static int ett_etw_event_property_types;
 static int ett_etw_tlvs;
 static int ett_etw_tlv;
 
+static expert_field ei_etw_bound_exceeded;
+static expert_field ei_etw_bad_pointer;
+
 static dissector_handle_t mbim_dissector;
 static e_guid_t mbim_net_providerid = { 0xA42FE227, 0xA7BF, 0x4483, {0xA5, 0x02, 0x6B, 0xCD, 0xA4, 0x28, 0xCD, 0x96} };
 
@@ -140,6 +144,9 @@ static e_guid_t webio_providerid = { 0x50B3E73C, 0x9370, 0x461D, { 0xBB, 0x9F, 0
 
 static dissector_handle_t ldap_dissector;
 static e_guid_t ldapclient_providerid = { 0x099614A5, 0x5DD7, 0x4788, { 0x8B, 0xC9, 0xE2, 0x9F, 0x43, 0xDB, 0x28, 0xFC } };
+
+static dissector_handle_t blth_dissector;
+static e_guid_t bthbthport_providerid = { 0x8A1F9517, 0x3A8C, 0x4A9E, { 0xA0, 0x18, 0x4F, 0x17, 0xA2, 0x00, 0xF2, 0x77 } };
 
 static const value_string etw_edata_types[] = {
     { 0x0001, "RELATED_ACTIVITYID" },
@@ -211,7 +218,6 @@ static int* const etw_schematl_flags[] = {
 
 #define ETW_HEADER_SIZE 0x5C
 
-static int etw_counter;
 
 typedef struct Property_Key_Value
 {
@@ -228,10 +234,12 @@ typedef struct Property_Key_Value
 /// <param name="dwPropertyCount"></param>
 /// <param name="lpszOutBuffer"></param>
 /// <param name="dwOutBufferCount"></param>
+#define ETW_MAX_FORMATTED_LEN (64 * 1024)
+
 static int
 format_message(char* lpszMessage, wmem_array_t* propArray, wmem_allocator_t* allocator, wmem_strbuf_t** out_buffer)
 {
-    uint16_t startLoc = 0;
+    unsigned startLoc = 0;
     int percent_loc = 0;
     PROPERTY_KEY_VALUE key_value;
     *out_buffer = wmem_strbuf_new(allocator, NULL);
@@ -279,6 +287,12 @@ format_message(char* lpszMessage, wmem_array_t* propArray, wmem_allocator_t* all
                 i += 3;
             }
 
+            /* Cap the formatted output; the rest is appended unformatted */
+            if (wmem_strbuf_get_len(*out_buffer) + strlen(lpszMessage + startLoc) + strlen((char*) key_value.value) > ETW_MAX_FORMATTED_LEN)
+            {
+                break;
+            }
+
             /* We have everything */
             lpszMessage[percent_loc] = '\0';
             wmem_strbuf_append(*out_buffer, lpszMessage + startLoc);
@@ -300,9 +314,17 @@ dissect_properties(tvbuff_t* tvb, packet_info* pinfo, proto_tree* edata_tree, ui
     proto_tree* prop_tree;
     uint32_t item_offset = offset;
     uint16_t item_key_length = 0, item_value_length = 0;
+    uint64_t total = 0;
+    unsigned avail = tvb_reported_length_remaining(tvb, offset) / 8;
 
     PROPERTY_KEY_VALUE prop;
     *propArray = wmem_array_new(allocator, sizeof(PROPERTY_KEY_VALUE));
+
+    /* The property table itself must fit in the record */
+    if (count > avail) {
+        expert_add_info(pinfo, edata_tree, &ei_etw_bound_exceeded);
+        count = avail;
+    }
 
     for (i = 0; i < count; i++)
     {
@@ -315,6 +337,17 @@ dissect_properties(tvbuff_t* tvb, packet_info* pinfo, proto_tree* edata_tree, ui
         offset += 2;
         proto_tree_add_item_ret_uint16(prop_tree, hf_etw_property_valuelen, tvb, offset, 2, ENC_LITTLE_ENDIAN, &item_value_length);
         offset += 2;
+
+        /* The key and value are read from an absolute offset in the record;
+         * the offset must be usable as an int, and the strings of all the
+         * properties together must not be longer than the record, or a
+         * table of properties pointing at the same large region converts
+         * that region over and over. */
+        total += (uint64_t)item_key_length + item_value_length;
+        if (item_offset > INT32_MAX || total > tvb_reported_length(tvb)) {
+            expert_add_info(pinfo, ti, &ei_etw_bound_exceeded);
+            break;
+        }
 
         proto_tree_add_item_ret_string(prop_tree, hf_etw_property_key, tvb, item_offset, item_key_length, ENC_LITTLE_ENDIAN | ENC_UTF_16, pinfo->pool, &prop.key);
         proto_tree_add_item_ret_string(prop_tree, hf_etw_property_value, tvb, item_offset + item_key_length, item_value_length, ENC_LITTLE_ENDIAN | ENC_UTF_16, pinfo->pool, &prop.value);
@@ -334,7 +367,7 @@ static int
 dissect_edata_tlvs(tvbuff_t* tvb, packet_info* pinfo, proto_tree* edata_tree, uint32_t offset, uint16_t extended_data_count, bool* is_tl)
 {
     uint16_t i;
-    proto_item* ti;
+    proto_item* ti, *ti_edata;
     proto_tree* edata_item_tree, *edata_item_data_tree, *edata_schematl_schema;
     uint64_t edata_off64;
     uint32_t edata_off = offset, edata_off_int;
@@ -342,7 +375,7 @@ dissect_edata_tlvs(tvbuff_t* tvb, packet_info* pinfo, proto_tree* edata_tree, ui
 
     for (i = 0; i < extended_data_count; i++)
     {
-        ti = proto_tree_add_item(edata_tree, hf_etw_edata, tvb, offset, 16, ENC_NA);
+        ti = ti_edata = proto_tree_add_item(edata_tree, hf_etw_edata, tvb, offset, 16, ENC_NA);
         edata_item_tree = proto_item_add_subtree(ti, ett_etw_edata);
 
         proto_tree_add_item(edata_item_tree, hf_etw_edata_reserved1, tvb, offset, 2, ENC_LITTLE_ENDIAN);
@@ -356,8 +389,12 @@ dissect_edata_tlvs(tvbuff_t* tvb, packet_info* pinfo, proto_tree* edata_tree, ui
         proto_tree_add_item_ret_uint64(edata_item_tree, hf_etw_edata_dataptr, tvb, offset, 8, ENC_LITTLE_ENDIAN, &edata_off64);
         offset += 8;
 
-        if (edata_off64 > UINT32_MAX)
-            continue; // should never happen, but to be safe
+        /* The pointer is used as an int offset, and edata_sz and the
+         * 8 byte steps below must not carry it past INT32_MAX */
+        if (edata_off64 > (uint64_t)INT32_MAX - UINT16_MAX - 16) {
+            expert_add_info(pinfo, ti_edata, &ei_etw_bad_pointer);
+            continue;
+        }
 
         edata_off = (uint32_t) edata_off64;
 
@@ -388,7 +425,7 @@ dissect_edata_tlvs(tvbuff_t* tvb, packet_info* pinfo, proto_tree* edata_tree, ui
         case 0x000B:  // EVENT_SCHEMA_TL
         {
             uint8_t schema_size = 0;
-            int item_size = 0;
+            unsigned item_size = 0;
 
             *is_tl = true;
             proto_item_set_text(ti, "Data (EVENT_SCHEMA_TL)");
@@ -422,7 +459,8 @@ dissect_edata_tlvs(tvbuff_t* tvb, packet_info* pinfo, proto_tree* edata_tree, ui
 
             proto_tree_add_item_ret_uint16(edata_item_data_tree, hf_etw_edata_traits_traitssize, tvb, edata_off_int, 2, ENC_LITTLE_ENDIAN, &traits_size);
             edata_off_int += 2;
-            proto_tree_add_item(edata_item_data_tree, hf_etw_edata_traits_providername, tvb, edata_off_int, traits_size - 2, ENC_NA | ENC_UTF_8);
+            if (traits_size >= 2)
+                proto_tree_add_item(edata_item_data_tree, hf_etw_edata_traits_providername, tvb, edata_off_int, traits_size - 2, ENC_UTF_8);
             /* edata_off_int += traits_size; */
             break;
         }
@@ -456,8 +494,9 @@ dissect_etw(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree _U_, void* data 
     bool is_tl = false;
     e_guid_t provider_id;
     uint16_t event_id;
+    uint64_t event_keywords;
     nstime_t timestamp;
-    uint64_t ts;
+    int64_t ts;
     unsigned offset = 0;
     static int* const etw_header_flags[] = {
         &hf_etw_header_flag_extended_info,
@@ -501,9 +540,14 @@ dissect_etw(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree _U_, void* data 
     offset += 4;
     proto_tree_add_item(etw_header, hf_etw_process_id, tvb, offset, 4, ENC_LITTLE_ENDIAN);
     offset += 4;
-    ts = tvb_get_letoh64(tvb, offset) - INT64_C(0x019DB1DED53E8000);
-    timestamp.secs = (unsigned)(ts / 10000000);
-    timestamp.nsecs = (unsigned)((ts % 10000000) * 100);
+    ts = (int64_t)tvb_get_letoh64(tvb, offset) - INT64_C(0x019DB1DED53E8000);
+    /* Round towards minus infinity so that nsecs is never negative */
+    timestamp.secs = (time_t)(ts / 10000000);
+    timestamp.nsecs = (int)((ts % 10000000) * 100);
+    if (timestamp.nsecs < 0) {
+        timestamp.secs -= 1;
+        timestamp.nsecs += 1000000000;
+    }
     proto_tree_add_time(etw_header, hf_etw_time_stamp, tvb, offset, 8, &timestamp);
     offset += 8;
     tvb_get_letohguid(tvb, offset, &provider_id);
@@ -523,7 +567,7 @@ dissect_etw(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree _U_, void* data 
     offset += 1;
     proto_tree_add_item(etw_descriptor, hf_etw_descriptor_task, tvb, offset, 2, ENC_LITTLE_ENDIAN);
     offset += 2;
-    proto_tree_add_item(etw_descriptor, hf_etw_descriptor_keywords, tvb, offset, 8, ENC_LITTLE_ENDIAN);
+    proto_tree_add_item_ret_uint64(etw_descriptor, hf_etw_descriptor_keywords, tvb, offset, 8, ENC_LITTLE_ENDIAN, &event_keywords);
     offset += 8;
 
     proto_tree_add_item(etw_header, hf_etw_processor_time, tvb, offset, 8, ENC_LITTLE_ENDIAN);
@@ -578,6 +622,10 @@ dissect_etw(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree _U_, void* data 
     // Now is the bunch of TLVs that include formatted stuff
     if (tlv_count > 0)
     {
+        /* Bound on the strings read from absolute offsets (SRC_ADDR and
+         * DST_ADDR): their lengths together must not exceed the record. */
+        uint64_t tlv_total = 0;
+
         etw_tlvs = proto_tree_add_subtree(etw_header, tvb, offset, tlv_count * 12, ett_etw_tlvs, NULL, "Extra Information");
 
         for (uint16_t i = 0; i < tlv_count; i++)
@@ -592,6 +640,12 @@ dissect_etw(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree _U_, void* data 
             offset += 4;
             proto_tree_add_item_ret_uint(etw_tlv, hf_etw_tlv_length, tvb, offset, 4, ENC_LITTLE_ENDIAN, &tlv_length);
             offset += 4;
+
+            /* The offset and length are used as int values below */
+            if (tlv_offset > INT32_MAX || tlv_length > INT32_MAX) {
+                expert_add_info(pinfo, etw_tlv, &ei_etw_bad_pointer);
+                continue;
+            }
 
             if (tlv_type == 0)
             {
@@ -618,17 +672,27 @@ dissect_etw(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree _U_, void* data 
             {
                 // TLV_SRC_ADDR
                 char* src_addr;
+                tlv_total += tlv_length;
+                if (tlv_total > tvb_reported_length(tvb)) {
+                    expert_add_info(pinfo, etw_tlv, &ei_etw_bound_exceeded);
+                    break;
+                }
                 proto_item_set_text(etw_tlv, "Extra Information Item (SRC_ADDR)");
                 proto_tree_add_item_ret_string(etw_tlv, hf_etw_src, tvb, tlv_offset, tlv_length, ENC_NA | ENC_ASCII, pinfo->pool, (const uint8_t**)&src_addr);
-                col_set_str(pinfo->cinfo, COL_DEF_SRC, src_addr);
+                col_add_str(pinfo->cinfo, COL_DEF_SRC, src_addr);
             }
             else if (tlv_type == 4)
             {
                 // TLV_DST_ADDR
                 char* dst_addr;
+                tlv_total += tlv_length;
+                if (tlv_total > tvb_reported_length(tvb)) {
+                    expert_add_info(pinfo, etw_tlv, &ei_etw_bound_exceeded);
+                    break;
+                }
                 proto_item_set_text(etw_tlv, "Extra Information Item (DST_ADDR)");
                 proto_tree_add_item_ret_string(etw_tlv, hf_etw_dst, tvb, tlv_offset, tlv_length, ENC_NA | ENC_ASCII, pinfo->pool, (const uint8_t**)&dst_addr);
-                col_set_str(pinfo->cinfo, COL_DEF_DST, dst_addr);
+                col_add_str(pinfo->cinfo, COL_DEF_DST, dst_addr);
             }
             else if (tlv_type == 5)
             {
@@ -675,7 +739,7 @@ dissect_etw(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree _U_, void* data 
             }
         }
         subproto_tvb = tvb_new_subset_length(tvb, user_data_offset, user_data_length);
-        call_dissector_only(mbim_dissector, subproto_tvb, pinfo, tree, data);
+        call_dissector_only(mbim_dissector, subproto_tvb, pinfo, tree, NULL);
     }
     else if (user_data_length &&
         (memcmp(&smbclient_providerid, &provider_id, sizeof(e_guid_t)) == 0 ||
@@ -685,7 +749,11 @@ dissect_etw(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree _U_, void* data 
         // SMB "Packet" event
 
         subproto_tvb = tvb_new_subset_length(tvb, user_data_offset, user_data_length);
-        call_dissector_only(nbss_dissector, subproto_tvb, pinfo, tree, data);
+        {
+            struct tcpinfo tcpinfo;
+            memset(&tcpinfo, 0, sizeof(tcpinfo));
+            call_dissector_only(nbss_dissector, subproto_tvb, pinfo, tree, &tcpinfo);
+        }
     }
     else if (user_data_length &&
         memcmp(&wininet_providerid, &provider_id, sizeof(e_guid_t)) == 0 &&
@@ -729,6 +797,15 @@ dissect_etw(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree _U_, void* data 
         subproto_tvb = tvb_new_subset_length(tvb, user_data_offset, user_data_length);
         call_dissector_only(ldap_dissector, subproto_tvb, pinfo, tree, NULL);
     }
+    else if (user_data_length &&
+        memcmp(&bthbthport_providerid, &provider_id, sizeof(e_guid_t)) == 0 &&
+        (event_keywords & 0x8000000000000000L) != 0)
+    {
+        // Bluetooth events
+
+        subproto_tvb = tvb_new_subset_length(tvb, user_data_offset, user_data_length);
+        call_dissector_only(blth_dissector, subproto_tvb, pinfo, tree, NULL);
+    }
     else
     {
         // Other provider: add "Data" header
@@ -742,7 +819,7 @@ dissect_etw(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree _U_, void* data 
         }
 
         if (provider_name_length) {
-            col_set_str(pinfo->cinfo, COL_PROTOCOL, provider_name);
+            col_add_str(pinfo->cinfo, COL_PROTOCOL, provider_name);
         }
 
         if (message_length) {
@@ -757,15 +834,14 @@ dissect_etw(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree _U_, void* data 
                 ti = proto_tree_add_string(etw_data, hf_etw_message_formatted, tvb, 0, -1, message);
                 proto_item_set_generated(ti);
             }
-            col_set_str(pinfo->cinfo, COL_INFO, message);
+            col_add_str(pinfo->cinfo, COL_INFO, message);
         }
         else
         {
-            col_set_str(pinfo->cinfo, COL_INFO, guids_resolve_guid_to_str(&provider_id, pinfo->pool));
+            col_add_str(pinfo->cinfo, COL_INFO, guids_resolve_guid_to_str(&provider_id, pinfo->pool));
         }
     }
 
-    etw_counter += 1;
     return tvb_captured_length(tvb);
 }
 
@@ -1010,7 +1086,7 @@ proto_register_etw(void)
         },
         { &hf_etw_edata_schematl_reserved1,
             { "Unknown", "etw.edata.schematl.reserved1",
-                FT_UINT8, BASE_DEC, NULL, 0,
+                FT_UINT16, BASE_DEC, NULL, 0,
                 NULL, HFILL }
         },
         { &hf_etw_edata_schematl_name,
@@ -1177,6 +1253,15 @@ proto_register_etw(void)
     proto_register_field_array(proto_etw, hf, array_length(hf));
     proto_register_subtree_array(ett, array_length(ett));
 
+    static ei_register_info ei[] = {
+        { &ei_etw_bound_exceeded, { "etw.bound_exceeded", PI_MALFORMED, PI_ERROR,
+            "Properties or strings are larger than the record", EXPFILL }},
+        { &ei_etw_bad_pointer, { "etw.bad_pointer", PI_MALFORMED, PI_ERROR,
+            "Data pointer is out of range", EXPFILL }},
+    };
+    expert_module_t* expert_etw = expert_register_protocol(proto_etw);
+    expert_register_field_array(expert_etw, ei, array_length(ei));
+
     etw_handle = register_dissector("etw", dissect_etw, proto_etw);
 }
 
@@ -1189,6 +1274,11 @@ proto_reg_handoff_etw(void)
     nbss_dissector = find_dissector("nbss");
     http_dissector = find_dissector("http-over-tcp");
     ldap_dissector = find_dissector("ldap");
+    blth_dissector = find_dissector("bluetooth");
+
+    // Bluetooth coming from ETW will be using H4 encapsulation
+    dissector_handle_t hci_h4_handle = find_dissector("hci_h4");
+    dissector_add_uint("bluetooth.encap", WTAP_ENCAP_ETW, hci_h4_handle);
 }
 
 /*

@@ -23,6 +23,7 @@
 #include <epan/prefs.h>
 #include <epan/expert.h>
 #include <epan/conversation.h>
+#include <epan/proto_data.h>
 #include <epan/crc10-tvb.h>
 #include <epan/crc6-tvb.h>
 #include <wsutil/crc10.h>
@@ -109,6 +110,7 @@ static expert_field ei_iuup_ack_nack;
 static expert_field ei_iuup_time_align;
 static expert_field ei_iuup_procedure_indicator;
 static expert_field ei_iuup_pdu_type;
+static expert_field ei_iuup_too_many_rfcis;
 
 static wmem_map_t* circuits;
 
@@ -275,27 +277,38 @@ static const value_string iuup_fqcs[] = {
 static proto_item*
 iuup_proto_tree_add_bits(packet_info *pinfo, proto_tree* tree, int hf, tvbuff_t* tvb, int offset, int bit_offset, unsigned bits, uint8_t** buf) {
     static const uint8_t masks[] = {0x00,0x80,0xc0,0xe0,0xf0,0xf8,0xfc,0xfe};
-    int len = (bits + bit_offset)/8 + (((bits + bit_offset)%8) ? 0 : 1);
+    /* number of bytes the field covers, partial last byte included */
+    int len = (bits + bit_offset + 7)/8;
     uint8_t* shifted_buffer;
     proto_item* pi;
     int i;
 
     DISSECTOR_ASSERT(bit_offset < 8);
 
-    shifted_buffer = (uint8_t *)tvb_memdup(pinfo->pool,tvb,offset,len+1);
+    if (len == 0) {
+        /* an empty field: nothing to read */
+        shifted_buffer = (uint8_t *)wmem_alloc0(pinfo->pool, 1);
+        if (buf)
+            *buf = shifted_buffer;
+        pi = proto_tree_add_bytes(tree, hf, tvb, offset, 0, shifted_buffer);
+        proto_item_append_text(pi, " (%i Bits)", bits);
+        return pi;
+    }
 
-    for(i = 0; i < len; i++) {
+    shifted_buffer = (uint8_t *)tvb_memdup(pinfo->pool,tvb,offset,len);
+
+    for(i = 0; i < len - 1; i++) {
         shifted_buffer[i] <<= bit_offset;
         shifted_buffer[i] |= (shifted_buffer[i+1] & masks[bit_offset]) >> (8 - bit_offset);
     }
 
-    shifted_buffer[len] <<=  bit_offset;
-    shifted_buffer[len] &= masks[(bits + bit_offset)%8];
+    shifted_buffer[len - 1] <<=  bit_offset;
+    shifted_buffer[len - 1] &= masks[(bits + bit_offset)%8];
 
     if (buf)
         *buf = shifted_buffer;
 
-    pi = proto_tree_add_bytes(tree, hf, tvb, offset, len + (((bits + bit_offset)%8) ? 1 : 0) , shifted_buffer);
+    pi = proto_tree_add_bytes(tree, hf, tvb, offset, len, shifted_buffer);
     proto_item_append_text(pi, " (%i Bits)", bits);
 
     return pi;
@@ -376,12 +389,15 @@ static void dissect_iuup_payload(tvbuff_t* tvb, packet_info* pinfo, proto_tree* 
             bit_offset += rfci->subflow[i].len;
         }
 
+        if (bit_offset == 0)
+            break;
+
         offset += (bit_offset / 8) + ((bit_offset % 8) ? 1 : 0);
 
     } while (offset <= last_offset);
 }
 
-static unsigned dissect_rfcis(tvbuff_t* tvb, packet_info* pinfo _U_, proto_tree* tree, int* offset, iuup_circuit_t *iuup_circuit) {
+static unsigned dissect_rfcis(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree, int* offset, iuup_circuit_t *iuup_circuit, bool first_pass) {
     proto_item* pi;
     proto_tree* pt;
     uint8_t oct;
@@ -390,10 +406,14 @@ static unsigned dissect_rfcis(tvbuff_t* tvb, packet_info* pinfo _U_, proto_tree*
 
     DISSECTOR_ASSERT(iuup_circuit);
     do {
-        iuup_rfci_t *rfci = wmem_new0(wmem_file_scope(), iuup_rfci_t);
+        /* Only the first pass keeps the RFCIs; later passes just decode them */
+        iuup_rfci_t *rfci = wmem_new0(first_pass ? wmem_file_scope() : pinfo->pool, iuup_rfci_t);
         unsigned len = 0;
 
-        DISSECTOR_ASSERT(c < 64);
+        if (c >= 64) {
+            expert_add_info(pinfo, tree, &ei_iuup_too_many_rfcis);
+            break;
+        }
 
         pi = proto_tree_add_item(tree,hf_iuup_init_rfci_ind,tvb,*offset,-1,ENC_NA);
         pt = proto_item_add_subtree(pi,ett_rfci);
@@ -430,10 +450,12 @@ static unsigned dissect_rfcis(tvbuff_t* tvb, packet_info* pinfo _U_, proto_tree*
         }
 
 
-        if (iuup_circuit->last_rfci) {
-            iuup_circuit->last_rfci = iuup_circuit->last_rfci->next = rfci;
-        } else {
-            iuup_circuit->last_rfci = iuup_circuit->rfcis = rfci;
+        if (first_pass) {
+            if (iuup_circuit->last_rfci) {
+                iuup_circuit->last_rfci = iuup_circuit->last_rfci->next = rfci;
+            } else {
+                iuup_circuit->last_rfci = iuup_circuit->rfcis = rfci;
+            }
         }
 
         c++;
@@ -455,30 +477,44 @@ static void dissect_iuup_init(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tre
     iuup_circuit_t *iuup_circuit = NULL;
     uint32_t circuit_id = 0;
 
-    if (two_byte_pseudoheader) {
-        iuup_circuit = find_iuup_circuit(pinfo);
-        if (iuup_circuit) {
-            circuit_id = iuup_circuit->id;
-            wmem_map_remove(circuits,GUINT_TO_POINTER(iuup_circuit->id));
-            iuup_circuit = NULL;
-        } else {
-            circuit_id = conversation_get_id_from_elements(pinfo, CONVERSATION_IUUP, USE_LAST_ENDPOINT);
+    bool first_pass = !PINFO_FD_VISITED(pinfo);
+
+    if (first_pass) {
+        if (two_byte_pseudoheader) {
+            iuup_circuit = find_iuup_circuit(pinfo);
+            if (iuup_circuit) {
+                circuit_id = iuup_circuit->id;
+                wmem_map_remove(circuits,GUINT_TO_POINTER(iuup_circuit->id));
+                iuup_circuit = NULL;
+            } else {
+                circuit_id = conversation_get_id_from_elements(pinfo, CONVERSATION_IUUP, USE_LAST_ENDPOINT);
+            }
         }
-    }
 
-    iuup_circuit = wmem_new0(wmem_file_scope(), iuup_circuit_t);
-    iuup_circuit->id = circuit_id;
-    iuup_circuit->num_of_subflows = n;
-    iuup_circuit->rfcis = NULL;
-    iuup_circuit->last_rfci = NULL;
+        iuup_circuit = wmem_new0(wmem_file_scope(), iuup_circuit_t);
+        iuup_circuit->id = circuit_id;
+        iuup_circuit->num_of_subflows = n;
+        iuup_circuit->rfcis = NULL;
+        iuup_circuit->last_rfci = NULL;
 
-    if (two_byte_pseudoheader) {
-        wmem_map_insert(circuits,GUINT_TO_POINTER(circuit_id),iuup_circuit);
+        if (two_byte_pseudoheader) {
+            wmem_map_insert(circuits,GUINT_TO_POINTER(circuit_id),iuup_circuit);
+        } else {
+            conversation_t *p_conv;
+            p_conv = conversation_new(pinfo->num, &pinfo->net_dst, &pinfo->net_src, CONVERSATION_IUUP,
+                                      pinfo->destport, pinfo->srcport, 0);
+            conversation_add_proto_data(p_conv, proto_iuup, iuup_circuit);
+        }
+        /* later passes find this frame's circuit here */
+        p_add_proto_data(wmem_file_scope(), pinfo, proto_iuup, 0, iuup_circuit);
     } else {
-        conversation_t *p_conv;
-        p_conv = conversation_new(pinfo->num, &pinfo->net_dst, &pinfo->net_src, CONVERSATION_IUUP,
-                                  pinfo->destport, pinfo->srcport, 0);
-        conversation_add_proto_data(p_conv, proto_iuup, iuup_circuit);
+        iuup_circuit = (iuup_circuit_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_iuup, 0);
+        if (!iuup_circuit)
+            return;
+        if (two_byte_pseudoheader) {
+            /* make this initialisation the current one for the frames after it */
+            wmem_map_insert(circuits,GUINT_TO_POINTER(iuup_circuit->id),iuup_circuit);
+        }
     }
 
     if (tree) {
@@ -490,7 +526,7 @@ static void dissect_iuup_init(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tre
 
     offset++;
 
-    rfcis = dissect_rfcis(tvb, pinfo, tree, &offset, iuup_circuit);
+    rfcis = dissect_rfcis(tvb, pinfo, tree, &offset, iuup_circuit, first_pass);
 
     if (!tree) return;
 
@@ -778,17 +814,19 @@ static int dissect_iuup(tvbuff_t *tvb_in, packet_info *pinfo, proto_tree *tree, 
 static bool dissect_iuup_heur(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data) {
     int len = tvb_captured_length(tvb);
 
+    if (len < 3) return false;
+
     uint8_t first_octet =  tvb_get_uint8(tvb,0);
     uint8_t second_octet =  tvb_get_uint8(tvb,1);
     const uint8_t octet_array[] = {first_octet, second_octet};
     uint16_t hdrcrc6 = tvb_get_uint8(tvb, 2) >> 2;
 
-    if (crc6_0X6F(hdrcrc6, octet_array, second_octet)) return false;
+    if (crc6_0X6F(hdrcrc6, octet_array, 2)) return false;
 
     switch ( first_octet & 0xf0 ) {
         case 0x00: {
             if (len<7) return false;
-            if (update_crc10_by_bytes_iuup(tvb, 4, len-4) ) return false;
+            if (update_crc10_by_bytes_iuup(tvb, 2, len-4) ) return false;
             break;
         }
         case 0x10:
@@ -812,7 +850,9 @@ static int find_iuup(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* 
     int len = tvb_captured_length(tvb);
     unsigned offset = 0;
 
-    while (len > 3) {
+    /* Each try may run a CRC over the rest of the buffer: bound the
+     * resync scan to the first 64 offsets so the work stays linear. */
+    while (len > 3 && offset < 64) {
         if ( dissect_iuup_heur(tvb_new_subset_remaining(tvb,offset), pinfo, tree, data) )
             return tvb_captured_length(tvb);
 
@@ -951,6 +991,7 @@ void proto_register_iuup(void) {
         { &ei_iuup_ack_nack, { "iuup.ack.malformed", PI_MALFORMED, PI_ERROR, "Malformed Ack/Nack", EXPFILL }},
         { &ei_iuup_time_align, { "iuup.time_align.malformed", PI_MALFORMED, PI_ERROR, "Malformed Time Align", EXPFILL }},
         { &ei_iuup_procedure_indicator, { "iuup.procedure.malformed", PI_MALFORMED, PI_ERROR, "Malformed Procedure", EXPFILL }},
+        { &ei_iuup_too_many_rfcis, { "iuup.rfci.too_many", PI_MALFORMED, PI_ERROR, "Too many RFCIs (more than 64)", EXPFILL }},
         { &ei_iuup_pdu_type, { "iuup.pdu_type.malformed", PI_MALFORMED, PI_ERROR, "Malformed PDU Type", EXPFILL }},
     };
 

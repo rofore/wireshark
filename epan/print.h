@@ -63,6 +63,18 @@ typedef enum {
     PF_INCLUDE_CHILDREN = 0x01  /**< Also print all child fields of a matched field */
 } pf_flags;
 
+typedef struct {
+    bool print_utf8;
+    bool print_bom;
+    bool escape_wsp;
+    bool escape_formulas;   /**< Neutralize values a spreadsheet would evaluate as a formula */
+} print_args_csv_t;
+
+typedef struct {
+    bool print_index;
+    bool print_secondary_data_sources;
+} print_args_carrays_t;
+
 /*
  * Print user selected list of fields
  */
@@ -228,7 +240,7 @@ WS_DLL_PUBLIC GSList *proto_node_group_children_by_json_key(proto_node *node);
  * @param fh File handle where the JSON output will be written.
  * @return json_dumper A json_dumper structure initialized with the provided file handle and pretty print flag.
  */
-WS_DLL_PUBLIC json_dumper write_json_preamble(FILE *fh);
+WS_DLL_PUBLIC json_dumper write_json_preamble(FILE *fh, bool compact);
 
 /**
  * @brief Writes a protocol tree to JSON format.
@@ -313,13 +325,61 @@ WS_DLL_PUBLIC void write_csv_column_titles(column_info *cinfo, FILE *fh);
 WS_DLL_PUBLIC void write_csv_columns(epan_dissect_t *edt, FILE *fh);
 
 /**
+ * @brief Writes CSV column titles to a file, with optional arguments.
+ *
+ * @param cinfo Pointer to the column information structure.
+ * @param fh File handle where the column titles will be written.
+ * @param args Arguments that control whether UTF-8 CSV is used, a BOM is
+ * included, and/or whitespace is escaped.
+ */
+WS_DLL_PUBLIC void write_csv_column_titles_with_args(column_info *cinfo, FILE *fh, print_args_csv_t args);
+
+/**
+ * @brief Writes CSV columns to a file, with optional arguments.
+ *
+ * @param edt Pointer to the epan_dissect_t structure containing dissection data.
+ * @param fh File handle where the CSV columns will be written.
+ * @param args Arguments that control whether UTF-8 CSV is used, a BOM is
+ * included, and/or whitespace is escaped.
+ */
+WS_DLL_PUBLIC void write_csv_columns_with_args(epan_dissect_t *edt, FILE *fh, print_args_csv_t args);
+
+/**
  * @brief Writes hexadecimal data from a list of data sources to a file.
  *
- * @param num Number of data sources to process.
+ * @param fh File handle where the data will be written.
+ * @param index GPtrArray containing information about each data source for the index array
+ * @param args Arguments
+ */
+WS_DLL_PUBLIC void write_carrays_preamble(FILE *fh, GPtrArray *index, print_args_carrays_t args);
+
+/**
+ * @brief Writes hexadecimal data from a list of data sources to a file.
+ *
+ * @param num Frame number of the list of data sources to process.
+ * @param fh File handle where the data will be written.
+ * @param edt Pointer to the epan_dissect_t structure containing the data sources.
+ * @param args Arguments
+ */
+WS_DLL_PUBLIC void write_carrays_hex_data_with_args(uint32_t num, FILE *fh, epan_dissect_t *edt, GPtrArray *index, print_args_carrays_t args);
+
+/**
+ * @brief Writes hexadecimal data from a list of data sources to a file.
+ *
+ * @param num Frame number of the list of data sources to process.
  * @param fh File handle where the data will be written.
  * @param edt Pointer to the epan_dissect_t structure containing the data sources.
  */
 WS_DLL_PUBLIC void write_carrays_hex_data(uint32_t num, FILE *fh, epan_dissect_t *edt);
+
+/**
+ * @brief Writes hexadecimal data from a list of data sources to a file.
+ *
+ * @param fh File handle where the data will be written.
+ * @param index GPtrArray containing information about each data source for the index array
+ * @param args Arguments
+ */
+WS_DLL_PUBLIC void write_carrays_finale(FILE *fh, GPtrArray *index, print_args_carrays_t args);
 
 /**
  * @brief Writes the preamble for fields output.
@@ -338,6 +398,13 @@ WS_DLL_PUBLIC void write_fields_preamble(output_fields_t* fields, FILE *fh);
  * @param fh File handle for output.
  */
 WS_DLL_PUBLIC void write_fields_proto_tree(output_fields_t* fields, epan_dissect_t *edt, column_info *cinfo, FILE *fh);
+
+/**
+ * @brief Returns true if split-by-message mode is active.
+ * @param fields Pointer to the output_fields_t structure.
+ * @return true if a split protocol is configured.
+ */
+WS_DLL_PUBLIC bool output_fields_has_split(output_fields_t* fields);
 
 /**
  * @brief Writes the finale for fields output.

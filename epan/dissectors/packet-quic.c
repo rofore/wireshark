@@ -212,6 +212,7 @@ static expert_field ei_quic_decryption_failed;
 static expert_field ei_quic_protocol_violation;
 static expert_field ei_quic_bad_retry;
 static expert_field ei_quic_coalesced_padding_data;
+static expert_field ei_quic_bad_length;
 static expert_field ei_quic_retransmission;
 static expert_field ei_quic_overlap;
 static expert_field ei_quic_data_after_forcing_vn;
@@ -397,12 +398,6 @@ typedef struct _quic_follow_stream {
     uint32_t        num;
     uint64_t        stream_id;
 } quic_follow_stream;
-
-typedef struct quic_follow_tap_data {
-    tvbuff_t *tvb;
-    uint64_t stream_id;
-    bool from_server;
-} quic_follow_tap_data_t;
 
 typedef struct quic_endpoint {
     address     server_address;
@@ -943,6 +938,10 @@ quic_decrypt_header(tvbuff_t *tvb, unsigned pn_offset, quic_hp_cipher *hp_cipher
     // Sample is always 16 bytes and starts after PKN (assuming length 4).
     // https://tools.ietf.org/html/draft-ietf-quic-tls-22#section-5.4.2
     uint8_t sample[16];
+    if (!tvb_bytes_exist(tvb, pn_offset + 4, 16)) {
+        /* Not enough data for the sample; fail the same way on every pass. */
+        return false;
+    }
     tvb_memcpy(tvb, sample, pn_offset + 4, 16);
 
     uint8_t mask[5] = { 0 };
@@ -1472,7 +1471,7 @@ quic_connection_create_or_update(quic_info_data_t **conn_p,
                 wmem_map_remove(quic_initial_connections, &conn->client_dcid_initial);
                 quic_connection_update_initial(conn, scid, dcid);
                 wmem_map_remove(quic_server_connections, &conn->server_cids.data);
-                memset(&conn->server_cids, 0, sizeof(quic_cid_t));
+                memset(&conn->server_cids.data, 0, sizeof(conn->server_cids.data));
                 // The client is only allowed to respond to a Retry packet
                 // once; subsequent ones MUST be ignored.
                 conn->client_retry_processed = true;
@@ -1640,7 +1639,7 @@ quic_stream_free_persistent_key(void *ptr)
     g_slice_free(quic_stream_key, key);
 }
 
-static const reassembly_table_functions
+const reassembly_table_functions
 quic_reassembly_table_functions = {
     quic_stream_hash,
     quic_stream_equal,
@@ -2005,6 +2004,8 @@ desegment_quic_stream(tvbuff_t *tvb, int offset, int length, packet_info *pinfo,
     const uint32_t nxtseq = seq + (uint32_t)length;
     uint32_t reassembly_id = 0;
     bool first_pdu = true;
+    bool saved_fin;
+    bool has_gap = false;
 
     // XXX fix the tvb accessors below such that no new tvb is needed.
     tvb = tvb_new_subset_length(tvb, 0, offset + length);
@@ -2078,13 +2079,14 @@ again:
         reassembly_id = msp ? msp->first_frame : pinfo->num;
     }
 
-    bool has_gap = false;
-    quic_retrans_key *tmp_key = wmem_new(pinfo->pool, quic_retrans_key);
-    tmp_key->num = pinfo->num;
-    tmp_key->offset = offset;
-    tmp_key->pkt_number = stream_info->stream_offset;
+    /* Only do retransmission & gap checks on the whole STREAM frame.
+     * If there was a gap on the first PDU there still is one. */
+    if (first_pdu /* && ! REASSEMBLE_UNTIL_FIN */ ) {
+        quic_retrans_key *tmp_key = wmem_new(pinfo->pool, quic_retrans_key);
+        tmp_key->num = pinfo->num;
+        tmp_key->offset = offset;
+        tmp_key->pkt_number = stream_info->stream_offset;
 
-    /* if (! REASSEMBLE_UNTIL_FIN ) */ {
         if (!PINFO_FD_VISITED(pinfo)) {
             if (stream->inorder_offset < seq) {
                 /* A gap. */
@@ -2140,7 +2142,8 @@ again:
                     seq = (uint32_t)(*contiguous_offset);
                     offset += (uint32_t)(overlap);
                 } else {
-                    DISSECTOR_ASSERT_NOT_REACHED();
+                    expert_add_info(pinfo, tree, &ei_quic_bad_length);
+                    return;
                 }
             }
 
@@ -2304,9 +2307,18 @@ again:
 
             tvbuff_t *next_tvb = tvb_new_chain(tvb, fh->tvb_data);
             add_new_data_source(pinfo, next_tvb, "Reassembled QUIC");
-            stream_info->offset = seq;
+            /* Pass the stream offset of the reassembled PDU's first byte,
+             * rather than the final STREAM fragment's offset. */
+            stream_info->offset = msp->seq;
+            /* If we know that another PDU follows, don't tell the subdissector
+             * that we're at FIN. It will be set on the next PDU. */
+            saved_fin = stream_info->fin;
+            if (another_pdu_follows) {
+                stream_info->fin = false;
+            }
             process_quic_stream(next_tvb, 0, pinfo, tree, quic_info, stream_info, quic_packet);
             called_dissector = true;
+            stream_info->fin = saved_fin;
 
             int old_len = (int)(tvb_reported_length(next_tvb) - last_fragment_len);
             if (pinfo->desegment_len &&
@@ -2479,8 +2491,10 @@ dissect_quic_stream_payload(tvbuff_t *tvb, int offset, int length, packet_info *
      * preference to disable reassembly.
      */
 
+    stream_info->fin_only = stream_info->fin && length == 0;
     if (length > 0) {
-        /* Don't call a subdissector for a zero length segment. It won't
+        /* Don't try to desegment for a zero length segment. Our methods
+         * probably don't work and aren't needed. (see #19497).
          * work for dissection (see #12368), and our methods of determing
          * if desegmentation is needed won't work either (#19497). If there
          * ever is an app_handle on top of QUIC that needs to be called with
@@ -2488,6 +2502,11 @@ dissect_quic_stream_payload(tvbuff_t *tvb, int offset, int length, packet_info *
          */
         pinfo->can_desegment = 2;
         desegment_quic_stream(tvb, offset, length, pinfo, tree, quic_info, stream_info, stream, quic_packet);
+    } else if (stream_info->fin) {
+        /* Do try to call the subdissector at FIN; HTTP/3 might need this
+         * for some implementations. It probably doesn't work yet. Cf.
+         * #15159 and #12368. */
+        process_quic_stream(tvb, offset, pinfo, tree, quic_info, stream_info, quic_packet);
     }
 }
 /* QUIC Streams tracking and reassembly. }}} */
@@ -2653,7 +2672,8 @@ desegment_quic_crypto(tvbuff_t *tvb, int offset, int length, packet_info *pinfo,
                 seq = (uint32_t)(*contiguous_offset);
                 offset += (uint32_t)(overlap);
             } else {
-                DISSECTOR_ASSERT_NOT_REACHED();
+                expert_add_info(pinfo, tree, &ei_quic_bad_length);
+                return;
             }
         }
     }
@@ -2851,12 +2871,19 @@ dissect_quic_crypto_payload(tvbuff_t *tvb, int offset, int length, packet_info *
 void
 quic_stream_add_proto_data(packet_info *pinfo, quic_stream_info *stream_info, void *proto_data)
 {
+    if (stream_info->subdissector_slots) {
+        stream_info->subdissector_slots[stream_info->from_server ? 1 : 0] = proto_data;
+        return;
+    }
     quic_stream_state *stream = quic_get_stream_state(pinfo, stream_info->quic_info, stream_info->from_server, stream_info->stream_id);
     stream->subdissector_private = proto_data;
 }
 
 void *quic_stream_get_proto_data(packet_info *pinfo, quic_stream_info *stream_info)
 {
+    if (stream_info->subdissector_slots) {
+        return stream_info->subdissector_slots[stream_info->from_server ? 1 : 0];
+    }
     quic_stream_state *stream = quic_get_stream_state(pinfo, stream_info->quic_info, stream_info->from_server, stream_info->stream_id);
     return stream->subdissector_private;
 }
@@ -2867,7 +2894,7 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
     proto_item *ti_ft, *ti_ftflags, *ti_ftid, *ti;
     proto_tree *ft_tree, *ftflags_tree, *ftid_tree;
     uint64_t frame_type;
-    int32_t lenft;
+    uint32_t lenft;
     unsigned   orig_offset = offset;
 
     ti_ft = proto_tree_add_item(quic_tree, hf_quic_frame, tvb, offset, 1, ENC_NA);
@@ -2901,7 +2928,7 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
         case FT_PATH_ACK:
         case FT_PATH_ACK_ECN:{
             uint64_t ack_range_count, path_id;
-            int32_t lenvar;
+            uint32_t lenvar;
 
             switch(frame_type){
                 case FT_ACK:
@@ -2964,7 +2991,7 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
         break;
         case FT_RESET_STREAM:{
             uint64_t stream_id, error_code;
-            int32_t len_streamid = 0, len_finalsize = 0, len_error_code = 0;
+            uint32_t len_streamid = 0, len_finalsize = 0, len_error_code = 0;
 
             col_append_str(pinfo->cinfo, COL_INFO, ", RS");
 
@@ -2984,9 +3011,9 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
         }
         break;
         case FT_STOP_SENDING:{
-            int32_t len_streamid;
+            uint32_t len_streamid;
             uint64_t stream_id, error_code;
-            int32_t len_error_code = 0;
+            uint32_t len_error_code = 0;
 
             col_append_str(pinfo->cinfo, COL_INFO, ", SS");
 
@@ -3004,12 +3031,17 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
         break;
         case FT_CRYPTO: {
             uint64_t crypto_offset, crypto_length;
-            int32_t lenvar;
+            uint32_t lenvar;
             col_append_str(pinfo->cinfo, COL_INFO, ", CRYPTO");
             proto_tree_add_item_ret_varint(ft_tree, hf_quic_crypto_offset, tvb, offset, -1, ENC_VARINT_QUIC, &crypto_offset, &lenvar);
             offset += lenvar;
             proto_tree_add_item_ret_varint(ft_tree, hf_quic_crypto_length, tvb, offset, -1, ENC_VARINT_QUIC, &crypto_length, &lenvar);
             offset += lenvar;
+            if (crypto_length > tvb_reported_length_remaining(tvb, offset)) {
+                expert_add_info(pinfo, ti_ft, &ei_quic_bad_length);
+                offset = tvb_reported_length(tvb);
+                break;
+            }
             proto_tree_add_item(ft_tree, hf_quic_crypto_crypto_data, tvb, offset, (uint32_t)crypto_length, ENC_NA);
             quic_crypto_state *crypto = quic_get_crypto_state(pinfo, quic_info, from_server, quic_packet->packet_type);
             quic_crypto_info crypto_info = {
@@ -3023,13 +3055,18 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
         break;
         case FT_NEW_TOKEN: {
             uint64_t token_length;
-            int32_t lenvar;
+            uint32_t lenvar;
 
             col_append_str(pinfo->cinfo, COL_INFO, ", NT");
 
             proto_tree_add_item_ret_varint(ft_tree, hf_quic_nt_length, tvb, offset, -1, ENC_VARINT_QUIC, &token_length, &lenvar);
             offset += lenvar;
 
+            if (token_length > tvb_reported_length_remaining(tvb, offset)) {
+                expert_add_info(pinfo, ti_ft, &ei_quic_bad_length);
+                offset = tvb_reported_length(tvb);
+                break;
+            }
             proto_tree_add_item(ft_tree, hf_quic_nt_token, tvb, offset, (uint32_t)token_length, ENC_NA);
             offset += (uint32_t)token_length;
         }
@@ -3043,14 +3080,15 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
         case FT_STREAM_E:
         case FT_STREAM_F: {
             uint64_t stream_id, stream_offset = 0, length;
-            int32_t lenvar;
+            bool stream_fin;
+            uint32_t lenvar;
 
             offset -= 1;
 
             col_append_str(pinfo->cinfo, COL_INFO, ", STREAM");
 
             ftflags_tree = proto_item_add_subtree(ti_ftflags, ett_quic_ftflags);
-            proto_tree_add_item(ftflags_tree, hf_quic_stream_fin, tvb, offset, 1, ENC_NA);
+            proto_tree_add_item_ret_boolean(ftflags_tree, hf_quic_stream_fin, tvb, offset, 1, ENC_NA, &stream_fin);
             proto_tree_add_item(ftflags_tree, hf_quic_stream_len, tvb, offset, 1, ENC_NA);
             proto_tree_add_item(ftflags_tree, hf_quic_stream_off, tvb, offset, 1, ENC_NA);
             offset += 1;
@@ -3064,7 +3102,7 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
             proto_item_append_text(ti_ft, " id=%" PRIu64, stream_id);
             col_append_fstr(pinfo->cinfo, COL_INFO, "(%" PRIu64 ")", stream_id);
 
-            proto_item_append_text(ti_ft, " fin=%d", !!(frame_type & FTFLAGS_STREAM_FIN));
+            proto_item_append_text(ti_ft, " fin=%d", stream_fin);
 
             if (!PINFO_FD_VISITED(pinfo)) {
                 quic_streams_add(pinfo, quic_info, (unsigned)stream_id);
@@ -3086,6 +3124,17 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
                                    val64_to_str_const(!!(stream_id & FTFLAGS_STREAM_DIRECTION), quic_frame_id_direction, "unknown"),
                                    val64_to_str_const(!!(stream_id & FTFLAGS_STREAM_INITIATOR), quic_frame_id_initiator, "unknown"));
 
+            if (length > tvb_reported_length_remaining(tvb, offset)) {
+                expert_add_info(pinfo, ti_ft, &ei_quic_bad_length);
+                offset = tvb_reported_length(tvb);
+                break;
+            }
+            if (stream_offset > UINT32_MAX - length) {
+                /* Reassembly uses 32-bit sequence numbers. */
+                expert_add_info(pinfo, ti_ft, &ei_quic_bad_length);
+                offset = tvb_reported_length(tvb);
+                break;
+            }
             proto_tree_add_item(ft_tree, hf_quic_stream_data, tvb, offset, (int)length, ENC_NA);
             if (have_tap_listener(quic_follow_tap)) {
                 quic_follow_tap_data_t *follow_data = wmem_new0(pinfo->pool, quic_follow_tap_data_t);
@@ -3102,13 +3151,14 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
                 .stream_offset = stream_offset,
                 .quic_info = quic_info,
                 .from_server = from_server,
+                .fin = stream_fin,
             };
             dissect_quic_stream_payload(tvb, offset, (int)length, pinfo, ft_tree, quic_info, &stream_info, stream, quic_packet);
             offset += (int)length;
         }
         break;
         case FT_MAX_DATA:{
-            int32_t len_maximumdata;
+            uint32_t len_maximumdata;
 
             col_append_str(pinfo->cinfo, COL_INFO, ", MD");
 
@@ -3117,7 +3167,7 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
         }
         break;
         case FT_MAX_STREAM_DATA:{
-            int32_t len_streamid, len_maximumstreamdata;
+            uint32_t len_streamid, len_maximumstreamdata;
             uint64_t stream_id;
 
             col_append_str(pinfo->cinfo, COL_INFO, ", MSD");
@@ -3134,7 +3184,7 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
         break;
         case FT_MAX_STREAMS_BIDI:
         case FT_MAX_STREAMS_UNI:{
-            int32_t len_streamid;
+            uint32_t len_streamid;
 
             col_append_str(pinfo->cinfo, COL_INFO, ", MS");
 
@@ -3143,7 +3193,7 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
         }
         break;
         case FT_DATA_BLOCKED:{
-            int32_t len_offset;
+            uint32_t len_offset;
 
             col_append_str(pinfo->cinfo, COL_INFO, ", DB");
 
@@ -3152,7 +3202,7 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
         }
         break;
         case FT_STREAM_DATA_BLOCKED:{
-            int32_t len_streamid, len_offset;
+            uint32_t len_streamid, len_offset;
             uint64_t stream_id;
 
             col_append_str(pinfo->cinfo, COL_INFO, ", SDB");
@@ -3169,7 +3219,7 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
         break;
         case FT_STREAMS_BLOCKED_BIDI:
         case FT_STREAMS_BLOCKED_UNI:{
-            int32_t len_streamid;
+            uint32_t len_streamid;
 
             col_append_str(pinfo->cinfo, COL_INFO, ", SB");
 
@@ -3179,11 +3229,11 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
         break;
         case FT_NEW_CONNECTION_ID:
         case FT_PATH_NEW_CONNECTION_ID:{
-            int32_t len_sequence;
-            int32_t len_retire_prior_to;
+            uint32_t len_sequence;
+            uint32_t len_retire_prior_to;
             uint64_t seq_num = 0, path_id = 0;
             uint32_t nci_length;
-            int32_t lenvar = 0;
+            uint32_t lenvar = 0;
             bool valid_cid = false;
 
             switch(frame_type){
@@ -3233,8 +3283,8 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
         break;
         case FT_RETIRE_CONNECTION_ID:
         case FT_PATH_RETIRE_CONNECTION_ID:{
-            int32_t len_sequence;
-            int32_t lenvar;
+            uint32_t len_sequence;
+            uint32_t lenvar;
             uint64_t path_id;
 
             switch(frame_type){
@@ -3268,7 +3318,7 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
         }
         break;
         case FT_PATH_ABANDON:{
-            int32_t lenvar, len_error_code;
+            uint32_t lenvar, len_error_code;
             uint64_t path_id, error_code;
 
             col_append_str(pinfo->cinfo, COL_INFO, ", PA");
@@ -3283,7 +3333,7 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
         break;
         case FT_CONNECTION_CLOSE_TPT:
         case FT_CONNECTION_CLOSE_APP:{
-            int32_t len_reasonphrase, len_frametype, len_error_code;
+            uint32_t len_reasonphrase, len_frametype, len_error_code;
             uint64_t len_reason = 0;
             uint64_t error_code;
             const char *tls_alert = NULL;
@@ -3310,6 +3360,11 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
             proto_tree_add_item_ret_varint(ft_tree, hf_quic_cc_reason_phrase_length, tvb, offset, -1, ENC_VARINT_QUIC, &len_reason, &len_reasonphrase);
             offset += len_reasonphrase;
 
+            if (len_reason > tvb_reported_length_remaining(tvb, offset)) {
+                expert_add_info(pinfo, ti_ft, &ei_quic_bad_length);
+                offset = tvb_reported_length(tvb);
+                break;
+            }
             proto_tree_add_item(ft_tree, hf_quic_cc_reason_phrase, tvb, offset, (uint32_t)len_reason, ENC_ASCII);
             offset += (uint32_t)len_reason;
 
@@ -3329,7 +3384,7 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
         break;
         case FT_DATAGRAM:
         case FT_DATAGRAM_LENGTH:{
-            int32_t dg_length;
+            uint32_t dg_length;
             uint64_t length;
             col_append_str(pinfo->cinfo, COL_INFO, ", DG");
             if (frame_type == FT_DATAGRAM_LENGTH) {
@@ -3337,11 +3392,16 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
                 proto_tree_add_item_ret_varint(ft_tree, hf_quic_dg_length, tvb, offset, -1, ENC_VARINT_QUIC, &length, &dg_length);
                 offset += dg_length;
             } else {
-                length = (uint32_t) tvb_reported_length_remaining(tvb, offset);
+                length = tvb_reported_length_remaining(tvb, offset);
+            }
+            if (length > tvb_reported_length_remaining(tvb, offset)) {
+                expert_add_info(pinfo, ti_ft, &ei_quic_bad_length);
+                offset = tvb_reported_length(tvb);
+                break;
             }
             proto_tree_add_item(ft_tree, hf_quic_dg, tvb, offset, (uint32_t)length, ENC_NA);
             if (quic_info->app_datagram_handle) {
-                tvbuff_t *next_tvb = tvb_new_subset_remaining(tvb, offset);
+                tvbuff_t *next_tvb = tvb_new_subset_length(tvb, offset, (uint32_t)length);
                 proto_tree *top_tree = proto_tree_get_parent_tree(quic_tree);
                 quic_datagram_info datagram_info = {
                     .quic_info = quic_info,
@@ -3357,11 +3417,11 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
             col_append_str(pinfo->cinfo, COL_INFO, ", IA");
         break;
         case FT_ACK_FREQUENCY:{
-            int32_t length;
+            uint32_t length;
 
             col_append_str(pinfo->cinfo, COL_INFO, ", AF");
             proto_tree_add_item_ret_varint(ft_tree, hf_quic_af_sequence_number, tvb, offset, -1, ENC_VARINT_QUIC, NULL, &length);
-            offset += (uint32_t)length;
+            offset += length;
 
             proto_tree_add_item_ret_varint(ft_tree, hf_quic_af_ack_eliciting_threshold, tvb, offset, -1, ENC_VARINT_QUIC, NULL, &length);
             offset += (uint32_t)length;
@@ -3374,21 +3434,21 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
         }
         break;
         case FT_TIME_STAMP:{
-            int32_t length;
+            uint32_t length;
 
             col_append_str(pinfo->cinfo, COL_INFO, ", TS");
             proto_tree_add_item_ret_varint(ft_tree, hf_quic_ts, tvb, offset, -1, ENC_VARINT_QUIC, NULL, &length);
-            offset += (uint32_t)length;
+            offset += length;
 
         }
         break;
         case FT_OBSERVED_ADDRESS_IPV4:
         case FT_OBSERVED_ADDRESS_IPV6:{
-            int32_t length;
+            uint32_t length;
 
             col_append_str(pinfo->cinfo, COL_INFO, ", OA");
             proto_tree_add_item_ret_varint(ft_tree, hf_quic_oa_seq_num, tvb, offset, -1, ENC_VARINT_QUIC, NULL, &length);
-            offset += (uint32_t)length;
+            offset += length;
 
             if (frame_type == FT_OBSERVED_ADDRESS_IPV4 ) {
                 proto_tree_add_item(ft_tree, hf_quic_oa_ipv4, tvb, offset, 4, ENC_BIG_ENDIAN);
@@ -3407,23 +3467,23 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
         case FT_PATH_STATUS:
         case FT_PATH_BACKUP_AVAILABLE:
         case FT_PATH_STATUS_AVAILABLE:{
-            int32_t length;
+            uint32_t length;
 
             col_append_str(pinfo->cinfo, COL_INFO, ", PS");
             proto_tree_add_item_ret_varint(ft_tree, hf_quic_mp_ps_path_identifier, tvb, offset, -1, ENC_VARINT_QUIC, NULL, &length);
-            offset += (uint32_t)length;
+            offset += length;
 
             proto_tree_add_item_ret_varint(ft_tree, hf_quic_mp_ps_path_status_sequence_number, tvb, offset, -1, ENC_VARINT_QUIC, NULL, &length);
-            offset += (uint32_t)length;
+            offset += length;
 
             if (frame_type == FT_PATH_STATUS ) {
                 proto_tree_add_item_ret_varint(ft_tree, hf_quic_mp_ps_path_status, tvb, offset, -1, ENC_VARINT_QUIC, NULL, &length);
-                offset += (uint32_t)length;
+                offset += length;
             }
         }
         break;
         case FT_MAX_PATHS:{
-            int32_t length;
+            uint32_t length;
 
             /* multipath draft-07: "If any of the endpoints does not advertise
              * the initial_max_paths transport parameter, then the endpoints
@@ -3435,34 +3495,34 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
              */
             col_append_str(pinfo->cinfo, COL_INFO, ", MP");
             proto_tree_add_item_ret_varint(ft_tree, hf_quic_mp_maximum_paths, tvb, offset, -1, ENC_VARINT_QUIC, NULL, &length);
-            offset += (uint32_t)length;
+            offset += length;
         }
         break;
         case FT_MAX_PATH_ID:{
-            int32_t length;
+            uint32_t length;
 
             col_append_str(pinfo->cinfo, COL_INFO, ", MPI");
             proto_tree_add_item_ret_varint(ft_tree, hf_quic_mp_maximum_path_identifier, tvb, offset, -1, ENC_VARINT_QUIC, NULL, &length);
-            offset += (uint32_t)length;
+            offset += length;
         }
         break;
         case FT_PATHS_BLOCKED:{
-            int32_t length;
+            uint32_t length;
 
             col_append_str(pinfo->cinfo, COL_INFO, ", PB");
             proto_tree_add_item_ret_varint(ft_tree, hf_quic_mp_maximum_path_identifier, tvb, offset, -1, ENC_VARINT_QUIC, NULL, &length);
-            offset += (uint32_t)length;
+            offset += length;
         }
         break;
         case FT_PATH_CIDS_BLOCKED:{
-            int32_t length;
+            uint32_t length;
 
             col_append_str(pinfo->cinfo, COL_INFO, ", PCB");
             proto_tree_add_item_ret_varint(ft_tree, hf_quic_mp_pcb_path_identifier, tvb, offset, -1, ENC_VARINT_QUIC, NULL, &length);
-            offset += (uint32_t)length;
+            offset += length;
 
             proto_tree_add_item_ret_varint(ft_tree, hf_quic_mp_pcb_next_sequence_number, tvb, offset, -1, ENC_VARINT_QUIC, NULL, &length);
-            offset += (uint32_t)length;
+            offset += length;
         }
         break;
         default:
@@ -3842,7 +3902,7 @@ quic_create_decoders(packet_info *pinfo, quic_info_data_t *quic_info, quic_ciphe
                      bool from_server, TLSRecordType type, const char **error)
 {
     if (!quic_info->hash_algo) {
-        if (!tls_get_cipher_info(pinfo, 0, &quic_info->cipher_algo, &quic_info->cipher_mode, &quic_info->hash_algo)) {
+        if (!tls_get_cipher_info(tls_get_current_session(pinfo), 0, &quic_info->cipher_algo, &quic_info->cipher_mode, &quic_info->hash_algo)) {
             *error = "Unable to retrieve cipher information";
             return false;
         }
@@ -3950,7 +4010,7 @@ quic_get_1rtt_hp_cipher(packet_info *pinfo, quic_info_data_t *quic_info, bool fr
     /* Try to lookup secrets if not available. */
     if (!quic_info->client_pp.next_secret) {
         /* Query TLS for the cipher suite. */
-        if (!tls_get_cipher_info(pinfo, 0, &quic_info->cipher_algo, &quic_info->cipher_mode, &quic_info->hash_algo)) {
+        if (!tls_get_cipher_info(tls_get_current_session(pinfo), 0, &quic_info->cipher_algo, &quic_info->cipher_mode, &quic_info->hash_algo)) {
             /* We end up here if:
                 * no previous TLS handshake is found
                 * the used ciphers are unsupported
@@ -4004,17 +4064,20 @@ quic_get_1rtt_hp_cipher(packet_info *pinfo, quic_info_data_t *quic_info, bool fr
 
         // For efficiency, look up the application layer protocol once. The
         // handshake must have been completed before, so ALPN is known.
-        const char *proto_name = tls_get_alpn(pinfo);
+        const char *proto_name = tls_get_alpn(tls_get_current_session(pinfo));
         if (proto_name) {
             quic_info->app_handle = dissector_get_string_handle(quic_proto_dissector_table, proto_name);
             quic_info->app_datagram_handle = dissector_get_string_handle(quic_datagram_proto_dissector_table, proto_name);
-            // If no specific handle is found, alias "h3-*" to "h3" and "doq-*" to "doq"
+            // If no specific handle is found, alias "h3-*" to "h3", "doq-*" to "doq" and "roq-*" to "roq"
             if (!quic_info->app_handle) {
                 if (g_str_has_prefix(proto_name, "h3-")) {
                     quic_info->app_handle = dissector_get_string_handle(quic_proto_dissector_table, "h3");
                     quic_info->app_datagram_handle = dissector_get_string_handle(quic_datagram_proto_dissector_table, "h3");
                 } else if (g_str_has_prefix(proto_name, "doq-")) {
                     quic_info->app_handle = dissector_get_string_handle(quic_proto_dissector_table, "doq");
+                } else if (g_str_has_prefix(proto_name, "roq-")) {
+                    quic_info->app_handle = dissector_get_string_handle(quic_proto_dissector_table, "roq");
+                    quic_info->app_datagram_handle = dissector_get_string_handle(quic_datagram_proto_dissector_table, "roq");
                 }
             }
         }
@@ -4548,9 +4611,9 @@ dissect_quic_long_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tre
     uint8_t long_packet_type;
     uint32_t version;
     quic_cid_t  dcid = {.len=0}, scid = {.len=0};
-    int32_t len_token_length;
+    uint32_t len_token_length;
     uint64_t token_length;
-    int32_t len_payload_length;
+    uint32_t len_payload_length;
     uint64_t payload_length;
     uint8_t first_byte = 0;
     quic_info_data_t *conn = dgram_info->conn;
@@ -4712,25 +4775,26 @@ dissect_quic_long_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tre
     /* Payload */
     ti = proto_tree_add_item(quic_tree, hf_quic_payload, tvb, offset, -1, ENC_NA);
 
-    if (conn) {
-        quic_process_payload(tvb, pinfo, quic_tree, ti, offset,
-                             conn, quic_packet, from_server, &ciphers->pp_cipher, first_byte, quic_packet->pkn_len);
-    }
+    quic_process_payload(tvb, pinfo, quic_tree, ti, offset,
+                         conn, quic_packet, from_server, &ciphers->pp_cipher, first_byte, quic_packet->pkn_len);
+
     if (!PINFO_FD_VISITED(pinfo) && !quic_packet->decryption.error) {
         // Packet number is verified to be valid, remember it.
         *quic_max_packet_number(conn, dgram_info->path_id, from_server, first_byte) = quic_packet->packet_number;
 
         // To be able to understand 0-RTT data sent we need to grab the ALPN the client wanted.
         if (long_packet_type == QUIC_LPT_INITIAL) {
-            const char *proto_name = tls_get_client_alpn(pinfo);
+            const char *proto_name = tls_get_client_alpn(tls_get_current_session(pinfo));
             if (proto_name) {
                 conn->zrtt_app_handle = dissector_get_string_handle(quic_proto_dissector_table, proto_name);
-                // If no specific handle is found, alias "h3-*" to "h3" and "doq-*" to "doq"
+                // If no specific handle is found, alias "h3-*" to "h3", "doq-*" to "doq" and "roq-*" to "roq"
                 if (!conn->zrtt_app_handle) {
                     if (g_str_has_prefix(proto_name, "h3-")) {
                         conn->zrtt_app_handle = dissector_get_string_handle(quic_proto_dissector_table, "h3");
                     } else if (g_str_has_prefix(proto_name, "doq-")) {
                         conn->zrtt_app_handle = dissector_get_string_handle(quic_proto_dissector_table, "doq");
+                    } else if (g_str_has_prefix(proto_name, "roq-")) {
+                        conn->zrtt_app_handle = dissector_get_string_handle(quic_proto_dissector_table, "roq");
                     }
                 }
             }
@@ -4805,7 +4869,7 @@ dissect_quic_short_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tr
             ti = proto_tree_add_uint(hdr_tree, hf_quic_short_reserved, tvb, offset, 1, first_byte);
             proto_item_set_generated(ti);
         }
-        ti = proto_tree_add_boolean(hdr_tree, hf_quic_key_phase, tvb, offset, 1, key_phase<<2);
+        ti = proto_tree_add_boolean(hdr_tree, hf_quic_key_phase, tvb, offset, 1, (uint64_t)key_phase << 2);
         proto_item_set_generated(ti);
         ti = proto_tree_add_uint(hdr_tree, hf_quic_packet_number_length, tvb, offset, 1, first_byte);
         proto_item_set_generated(ti);
@@ -4844,26 +4908,26 @@ dissect_quic_short_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tr
     /* Protected Payload */
     ti = proto_tree_add_item(hdr_tree, hf_quic_protected_payload, tvb, offset, -1, ENC_NA);
 
-    if (conn) {
-        bool phase_change = false;
-        if (!PINFO_FD_VISITED(pinfo)) {
-            phase_change = quic_get_pp_cipher(&pp_cipher, key_phase, conn, from_server, quic_packet->packet_number);
-        }
 
-        quic_process_payload(tvb, pinfo, quic_tree, ti, offset,
-                             conn, quic_packet, from_server, &pp_cipher,
-                             first_byte, quic_packet->pkn_len);
-        if (!PINFO_FD_VISITED(pinfo)) {
-            if (!quic_packet->decryption.error) {
-                // Packet number is verified to be valid, remember it.
-                *quic_max_packet_number(conn, dgram_info->path_id, from_server, first_byte) = quic_packet->packet_number;
-                // pp cipher is verified to be valid, remember if it new.
-                quic_set_pp_cipher(&pp_cipher, key_phase, conn, from_server, quic_packet->packet_number);
-            } else if (phase_change) {
-                quic_pp_cipher_reset(&pp_cipher);
-            }
+    bool phase_change = false;
+    if (!PINFO_FD_VISITED(pinfo)) {
+        phase_change = quic_get_pp_cipher(&pp_cipher, key_phase, conn, from_server, quic_packet->packet_number);
+    }
+
+    quic_process_payload(tvb, pinfo, quic_tree, ti, offset,
+                         conn, quic_packet, from_server, &pp_cipher,
+                         first_byte, quic_packet->pkn_len);
+    if (!PINFO_FD_VISITED(pinfo)) {
+        if (!quic_packet->decryption.error) {
+            // Packet number is verified to be valid, remember it.
+            *quic_max_packet_number(conn, dgram_info->path_id, from_server, first_byte) = quic_packet->packet_number;
+            // pp cipher is verified to be valid, remember if it new.
+            quic_set_pp_cipher(&pp_cipher, key_phase, conn, from_server, quic_packet->packet_number);
+        } else if (phase_change) {
+            quic_pp_cipher_reset(&pp_cipher);
         }
     }
+
     offset += tvb_reported_length_remaining(tvb, offset);
 
     return offset;
@@ -5247,9 +5311,12 @@ dissect_quic(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
         } else if (!PINFO_FD_VISITED(pinfo)) {
             quic_packet->next = wmem_new0(wmem_file_scope(), quic_packet_info_t);
             quic_packet = quic_packet->next;
-        } else {
+        } else if (quic_packet->next) {
             quic_packet = quic_packet->next;
-            DISSECTOR_ASSERT(quic_packet);
+        } else {
+            /* The first pass stopped before this packet. */
+            expert_add_info(pinfo, quic_tree, &ei_quic_bad_length);
+            break;
         }
 
         tvbuff_t *next_tvb = quic_get_message_tvb(tvb, offset, &first_packet_dcid);
@@ -5513,7 +5580,7 @@ quic_get_stream_id_ge(unsigned streamid, unsigned sub_stream_id, unsigned *sub_s
     return false;
 }
 
-static bool
+bool
 quic_get_sub_stream_id(unsigned streamid, unsigned sub_stream_id, bool le, unsigned *sub_stream_id_out)
 {
     if (le) {
@@ -5523,7 +5590,7 @@ quic_get_sub_stream_id(unsigned streamid, unsigned sub_stream_id, bool le, unsig
     }
 }
 
-static char *
+char *
 quic_follow_conv_filter(epan_dissect_t *edt _U_, packet_info *pinfo, unsigned *stream, unsigned *sub_stream)
 {
     quic_datagram *dgram_info = (quic_datagram *)p_get_proto_data(wmem_file_scope(), pinfo, proto_quic, proto_get_layer_num(pinfo, proto_quic));
@@ -5548,13 +5615,13 @@ quic_follow_conv_filter(epan_dissect_t *edt _U_, packet_info *pinfo, unsigned *s
     return NULL;
 }
 
-static char *
+char *
 quic_follow_index_filter(unsigned stream, unsigned sub_stream)
 {
     return ws_strdup_printf("quic.connection.number eq %u and quic.stream.stream_id eq %u", stream, sub_stream);
 }
 
-static tap_packet_status
+tap_packet_status
 follow_quic_tap_listener(void *tapdata, packet_info *pinfo, epan_dissect_t *edt _U_, const void *data, tap_flags_t flags _U_)
 {
     follow_record_t *follow_record;
@@ -6332,6 +6399,10 @@ proto_register_quic(void)
         { &ei_quic_bad_retry,
           { "quic.bad_retry", PI_PROTOCOL, PI_WARN,
             "Retry Integrity Tag verification failure", EXPFILL }
+        },
+        { &ei_quic_bad_length,
+          { "quic.bad_length", PI_MALFORMED, PI_ERROR,
+            "Frame length or offset is out of range", EXPFILL }
         },
         { &ei_quic_coalesced_padding_data,
           { "quic.coalesced_padding_data", PI_PROTOCOL, PI_NOTE,

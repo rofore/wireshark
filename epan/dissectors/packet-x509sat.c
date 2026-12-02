@@ -21,6 +21,9 @@
 #include <epan/asn1.h>
 #include <epan/proto_data.h>
 #include <epan/strutil.h>
+#include <epan/expert.h>
+#include <epan/exceptions.h>
+#include <epan/prefs.h>
 #include <wsutil/array.h>
 
 #include "packet-ber.h"
@@ -71,11 +74,16 @@ static int hf_x509sat_SyntaxISO646String_PDU;     /* SyntaxISO646String */
 static int hf_x509sat_SyntaxVisibleString_PDU;    /* SyntaxVisibleString */
 static int hf_x509sat_SyntaxGeneralString_PDU;    /* SyntaxGeneralString */
 static int hf_x509sat_GUID_PDU;                   /* GUID */
-static int hf_x509sat_teletexString;              /* TeletexString */
-static int hf_x509sat_printableString;            /* PrintableString */
-static int hf_x509sat_universalString;            /* UniversalString */
-static int hf_x509sat_bmpString;                  /* BMPString */
-static int hf_x509sat_uTF8String;                 /* UTF8String */
+static int hf_x509sat_teletexString;              /* TeletexString_SIZE_1_MAX */
+static int hf_x509sat_printableString;            /* PrintableString_SIZE_1_MAX */
+static int hf_x509sat_bmpString;                  /* BMPString_SIZE_1_MAX */
+static int hf_x509sat_universalString;            /* UniversalString_SIZE_1_MAX */
+static int hf_x509sat_uTF8String;                 /* UTF8String_SIZE_1_MAX */
+static int hf_x509sat_teletexString_01;           /* TeletexString */
+static int hf_x509sat_printableString_01;         /* PrintableString */
+static int hf_x509sat_universalString_01;         /* UniversalString */
+static int hf_x509sat_bmpString_01;               /* BMPString */
+static int hf_x509sat_uTF8String_01;              /* UTF8String */
 static int hf_x509sat_objectClass;                /* OBJECT_IDENTIFIER */
 static int hf_x509sat_criteria;                   /* Criteria */
 static int hf_x509sat_type;                       /* CriteriaItem */
@@ -200,6 +208,7 @@ static int hf_x509sat_T_bitNamedDays_friday;
 static int hf_x509sat_T_bitNamedDays_saturday;
 
 /* Initialize the subtree pointers */
+static int ett_x509sat_UnboundedDirectoryString;
 static int ett_x509sat_DirectoryString;
 static int ett_x509sat_Guide;
 static int ett_x509sat_Criteria;
@@ -248,12 +257,97 @@ static int ett_x509sat_TimeAssertion;
 static int ett_x509sat_T_between;
 static int ett_x509sat_LocaleContextSyntax;
 
+static expert_field ei_x509sat_nested_too_deep;
+
 /*--- Cyclic dependencies ---*/
 
 /* Criteria -> Criteria/and -> Criteria */
 /* Criteria -> Criteria */
 /*unsigned dissect_x509sat_Criteria(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_);*/
 
+
+
+
+static unsigned
+dissect_x509sat_TeletexString_SIZE_1_MAX(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
+  offset = dissect_ber_constrained_restricted_string(implicit_tag, BER_UNI_TAG_TeletexString,
+                                                        actx, tree, tvb, offset,
+                                                        1, NO_BOUND, hf_index, NULL);
+
+  return offset;
+}
+
+
+
+static unsigned
+dissect_x509sat_PrintableString_SIZE_1_MAX(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
+  offset = dissect_ber_constrained_restricted_string(implicit_tag, BER_UNI_TAG_PrintableString,
+                                                        actx, tree, tvb, offset,
+                                                        1, NO_BOUND, hf_index, NULL);
+
+  return offset;
+}
+
+
+
+static unsigned
+dissect_x509sat_BMPString_SIZE_1_MAX(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
+  offset = dissect_ber_constrained_restricted_string(implicit_tag, BER_UNI_TAG_BMPString,
+                                                        actx, tree, tvb, offset,
+                                                        1, NO_BOUND, hf_index, NULL);
+
+  return offset;
+}
+
+
+
+static unsigned
+dissect_x509sat_UniversalString_SIZE_1_MAX(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
+  offset = dissect_ber_constrained_restricted_string(implicit_tag, BER_UNI_TAG_UniversalString,
+                                                        actx, tree, tvb, offset,
+                                                        1, NO_BOUND, hf_index, NULL);
+
+  return offset;
+}
+
+
+
+static unsigned
+dissect_x509sat_UTF8String_SIZE_1_MAX(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
+  offset = dissect_ber_constrained_restricted_string(implicit_tag, BER_UNI_TAG_UTF8String,
+                                                        actx, tree, tvb, offset,
+                                                        1, NO_BOUND, hf_index, NULL);
+
+  return offset;
+}
+
+
+const value_string x509sat_UnboundedDirectoryString_vals[] = {
+  {   0, "teletexString" },
+  {   1, "printableString" },
+  {   2, "bmpString" },
+  {   3, "universalString" },
+  {   4, "uTF8String" },
+  { 0, NULL }
+};
+
+static const ber_choice_t UnboundedDirectoryString_choice[] = {
+  {   0, &hf_x509sat_teletexString, BER_CLASS_UNI, BER_UNI_TAG_TeletexString, BER_FLAGS_NOOWNTAG, dissect_x509sat_TeletexString_SIZE_1_MAX },
+  {   1, &hf_x509sat_printableString, BER_CLASS_UNI, BER_UNI_TAG_PrintableString, BER_FLAGS_NOOWNTAG, dissect_x509sat_PrintableString_SIZE_1_MAX },
+  {   2, &hf_x509sat_bmpString   , BER_CLASS_UNI, BER_UNI_TAG_BMPString, BER_FLAGS_NOOWNTAG, dissect_x509sat_BMPString_SIZE_1_MAX },
+  {   3, &hf_x509sat_universalString, BER_CLASS_UNI, BER_UNI_TAG_UniversalString, BER_FLAGS_NOOWNTAG, dissect_x509sat_UniversalString_SIZE_1_MAX },
+  {   4, &hf_x509sat_uTF8String  , BER_CLASS_UNI, BER_UNI_TAG_UTF8String, BER_FLAGS_NOOWNTAG, dissect_x509sat_UTF8String_SIZE_1_MAX },
+  { 0, NULL, 0, 0, 0, NULL }
+};
+
+unsigned
+dissect_x509sat_UnboundedDirectoryString(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
+  offset = dissect_ber_choice(actx, tree, tvb, offset,
+                                 UnboundedDirectoryString_choice, hf_index, ett_x509sat_UnboundedDirectoryString,
+                                 NULL);
+
+  return offset;
+}
 
 
 
@@ -321,11 +415,11 @@ const value_string x509sat_DirectoryString_vals[] = {
 };
 
 static const ber_choice_t DirectoryString_choice[] = {
-  {   0, &hf_x509sat_teletexString, BER_CLASS_UNI, BER_UNI_TAG_TeletexString, BER_FLAGS_NOOWNTAG, dissect_x509sat_TeletexString },
-  {   1, &hf_x509sat_printableString, BER_CLASS_UNI, BER_UNI_TAG_PrintableString, BER_FLAGS_NOOWNTAG, dissect_x509sat_PrintableString },
-  {   2, &hf_x509sat_universalString, BER_CLASS_UNI, BER_UNI_TAG_UniversalString, BER_FLAGS_NOOWNTAG, dissect_x509sat_UniversalString },
-  {   3, &hf_x509sat_bmpString   , BER_CLASS_UNI, BER_UNI_TAG_BMPString, BER_FLAGS_NOOWNTAG, dissect_x509sat_BMPString },
-  {   4, &hf_x509sat_uTF8String  , BER_CLASS_UNI, BER_UNI_TAG_UTF8String, BER_FLAGS_NOOWNTAG, dissect_x509sat_UTF8String },
+  {   0, &hf_x509sat_teletexString_01, BER_CLASS_UNI, BER_UNI_TAG_TeletexString, BER_FLAGS_NOOWNTAG, dissect_x509sat_TeletexString },
+  {   1, &hf_x509sat_printableString_01, BER_CLASS_UNI, BER_UNI_TAG_PrintableString, BER_FLAGS_NOOWNTAG, dissect_x509sat_PrintableString },
+  {   2, &hf_x509sat_universalString_01, BER_CLASS_UNI, BER_UNI_TAG_UniversalString, BER_FLAGS_NOOWNTAG, dissect_x509sat_UniversalString },
+  {   3, &hf_x509sat_bmpString_01, BER_CLASS_UNI, BER_UNI_TAG_BMPString, BER_FLAGS_NOOWNTAG, dissect_x509sat_BMPString },
+  {   4, &hf_x509sat_uTF8String_01, BER_CLASS_UNI, BER_UNI_TAG_UTF8String, BER_FLAGS_NOOWNTAG, dissect_x509sat_UTF8String },
   { 0, NULL, 0, 0, 0, NULL }
 };
 
@@ -431,6 +525,12 @@ unsigned
 dissect_x509sat_Criteria(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
   // Criteria -> Criteria/and -> Criteria
   increment_dissection_depth_by_n(actx->pinfo, 2);
+  /* Stop before the dissection depth limit, which asserts. */
+  if (actx->pinfo->dissection_depth + 16 >= prefs.gui_max_tree_depth) {
+    expert_add_info(actx->pinfo, tree, &ei_x509sat_nested_too_deep);
+    THROW(ReportedBoundsError);
+  }
+
   offset = dissect_ber_choice(actx, tree, tvb, offset,
                                  Criteria_choice, hf_index, ett_x509sat_Criteria,
                                  NULL);
@@ -1620,6 +1720,7 @@ dissect_x509sat_GUID(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _
 
   tvb_get_ntohguid (tvb, offset, &uuid);
   actx->created_item = proto_tree_add_guid(tree, hf_index, tvb, offset, len, &uuid);
+  offset += len;
 
   return offset;
 }
@@ -2055,20 +2156,40 @@ void proto_register_x509sat(void) {
     { &hf_x509sat_teletexString,
       { "teletexString", "x509sat.teletexString",
         FT_STRING, BASE_NONE, NULL, 0,
-        NULL, HFILL }},
+        "TeletexString_SIZE_1_MAX", HFILL }},
     { &hf_x509sat_printableString,
       { "printableString", "x509sat.printableString",
         FT_STRING, BASE_NONE, NULL, 0,
-        NULL, HFILL }},
-    { &hf_x509sat_universalString,
-      { "universalString", "x509sat.universalString",
-        FT_STRING, BASE_NONE, NULL, 0,
-        NULL, HFILL }},
+        "PrintableString_SIZE_1_MAX", HFILL }},
     { &hf_x509sat_bmpString,
       { "bmpString", "x509sat.bmpString",
         FT_STRING, BASE_NONE, NULL, 0,
-        NULL, HFILL }},
+        "BMPString_SIZE_1_MAX", HFILL }},
+    { &hf_x509sat_universalString,
+      { "universalString", "x509sat.universalString",
+        FT_STRING, BASE_NONE, NULL, 0,
+        "UniversalString_SIZE_1_MAX", HFILL }},
     { &hf_x509sat_uTF8String,
+      { "uTF8String", "x509sat.uTF8String",
+        FT_STRING, BASE_NONE, NULL, 0,
+        "UTF8String_SIZE_1_MAX", HFILL }},
+    { &hf_x509sat_teletexString_01,
+      { "teletexString", "x509sat.teletexString",
+        FT_STRING, BASE_NONE, NULL, 0,
+        NULL, HFILL }},
+    { &hf_x509sat_printableString_01,
+      { "printableString", "x509sat.printableString",
+        FT_STRING, BASE_NONE, NULL, 0,
+        NULL, HFILL }},
+    { &hf_x509sat_universalString_01,
+      { "universalString", "x509sat.universalString",
+        FT_STRING, BASE_NONE, NULL, 0,
+        NULL, HFILL }},
+    { &hf_x509sat_bmpString_01,
+      { "bmpString", "x509sat.bmpString",
+        FT_STRING, BASE_NONE, NULL, 0,
+        NULL, HFILL }},
+    { &hf_x509sat_uTF8String_01,
       { "uTF8String", "x509sat.uTF8String",
         FT_STRING, BASE_NONE, NULL, 0,
         NULL, HFILL }},
@@ -2558,8 +2679,14 @@ void proto_register_x509sat(void) {
         NULL, HFILL }},
   };
 
+  static ei_register_info ei[] = {
+    { &ei_x509sat_nested_too_deep, { "x509sat.nested_too_deep", PI_UNDECODED, PI_ERROR, "Nested too deeply. Giving up.", EXPFILL }},
+  };
+  expert_module_t *expert_x509sat;
+
   /* List of subtrees */
   static int *ett[] = {
+    &ett_x509sat_UnboundedDirectoryString,
     &ett_x509sat_DirectoryString,
     &ett_x509sat_Guide,
     &ett_x509sat_Criteria,
@@ -2615,6 +2742,8 @@ void proto_register_x509sat(void) {
   /* Register fields and subtrees */
   proto_register_field_array(proto_x509sat, hf, array_length(hf));
   proto_register_subtree_array(ett, array_length(ett));
+  expert_x509sat = expert_register_protocol(proto_x509sat);
+  expert_register_field_array(expert_x509sat, ei, array_length(ei));
 
   /*--- Syntax registrations ---*/
   register_ber_syntax_dissector("BitString", proto_x509sat, dissect_BitString_PDU);

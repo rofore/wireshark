@@ -78,6 +78,9 @@ static int ett_spnego_krb5_cfx_flags;
 
 static expert_field ei_spnego_decrypted_keytype;
 static expert_field ei_spnego_unknown_header;
+static expert_field ei_spnego_too_deep;
+
+#define SPNEGO_MAX_NESTING 8
 
 static dissector_handle_t spnego_handle;
 static dissector_handle_t spnego_krb5_handle;
@@ -436,6 +439,9 @@ gssapi_verify_pad(uint8_t *wrapped_data, int wrapped_length,
   int padlength;
   int i;
 
+  if (wrapped_length < 1)
+    return 1;
+
   pad = wrapped_data + wrapped_length - 1;
   padlength = *pad;
 
@@ -469,6 +475,10 @@ decrypt_arcfour(gssapi_encrypt_info_t* gssapi_encrypt, uint8_t *input_message_bu
   int i;
 
   datalen = tvb_captured_length(gssapi_encrypt->gssapi_encrypted_tvb);
+  if (datalen < 1) {
+    /* There must be at least the padding. */
+    return -2;
+  }
 
   if(tvb_get_ntohs(gssapi_encrypt->gssapi_wrap_tvb, 4)==0x1000){
     conf_flag=1;
@@ -689,7 +699,7 @@ decrypt_gssapi_krb_cfx_wrap(proto_tree *tree,
   tvbuff_t *next_tvb;
 
   /* don't do anything if we are not attempting to decrypt data */
-  if(!krb_decrypt){
+  if (!kerberos_decrypt_requested()) {
     return;
   }
 
@@ -981,8 +991,7 @@ dissect_spnego_krb5_cfx_wrap_base(tvbuff_t *tvb, int offset, packet_info *pinfo,
   offset += 1;
 
   /* EC */
-  ec = tvb_get_ntohs(tvb, offset);
-  proto_tree_add_item(tree, hf_spnego_krb5_cfx_ec, tvb, offset, 2, ENC_BIG_ENDIAN);
+  proto_tree_add_item_ret_uint16(tree, hf_spnego_krb5_cfx_ec, tvb, offset, 2, ENC_BIG_ENDIAN, &ec);
   offset += 2;
 
   /* RRC */
@@ -1240,6 +1249,12 @@ dissect_spnego_wrap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *d
   proto_tree *subtree;
   int offset = 0;
   asn1_ctx_t asn1_ctx;
+  unsigned depth = p_get_proto_depth(pinfo, proto_spnego);
+
+  if (depth >= SPNEGO_MAX_NESTING) {
+    proto_tree_add_expert_remaining(tree, pinfo, &ei_spnego_too_deep, tvb, 0);
+    return tvb_captured_length(tvb);
+  }
   asn1_ctx_init(&asn1_ctx, ASN1_ENC_BER, true, pinfo);
 
   MechType_oid = NULL;
@@ -1262,7 +1277,9 @@ dissect_spnego_wrap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *d
    * ASN1 code added to spnego.asn to handle this.
    */
 
+  p_set_proto_depth(pinfo, proto_spnego, depth + 1);
   offset = dissect_spnego_InitialContextToken(false, tvb, offset, &asn1_ctx , subtree, -1);
+  p_set_proto_depth(pinfo, proto_spnego, depth);
 
   return offset;
 }
@@ -1276,6 +1293,12 @@ dissect_spnego(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree, void*
   int offset = 0;
   conversation_t *conversation;
   asn1_ctx_t asn1_ctx;
+  unsigned depth = p_get_proto_depth(pinfo, proto_spnego);
+
+  if (depth >= SPNEGO_MAX_NESTING) {
+    proto_tree_add_expert_remaining(parent_tree, pinfo, &ei_spnego_too_deep, tvb, 0);
+    return tvb_captured_length(tvb);
+  }
   asn1_ctx_init(&asn1_ctx, ASN1_ENC_BER, true, pinfo);
 
   /*
@@ -1331,7 +1354,9 @@ dissect_spnego(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree, void*
    * as well. Naughty, naughty.
    *
    */
+  p_set_proto_depth(pinfo, proto_spnego, depth + 1);
   dissect_spnego_NegotiationToken(false, tvb, offset, &asn1_ctx, subtree, -1);
+  p_set_proto_depth(pinfo, proto_spnego, depth);
   return tvb_captured_length(tvb);
 }
 
@@ -1409,6 +1434,7 @@ void proto_register_spnego(void) {
   static ei_register_info ei[] = {
     { &ei_spnego_decrypted_keytype, { "spnego.decrypted_keytype", PI_SECURITY, PI_CHAT, "Decrypted keytype", EXPFILL }},
     { &ei_spnego_unknown_header, { "spnego.unknown_header", PI_PROTOCOL, PI_WARN, "Unknown header", EXPFILL }},
+    { &ei_spnego_too_deep, { "spnego.too_deep", PI_PROTOCOL, PI_WARN, "SPNEGO nested too deeply", EXPFILL }},
   };
 
   expert_module_t* expert_spnego;
@@ -1462,6 +1488,9 @@ void proto_reg_handoff_spnego(void) {
   gssapi_init_oid("1.3.6.1.5.2.5", proto_spnego_krb5, ett_spnego_krb5,
                   spnego_krb5_handle, spnego_krb5_wrap_handle,
                   "KRB5 - IAKERB");
+  gssapi_init_oid("1.3.6.1.4.1.311.2.2.40", proto_spnego_krb5, ett_spnego_krb5,
+                  spnego_krb5_handle, spnego_krb5_wrap_handle,
+                  "MS SPNG - Negotiate Late Fallback");
 }
 
 /*

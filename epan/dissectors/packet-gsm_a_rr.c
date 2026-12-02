@@ -1481,12 +1481,12 @@ static void display_channel_list(uint8_t *list, tvbuff_t *tvb, proto_tree *tree,
  * pattern:    padding pattern (usually 0x2b or 0x00)
  */
 static void gsm_rr_padding_bits(proto_tree* tree, tvbuff_t* tvb,
-                                uint16_t bit_offset, uint8_t octet_len,
+                                unsigned bit_offset, unsigned octet_len,
                                 const uint8_t pattern)
 {
     unsigned i;
     bool non_padding_found = false;
-    uint8_t  octet_offset      = bit_offset >> 3;
+    unsigned octet_offset      = bit_offset >> 3;
 
     if ((octet_len << 3) > bit_offset)
     {
@@ -1653,6 +1653,11 @@ dissect_arfcn_list_core(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uin
     if ((format & 0xc0) == 0x00)
     {
         /* bit map 0 */
+        if (len == 0)
+        {
+            proto_tree_add_expert(tree, pinfo, &ei_gsm_a_rr_ie_underrun, tvb, curr_offset, len);
+            return len;
+        }
         item = proto_tree_add_bytes_format(tree, hf_gsm_a_rr_arfcn_list, tvb, curr_offset, len, NULL, "List of ARFCNs =");
         bit = 4;
         arfcn = 125;
@@ -1698,6 +1703,11 @@ dissect_arfcn_list_core(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uin
     else if ((format & 0xce) == 0x8e)
     {
         /* variable bit map */
+        if (len < 3)
+        {
+            proto_tree_add_expert(tree, pinfo, &ei_gsm_a_rr_ie_underrun, tvb, curr_offset, len);
+            return len;
+        }
         arfcn = ((format & 0x01) << 9) | (tvb_get_uint8(tvb, curr_offset+1) << 1) | ((tvb_get_uint8(tvb, curr_offset + 2) & 0x80) >> 7);
         item = proto_tree_add_bytes_format(tree, hf_gsm_a_rr_arfcn_list, tvb, curr_offset, len, NULL, "List of ARFCNs = %d",arfcn);
         curr_offset = curr_offset + 2;
@@ -1967,6 +1977,7 @@ de_rr_cell_select_indic(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_,
                 bit_offset += 3;
             }
             proto_tree_add_bits_item(subtree, hf_gsm_a_rr_tdd_uarfcn, tvb, bit_offset, 14, ENC_BIG_ENDIAN);
+            bit_offset += 14;
             if (gsm_rr_csn_flag(tvb, subtree, bit_offset++, hf_gsm_a_rr_tdd_cell_info_present))
             {
                 xdd_indic0 = gsm_rr_csn_flag(tvb, subtree, bit_offset++, hf_gsm_a_rr_tdd_indic0);
@@ -3592,7 +3603,7 @@ de_rr_ia_rest_oct_tmgi(tvbuff_t *tvb, proto_tree *tree, int bit_offset)
         mcc[1] = '0' + ((value16>>4)&0xf);
         mcc[2] = '0' + ((value16   )&0xf);
         mcc[3] = '\0';
-        proto_tree_add_string(tree, hf_gsm_a_rr_mobile_country_code, tvb, curr_bit_offset>>3, 12, mcc);
+        proto_tree_add_string(subtree, hf_gsm_a_rr_mobile_country_code, tvb, curr_bit_offset>>3, 2, mcc);
         curr_bit_offset += 12;
 
         value16 = tvb_get_bits16(tvb,curr_bit_offset,12,ENC_BIG_ENDIAN);
@@ -3600,7 +3611,7 @@ de_rr_ia_rest_oct_tmgi(tvbuff_t *tvb, proto_tree *tree, int bit_offset)
         mnc[1] = '0' + ((value16>>4)&0xf);
         mnc[2] = '0' + ((value16   )&0xf);
         mnc[3] = '\0';
-        proto_tree_add_string(tree, hf_gsm_a_rr_mobile_network_code, tvb, curr_bit_offset>>3, 12, mnc);
+        proto_tree_add_string(subtree, hf_gsm_a_rr_mobile_network_code, tvb, curr_bit_offset>>3, 2, mnc);
         curr_bit_offset += 12;
     }
     proto_item_set_len(item,((curr_bit_offset>>3) - (bit_offset>>3) + 1));
@@ -3998,8 +4009,8 @@ de_rr_ia_rest_oct(tvbuff_t *tvb, proto_tree *subtree, packet_info *pinfo _U_, ui
     int         bit_offset;
     int         length;
     uint64_t    ma_length;
-    uint8_t     tvb_len = tvb_reported_length(tvb);
-    uint16_t    bit_len = tvb_len << 3;
+    unsigned     tvb_len = tvb_reported_length(tvb);
+    unsigned    bit_len = tvb_len << 3;
 
     curr_offset = offset;
 
@@ -4027,13 +4038,13 @@ de_rr_ia_rest_oct(tvbuff_t *tvb, proto_tree *subtree, packet_info *pinfo _U_, ui
                 if (0 == gsm_rr_csn_flag(tvb, subtree, bit_offset++, hf_gsm_a_rr_downlink_uplink))
                 {
                     bit_offset += de_rr_ia_rest_oct_egprs_packet_uplink_assignment(tvb, subtree, bit_offset, bit_len);
-                    if (bit_offset == bit_len) /* This IE may be the last one */
+                    if ((unsigned)bit_offset == bit_len) /* This IE may be the last one */
                         return tvb_len - offset;
                 }
                 else
                 {
                     bit_offset += de_rr_ia_rest_oct_multiple_blocks_packet_downlink_assignment(tvb, subtree, bit_offset);
-                    if (bit_offset == bit_len) /* This IE may be the last one */
+                    if ((unsigned)bit_offset == bit_len) /* This IE may be the last one */
                         return tvb_len - offset;
                 }
             }
@@ -4095,20 +4106,20 @@ de_rr_ia_rest_oct(tvbuff_t *tvb, proto_tree *subtree, packet_info *pinfo _U_, ui
                 {
                       /* 00  < Packet Uplink Assignment > */
                     bit_offset += de_rr_ia_rest_oct_packet_uplink_assignment(tvb, subtree, bit_offset, bit_len);
-                    if (bit_offset == bit_len) /* This IE may be the last one */
+                    if ((unsigned)bit_offset == bit_len) /* This IE may be the last one */
                         return tvb_len - offset;
                 }
                 else  /*  01     < Packet Downlink Assignment >  */
                 {
                     bit_offset += de_rr_ia_rest_oct_packet_downlink_assignment(tvb, subtree, bit_offset, bit_len);
-                    if (bit_offset == bit_len) /* This IE may be the last one */
+                    if ((unsigned)bit_offset == bit_len) /* This IE may be the last one */
                         return tvb_len - offset;
                 }
             }
             else  /*  1       < Second Part Packet Assignment >   */
             {
                 bit_offset += de_rr_ia_rest_oct_second_part_packet_assignment(tvb, subtree, bit_offset, bit_len);
-                if (bit_offset == bit_len) /* This IE may be the last one */
+                if ((unsigned)bit_offset == bit_len) /* This IE may be the last one */
                     return tvb_len - offset;
             }
             if (gsm_rr_csn_HL_flag(tvb, subtree, 0, bit_offset++, hf_gsm_a_rr_additions_in_rel_10))
@@ -4140,7 +4151,7 @@ de_rr_iar_rest_oct(tvbuff_t *tvb, proto_tree *subtree, packet_info *pinfo _U_, u
     uint32_t curr_bit_offset;
     uint8_t i;
     uint8_t ra_count = 0;
-    uint8_t tvb_len = tvb_reported_length(tvb);
+    unsigned tvb_len = tvb_reported_length(tvb);
 
     curr_bit_offset = offset << 3;
 
@@ -4172,7 +4183,7 @@ static uint16_t
 de_rr_iax_rest_oct(tvbuff_t *tvb, proto_tree *subtree, packet_info *pinfo _U_, uint32_t offset, unsigned len _U_, char *add_string _U_, int string_len _U_)
 {
     uint32_t curr_bit_offset;
-    uint8_t tvb_len = tvb_reported_length(tvb);
+    unsigned tvb_len = tvb_reported_length(tvb);
 
     curr_bit_offset = offset<<3;
 
@@ -4493,7 +4504,7 @@ static const value_string gsm_a_rr_amr_hysteresis_vals[] = {
 };
 
 uint16_t
-de_rr_multirate_conf(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_, uint32_t offset, unsigned len, char *add_string _U_, int string_len _U_)
+de_rr_multirate_conf(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t offset, unsigned len, char *add_string _U_, int string_len _U_)
 {
     uint32_t curr_offset;
     uint8_t oct;
@@ -4523,7 +4534,7 @@ de_rr_multirate_conf(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_, ui
         proto_tree_add_item(tree, hf_gsm_a_rr_set_of_amr_codec_modes_v1_b1, tvb, curr_offset, 1, ENC_BIG_ENDIAN);
         curr_offset++;
 
-        remaining_length = len-2;
+        remaining_length = (len > 2) ? (int)(len - 2) : 0;
         break;
     case 2:
         /* Adaptive Multirate speech version 2 */
@@ -4534,7 +4545,7 @@ de_rr_multirate_conf(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_, ui
         proto_tree_add_item(tree, hf_gsm_a_rr_set_of_amr_codec_modes_v2_b1, tvb, curr_offset, 1, ENC_BIG_ENDIAN);
         curr_offset++;
 
-        remaining_length = len-2;
+        remaining_length = (len > 2) ? (int)(len - 2) : 0;
         break;
     default:
         expert_add_info(pinfo, ver_item, &ei_gsm_a_rr_unknown_version);
@@ -4542,6 +4553,9 @@ de_rr_multirate_conf(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_, ui
         remaining_length = 0;
         break;
     }
+
+    if (len < 2)
+        proto_tree_add_expert(tree, pinfo, &ei_gsm_a_rr_ie_underrun, tvb, offset, len);
 
     if (remaining_length)
     {
@@ -4664,8 +4678,8 @@ de_rr_p1_rest_oct(tvbuff_t *tvb, proto_tree *subtree, packet_info *pinfo _U_, ui
     proto_item *item2;
     uint32_t    curr_offset, value;
     int         bit_offset, bit_offset_sav;
-    uint8_t     tvb_len = tvb_reported_length(tvb);
-    uint16_t    bit_len = tvb_len << 3;
+    unsigned     tvb_len = tvb_reported_length(tvb);
+    unsigned    bit_len = tvb_len << 3;
 
     curr_offset = offset;
     bit_offset = curr_offset << 3;
@@ -4731,8 +4745,8 @@ de_rr_p2_rest_oct(tvbuff_t *tvb, proto_tree *subtree, packet_info *pinfo _U_, ui
     proto_item *item2;
     uint32_t    curr_offset;
     int         bit_offset;
-    uint8_t     tvb_len = tvb_reported_length(tvb);
-    uint16_t    bit_len = tvb_len << 3;
+    unsigned     tvb_len = tvb_reported_length(tvb);
+    unsigned    bit_len = tvb_len << 3;
 
     curr_offset = offset;
     bit_offset = curr_offset << 3;
@@ -4792,8 +4806,8 @@ de_rr_p3_rest_oct(tvbuff_t *tvb, proto_tree *subtree, packet_info *pinfo _U_, ui
     proto_item *item2;
     uint32_t    curr_offset;
     int         bit_offset;
-    uint8_t     tvb_len = tvb_reported_length(tvb);
-    uint16_t    bit_len = tvb_len << 3;
+    unsigned     tvb_len = tvb_reported_length(tvb);
+    unsigned    bit_len = tvb_len << 3;
 
     curr_offset = offset;
     bit_offset = curr_offset << 3;
@@ -5279,7 +5293,7 @@ de_rr_si1_rest_oct(tvbuff_t *tvb, proto_tree *subtree, packet_info *pinfo _U_, u
 {
     uint32_t curr_offset;
     int     bit_offset;
-    uint8_t tvb_len = tvb_reported_length(tvb);
+    unsigned tvb_len = tvb_reported_length(tvb);
 
     curr_offset = offset;
     bit_offset = curr_offset << 3;
@@ -5393,8 +5407,8 @@ de_rr_si2ter_rest_oct(tvbuff_t *tvb, proto_tree *subtree, packet_info *pinfo _U_
     proto_item *item2;
     uint32_t    curr_offset;
     int         bit_offset, bit_offset_sav;
-    uint8_t     tvb_len = tvb_reported_length(tvb);
-    uint16_t    bit_len = tvb_len << 3;
+    unsigned     tvb_len = tvb_reported_length(tvb);
+    unsigned    bit_len = tvb_len << 3;
 
     curr_offset = offset;
     bit_offset = curr_offset<<3;
@@ -7123,15 +7137,15 @@ de_rr_3g_supplementary_param_desc_mi(tvbuff_t *tvb, proto_tree *tree, int bit_of
 }
 
 static uint16_t
-de_rr_si2quater_rest_oct(tvbuff_t *tvb, proto_tree *subtree, packet_info *pinfo _U_, uint32_t offset, unsigned len _U_, char *add_string _U_, int string_len _U_)
+de_rr_si2quater_rest_oct(tvbuff_t *tvb, proto_tree *subtree, packet_info *pinfo, uint32_t offset, unsigned len _U_, char *add_string _U_, int string_len _U_)
 {
     proto_tree  *subtree2, *subtree3;
     proto_item  *item2, *item3;
     uint32_t     curr_offset;
     int          bit_offset, bit_offset_sav, idx;
     uint8_t      value;
-    uint8_t      tvb_len = tvb_reported_length(tvb);
-    uint16_t     bit_len = tvb_len << 3;
+    unsigned      tvb_len = tvb_reported_length(tvb);
+    unsigned     bit_len = tvb_len << 3;
 
     curr_offset = offset;
     bit_offset  = curr_offset << 3;
@@ -7218,6 +7232,11 @@ de_rr_si2quater_rest_oct(tvbuff_t *tvb, proto_tree *subtree, packet_info *pinfo 
                 idx -= 1;
             }
             proto_item_set_len(item3, (bit_offset>>3) - (bit_offset_sav>>3)+1);
+        }
+        if (idx < 0) {
+            /* The CCN support description is longer than the extension */
+            expert_add_info(pinfo, subtree2, &ei_gsm_a_rr_ie_overrun);
+            idx = 0;
         }
         bit_offset += idx;
     }
@@ -7609,7 +7628,7 @@ de_rr_si3_rest_oct(tvbuff_t *tvb, proto_tree *subtree, packet_info *pinfo _U_, u
     uint32_t curr_offset;
     int      bit_offset;
     bool gprs_indicator;
-    uint8_t  tvb_len = tvb_reported_length(tvb);
+    unsigned  tvb_len = tvb_reported_length(tvb);
 
     curr_offset = offset;
     bit_offset = curr_offset << 3;
@@ -7687,8 +7706,8 @@ de_rr_si4_rest_oct(tvbuff_t *tvb, proto_tree *subtree, packet_info *pinfo _U_, u
     proto_item *item2, *item3;
     uint32_t    curr_offset;
     int         bit_offset, bit_offset_sav;
-    uint8_t     tvb_len = tvb_reported_length(tvb);
-    uint16_t    bit_len = tvb_len << 3;
+    unsigned     tvb_len = tvb_reported_length(tvb);
+    unsigned    bit_len = tvb_len << 3;
 
     curr_offset = offset;
     bit_offset = curr_offset << 3;
@@ -7826,7 +7845,7 @@ de_rr_si6_rest_oct(tvbuff_t *tvb, proto_tree *subtree, packet_info *pinfo _U_, u
     uint32_t    curr_offset;
     int         bit_offset, bit_offset_sav;
     uint8_t     value;
-    uint8_t     tvb_len = tvb_reported_length(tvb);
+    unsigned     tvb_len = tvb_reported_length(tvb);
 
     curr_offset = offset;
     bit_offset = curr_offset << 3;
@@ -8343,8 +8362,8 @@ de_rr_si13_rest_oct(tvbuff_t *tvb, proto_tree *subtree, packet_info *pinfo _U_, 
     proto_tree *subtree2;
     proto_item *item2;
     unsigned    bit_offset, bit_offset_sav;
-    uint8_t     tvb_len = tvb_reported_length(tvb);
-    uint16_t    bit_len = tvb_len << 3;
+    unsigned     tvb_len = tvb_reported_length(tvb);
+    unsigned    bit_len = tvb_len << 3;
     bit_offset          = offset << 3;
 
     if (gsm_rr_csn_HL_flag(tvb, subtree, 0, bit_offset++, hf_gsm_a_rr_si13_contents))
@@ -8479,7 +8498,7 @@ de_rr_si21_rest_oct(tvbuff_t *tvb, proto_tree *subtree, packet_info *pinfo _U_, 
     proto_item *item2;
     uint32_t curr_offset;
     int      bit_offset, bit_offset_sav;
-    uint8_t  tvb_len = tvb_reported_length(tvb);
+    unsigned  tvb_len = tvb_reported_length(tvb);
 
     curr_offset = offset;
     bit_offset = curr_offset << 3;
@@ -8620,7 +8639,7 @@ de_rr_tlli(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_, uint32_t off
 
     proto_tree_add_item_ret_uint(tree, hf_gsm_a_rr_tlli, tvb, curr_offset, 4, ENC_BIG_ENDIAN, &tlli);
 
-    if(gsm_a_rr_nri_length > 0) {
+    if(gsm_a_rr_nri_length > 0 && gsm_a_rr_nri_length <= 10) {
         /* NRI is in second byte of TLLI */
         proto_tree_add_bits_item(tree, hf_gsm_a_rr_nri, tvb, (curr_offset+1)*8, gsm_a_rr_nri_length, ENC_BIG_ENDIAN);
     }
@@ -11035,8 +11054,8 @@ sacch_rr_meas_info(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_, uint
     uint32_t    curr_offset;
     int         bit_offset, bit_offset_sav, bit_offset_sav2;
     uint8_t     value, idx;
-    uint8_t     tvb_len = tvb_reported_length(tvb);
-    uint16_t    bit_len = tvb_len << 3;
+    unsigned     tvb_len = tvb_reported_length(tvb);
+    unsigned    bit_len = tvb_len << 3;
 
     curr_offset = offset;
     bit_offset = curr_offset << 3;
@@ -11385,8 +11404,8 @@ sacch_rr_enh_meas_report(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_
     proto_item *item;
     uint32_t    curr_offset;
     unsigned    bit_offset, bit_offset_sav;
-    uint8_t     tvb_len = tvb_reported_length(tvb);
-    uint16_t    bit_len = tvb_len << 3;
+    unsigned     tvb_len = tvb_reported_length(tvb);
+    unsigned    bit_len = tvb_len << 3;
     uint8_t     idx;
 
     curr_offset = offset;
@@ -11453,7 +11472,7 @@ sacch_rr_enh_meas_report(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_
     {
        if (gsm_rr_csn_HL_flag(tvb, tree, 0, bit_offset++, hf_gsm_a_rr_additions_in_rel_8))
        {
-           int8_t bitmap_length;
+           int bitmap_length;
            bit_offset_sav = bit_offset;
            subtree = proto_tree_add_subtree(tree, tvb, bit_offset>>3, -1, ett_gsm_rr_rest_octets_elem[DE_RR_REST_OCTETS_REPORTING_QUANTITY], &item,
                                         gsm_rr_rest_octets_elem_strings[DE_RR_REST_OCTETS_REPORTING_QUANTITY]);
@@ -11674,19 +11693,22 @@ dtap_rr_ec_paging_imsi(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint
 {
     uint64_t imsi_digits;
     uint8_t i;
-    wmem_strbuf_t *imsi_str;
+    wmem_strbuf_t *imsi_strbuf;
+    const char *imsi_str;
     uint32_t sav_bit_offset;
 
     proto_tree_add_bits_ret_val(tree, hf_gsm_a_rr_ec_imsi_digits, tvb, curr_bit_offset, 4, &imsi_digits, ENC_BIG_ENDIAN);
     curr_bit_offset += 4;
     sav_bit_offset = curr_bit_offset;
-    imsi_str = wmem_strbuf_new_sized(pinfo->pool, (size_t)imsi_digits+2);
+    imsi_strbuf = wmem_strbuf_new_sized(pinfo->pool, (size_t)imsi_digits+2);
     for (i = 0; i <= (uint8_t)imsi_digits; i++) {
-        wmem_strbuf_append_c(imsi_str, digits[tvb_get_bits8(tvb, curr_bit_offset, 4)]);
+        wmem_strbuf_append_c(imsi_strbuf, digits[tvb_get_bits8(tvb, curr_bit_offset, 4)]);
         curr_bit_offset += 4;
     }
-    proto_tree_add_string(tree, hf_gsm_a_rr_ec_imsi, tvb, sav_bit_offset,
-                          (curr_bit_offset-sav_bit_offset+7)>>3, wmem_strbuf_finalize(imsi_str));
+    imsi_str = wmem_strbuf_finalize(imsi_strbuf);
+    proto_tree_add_string(tree, hf_gsm_a_rr_ec_imsi, tvb, sav_bit_offset >> 3,
+                          ((curr_bit_offset + 7) >> 3) - (sav_bit_offset >> 3), imsi_str);
+    add_assoc_imsi_item(tvb, pinfo, tree, imsi_str);
     return curr_bit_offset;
 }
 
@@ -12065,18 +12087,16 @@ void get_rr_msg_params(uint8_t oct, const char **msg_str, int *ett_tree, int *hf
  * The name CCCH might not be correct!
  */
 static int
-dissect_ccch(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
+dissect_dtap_with_l2_pseudo_len(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_, const char *name)
 {
 
-    static gsm_a_tap_rec_t  tap_rec[4];
-    static gsm_a_tap_rec_t *tap_p;
-    static unsigned         tap_current = 0;
+    gsm_a_tap_rec_t        *tap_p;
 
     void                  (*msg_fcn_p)(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t offset, unsigned len);
     uint8_t                 oct;
     uint8_t                 pd;
     uint32_t                offset;
-    uint32_t                len;
+    uint32_t                len = tvb_reported_length(tvb);
     uint32_t                oct_1;
     proto_item             *ccch_item   = NULL;
     proto_tree             *ccch_tree   = NULL;
@@ -12085,32 +12105,11 @@ dissect_ccch(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
     const char             *msg_str;
     int                     ett_tree;
     int                     hf_idx;
-    uint8_t                *gsmtap_channel_type = (uint8_t *)data;
 
-    len = tvb_reported_length(tvb);
-
-    if ((NULL != gsmtap_channel_type) && ((*gsmtap_channel_type & ~GSMTAP_CHANNEL_ACCH) == GSMTAP_CHANNEL_RACH)) {
-        return dissect_rach(tvb, pinfo, tree, NULL);
-    }
-
-    if (len < 3){
-        /*
-         * too short to be CCCH
-         */
-        call_data_dissector(tvb, pinfo, tree);
-        return tvb_captured_length(tvb);
-    }
-
-    col_append_str(pinfo->cinfo, COL_INFO, "(CCCH) ");
     /*
      * set tap record pointer
      */
-    tap_current++;
-    if (tap_current >= 4)
-    {
-        tap_current = 0;
-    }
-    tap_p = &tap_rec[tap_current];
+    tap_p = wmem_new0(pinfo->pool, gsm_a_tap_rec_t);
 
     offset = 0;
 
@@ -12158,13 +12157,14 @@ dissect_ccch(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
      */
     if (msg_str == NULL){
         ccch_item = proto_tree_add_protocol_format(tree, proto_a_ccch, tvb, 0, len,
-                                                   "GSM CCCH - Message Type (0x%02x)",
-                                                   oct);
+            "GSM %s - Message Type (0x%02x)",
+            name,
+            oct);
 
         ccch_tree = proto_item_add_subtree(ccch_item, ett_ccch_msg);
     }else{
         ccch_item = proto_tree_add_protocol_format(tree, proto_a_ccch, tvb, 0, -1,
-                                                   "GSM CCCH - %s", msg_str);
+                                                   "GSM %s - %s", name, msg_str);
 
         ccch_tree = proto_item_add_subtree(ccch_item, ett_tree);
 
@@ -12223,6 +12223,51 @@ static void (* const dtap_msg_rr_ec_ccch_fcn[])(tvbuff_t *tvb, proto_tree *tree,
   dtap_rr_ec_dl_ass,                          /* EC-Downlink Assignment */
   dtap_rr_ec_paging_req,                      /* EC-Paging Request */
 };
+
+static int
+dissect_ccch(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree, void* data)
+{
+
+    uint8_t* gsmtap_channel_type = (uint8_t*)data;
+    uint32_t                len = tvb_reported_length(tvb);
+
+    if ((NULL != gsmtap_channel_type) && ((*gsmtap_channel_type & ~GSMTAP_CHANNEL_ACCH) == GSMTAP_CHANNEL_RACH)) {
+        return dissect_rach(tvb, pinfo, tree, NULL);
+    }
+
+    if (len < 3) {
+        /*
+         * too short to be CCCH
+         */
+        call_data_dissector(tvb, pinfo, tree);
+        return tvb_captured_length(tvb);
+    }
+
+    col_append_str(pinfo->cinfo, COL_INFO, "(CCCH) ");
+
+    return dissect_dtap_with_l2_pseudo_len(tvb, pinfo, tree, data, "CCCH");
+
+}
+
+static int
+dissect_sacch_ui(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree, void* data)
+{
+    uint32_t                len = tvb_reported_length(tvb);
+
+    if (len < 3) {
+        /*
+         * too short to be SACCH
+         */
+        call_data_dissector(tvb, pinfo, tree);
+        return tvb_captured_length(tvb);
+    }
+
+    col_append_str(pinfo->cinfo, COL_INFO, "(SACCH) ");
+
+    return dissect_dtap_with_l2_pseudo_len(tvb, pinfo, tree, data, "SACCH");
+
+}
+
 
 static void
 get_rr_ec_ccch_msg_params(uint8_t oct, const char **msg_str, int *ett_tree, int *hf_idx, msg_fcn *msg_fcn_p)
@@ -12352,9 +12397,7 @@ const value_string short_protocol_discriminator_vals[] = {
 static int
 dissect_sacch(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
 {
-    static gsm_a_tap_rec_t  tap_rec[4];
-    static gsm_a_tap_rec_t *tap_p;
-    static unsigned         tap_current        = 0;
+    gsm_a_tap_rec_t        *tap_p;
 
     void                  (*msg_fcn_p)(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t offset, unsigned len);
     uint8_t                 oct, short_pd, mess_type;
@@ -12373,12 +12416,7 @@ dissect_sacch(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U
     /*
      * set tap record pointer
      */
-    tap_current++;
-    if (tap_current >= 4)
-    {
-        tap_current = 0;
-    }
-    tap_p = &tap_rec[tap_current];
+    tap_p = wmem_new0(pinfo->pool, gsm_a_tap_rec_t);
 
     offset = 0;
 
@@ -12707,7 +12745,7 @@ proto_register_gsm_a_rr(void)
             },
             { &hf_gsm_a_rr_nri,
               { "NRI","gsm_a.rr.nri",
-                FT_UINT8,BASE_DEC,  NULL, 0x0,
+                FT_UINT16,BASE_DEC,  NULL, 0x0,
                 NULL, HFILL }
             },
             { &hf_gsm_a_rr_target_mode,
@@ -15044,6 +15082,7 @@ proto_register_gsm_a_rr(void)
 
     /* subdissector code */
     register_dissector("gsm_a_sacch", dissect_sacch, proto_a_sacch);
+    register_dissector("gsm_a_sacch_ui", dissect_sacch_ui, proto_a_sacch);
     /* Register the protocol name and description */
 
     proto_a_ec_ccch =

@@ -193,18 +193,6 @@ static const value_string mtype_names[] = {
     { 0,  NULL }
 };
 
-static proto_tree *top_tree;
-
-static void set_message_label(asn1_ctx_t *actx, int type)
-{
-  const char *label = val_to_str_const(type, mtype_names, "Unknown");
-  col_append_sep_str(actx->pinfo->cinfo, COL_INFO, NULL, label);
-  proto_item_append_text(top_tree, " (%s)", label);
-}
-
-
-
-
 /* Temporary private info to remember while dissecting frame */
 struct e2ap_private_data {
   uint32_t procedure_code;
@@ -217,6 +205,7 @@ struct e2ap_private_data {
   uint8_t gnb_id_bytes[MAX_GNB_ID_BYTES];
   dissector_handle_t component_configuration_dissector;
   struct e2ap_tap_t *stats_tap;
+  proto_tree *top_tree;
 };
 
 /* Lookup temporary private info */
@@ -229,6 +218,14 @@ e2ap_get_private_data(packet_info *pinfo)
     p_add_proto_data(pinfo->pool, pinfo, proto_e2ap, 0, e2ap_data);
   }
   return e2ap_data;
+}
+
+static void set_message_label(asn1_ctx_t *actx, int type)
+{
+  struct e2ap_private_data *priv_data = e2ap_get_private_data(actx->pinfo);
+  const char *label = val_to_str_const(type, mtype_names, "Unknown");
+  col_append_sep_str(actx->pinfo->cinfo, COL_INFO, NULL, label);
+  proto_item_append_text(priv_data->top_tree, " (%s)", label);
 }
 
 /****************************************************************************************************************/
@@ -374,8 +371,8 @@ void e2ap_store_ran_function_mapping(packet_info *pinfo, proto_tree *tree, tvbuf
 
             /* Don't know OID yet, so for now, just choose first/only one */
             /* TODO: is latest one likely to be more compatible? First fields (at least) come from E2SM.. */
-            if (g_ran_functions_available_dissectors[table->entries[n].ran_function].num_available_dissectors) {
-                ran_function_dissector = g_ran_functions_available_dissectors[table->entries[n].ran_function].ran_function_dissectors[0];
+            if (g_ran_functions_available_dissectors[n].num_available_dissectors) {
+                ran_function_dissector = g_ran_functions_available_dissectors[n].ran_function_dissectors[0];
             }
             break;
         }
@@ -407,7 +404,7 @@ void e2ap_store_ran_function_mapping(packet_info *pinfo, proto_tree *tree, tvbuf
 
         bool found = false;
         for (unsigned n=0; n<s_gnb_ran_functions_table.num_gnbs; n++) {
-            if ((s_gnb_ran_functions_table.gnb[n].id_len = id_len) &&
+            if ((s_gnb_ran_functions_table.gnb[n].id_len == id_len) &&
                 (memcmp(s_gnb_ran_functions_table.gnb[n].id_value, id_value, id_len) == 0)) {
                 /* Already have an entry for this gnb. */
                 found = true;
@@ -445,7 +442,8 @@ static const ran_function_dissector_t* lookup_ranfunction_dissector(packet_info 
 
     /* Find the entry in this table corresponding to ran_function_id */
     for (unsigned n=0; n < table->num_entries; n++) {
-        if (ran_function_id == table->entries[n].ran_function_id) {
+        if (ran_function_id == table->entries[n].ran_function_id &&
+            table->entries[n].setup_frame <= pinfo->num) {
             if (tree) {
                 /* Point back at the setup frame where this ranfunction was mapped */
                 proto_item *ti = proto_tree_add_uint(tree, hf_e2ap_ran_function_setup_frame,
@@ -506,7 +504,8 @@ static char* lookup_ranfunction_oid(packet_info *pinfo)
 
     /* Find the entry in this table corresponding to ran_function_id */
     for (unsigned n=0; n < table->num_entries; n++) {
-        if (ran_function_id == table->entries[n].ran_function_id) {
+        if (ran_function_id == table->entries[n].ran_function_id &&
+            table->entries[n].setup_frame <= pinfo->num) {
             return (char*)(table->entries[n].oid);
         }
     }
@@ -545,7 +544,8 @@ static void update_dissector_using_oid(packet_info *pinfo, ran_function_t ran_fu
 
     /* Find the entry in this table corresponding to ran_function_id */
     for (unsigned n=0; n < table->num_entries; n++) {
-        if (ran_function_id == table->entries[n].ran_function_id) {
+        if (ran_function_id == table->entries[n].ran_function_id &&
+            table->entries[n].setup_frame <= pinfo->num) {
             mapping = &(table->entries[n]);
         }
     }
@@ -596,9 +596,12 @@ void e2ap_update_ran_function_mapping(packet_info *pinfo, proto_tree *tree, tvbu
     }
     ran_function_t ran_function = MAX_RANFUNCTIONS;
     for (unsigned n=0; n < table->num_entries; n++) {
-        if (e2ap_data->ran_function_id == table->entries[n].ran_function_id) {
+        if (e2ap_data->ran_function_id == table->entries[n].ran_function_id &&
+            table->entries[n].setup_frame <= pinfo->num) {
             ran_function = table->entries[n].ran_function;
-            (void) g_strlcpy(table->entries[n].oid, oid, MAX_OID_LEN);
+            if (!PINFO_FD_VISITED(pinfo)) {
+                (void) g_strlcpy(table->entries[n].oid, oid, MAX_OID_LEN);
+            }
         }
     }
 
@@ -609,7 +612,7 @@ void e2ap_update_ran_function_mapping(packet_info *pinfo, proto_tree *tree, tvbu
 
     /* Can now pick most appropriate dissector for this RAN Function name, based upon this OID and the available dissectors */
     if (ran_function < MAX_RANFUNCTIONS) {
-        if (pinfo->fd->visited) {
+        if (!PINFO_FD_VISITED(pinfo)) {
             update_dissector_using_oid(pinfo, ran_function);
         }
     }
@@ -643,7 +646,7 @@ static void update_conversation_from_gnb_id(asn1_ctx_t *actx)
         uint8_t *id_value = &e2ap_data->gnb_id_bytes[0];
 
         for (unsigned n=0; n<s_gnb_ran_functions_table.num_gnbs; n++) {
-            if ((s_gnb_ran_functions_table.gnb[n].id_len = id_len) &&
+            if ((s_gnb_ran_functions_table.gnb[n].id_len == id_len) &&
                 (memcmp(s_gnb_ran_functions_table.gnb[n].id_value, id_value, id_len) == 0)) {
 
                 /* Have an entry for this gnb.  Set direct pointer to existing data (used by original conversation). */
@@ -670,11 +673,11 @@ static int dissect_E2SM_NI_JSON_PDU(tvbuff_t *tvb, packet_info *pinfo, proto_tre
 /* Dissector tables */
 static dissector_table_t e2ap_ies_dissector_table;
 
-static dissector_table_t e2ap_extension_dissector_table;
+//static dissector_table_t e2ap_extension_dissector_table;
 static dissector_table_t e2ap_proc_imsg_dissector_table;
 static dissector_table_t e2ap_proc_sout_dissector_table;
 static dissector_table_t e2ap_proc_uout_dissector_table;
-static dissector_table_t e2ap_n2_ie_type_dissector_table;
+//static dissector_table_t e2ap_n2_ie_type_dissector_table;
 
 static int dissect_ProtocolIEFieldValue(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *);
 
@@ -741,7 +744,9 @@ static int dissect_UnsuccessfulOutcomeValue(tvbuff_t *tvb, packet_info *pinfo, p
 static void set_stats_message_type(packet_info *pinfo, int type)
 {
     struct e2ap_private_data* priv_data = e2ap_get_private_data(pinfo);
-    priv_data->stats_tap->e2ap_mtype = type;
+    if (priv_data->stats_tap) {
+        priv_data->stats_tap->e2ap_mtype = type;
+    }
 }
 
 static void
@@ -785,12 +790,12 @@ dissect_e2ap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_
   struct e2ap_private_data *priv_data = e2ap_get_private_data(pinfo);
   priv_data->stats_tap = tap_info;
 
-  /* Store top-level tree */
-  top_tree = e2ap_tree;
-
   /* create the e2ap protocol tree */
   e2ap_item = proto_tree_add_item(tree, proto_e2ap, tvb, 0, -1, ENC_NA);
   e2ap_tree = proto_item_add_subtree(e2ap_item, ett_e2ap);
+
+  /* Store top-level tree */
+  priv_data->top_tree = e2ap_tree;
 
   dissect_E2AP_PDU_PDU(tvb, pinfo, e2ap_tree, NULL);
 
@@ -1113,11 +1118,11 @@ void proto_register_e2ap(void) {
 
   //  e2ap_ies_p1_dissector_table = register_dissector_table("e2ap.ies.pair.first", "E2AP-PROTOCOL-IES-PAIR FirstValue", proto_e2ap, FT_UINT32, BASE_DEC);
   //  e2ap_ies_p2_dissector_table = register_dissector_table("e2ap.ies.pair.second", "E2AP-PROTOCOL-IES-PAIR SecondValue", proto_e2ap, FT_UINT32, BASE_DEC);
-  e2ap_extension_dissector_table = register_dissector_table("e2ap.extension", "E2AP-PROTOCOL-EXTENSION", proto_e2ap, FT_UINT32, BASE_DEC);
+  /* e2ap_extension_dissector_table = */ register_dissector_table("e2ap.extension", "E2AP-PROTOCOL-EXTENSION", proto_e2ap, FT_UINT32, BASE_DEC);
   e2ap_proc_imsg_dissector_table = register_dissector_table("e2ap.proc.imsg", "E2AP-ELEMENTARY-PROCEDURE InitiatingMessage", proto_e2ap, FT_UINT32, BASE_DEC);
   e2ap_proc_sout_dissector_table = register_dissector_table("e2ap.proc.sout", "E2AP-ELEMENTARY-PROCEDURE SuccessfulOutcome", proto_e2ap, FT_UINT32, BASE_DEC);
   e2ap_proc_uout_dissector_table = register_dissector_table("e2ap.proc.uout", "E2AP-ELEMENTARY-PROCEDURE UnsuccessfulOutcome", proto_e2ap, FT_UINT32, BASE_DEC);
-  e2ap_n2_ie_type_dissector_table = register_dissector_table("e2ap.n2_ie_type", "E2AP N2 IE Type", proto_e2ap, FT_STRING, STRING_CASE_SENSITIVE);
+  /* e2ap_n2_ie_type_dissector_table = */ register_dissector_table("e2ap.n2_ie_type", "E2AP N2 IE Type", proto_e2ap, FT_STRING, STRING_CASE_SENSITIVE);
 
   /* Preference settings */
   e2ap_module = prefs_register_protocol(proto_e2ap, NULL);

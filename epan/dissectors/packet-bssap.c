@@ -351,8 +351,8 @@ static dissector_table_t bssap_dissector_table;
 static dissector_table_t bsap_dissector_table;
 static dissector_table_t bssap_le_dissector_table;
 
-static dissector_handle_t gsm_bssmap_le_dissector_handle;
-static dissector_handle_t gsm_a_bssmap_dissector_handle;
+//static dissector_handle_t gsm_bssmap_le_dissector_handle;
+//static dissector_handle_t gsm_a_bssmap_dissector_handle;
 
 
 typedef struct {
@@ -663,7 +663,7 @@ check_ie(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int *offset, uint8
                             val_to_str_ext(pinfo->pool, ie_type, &bssap_plus_ie_id_values_ext, "Unknown %u"));
         (*offset)++;
         ie_len = tvb_get_uint8(tvb, *offset);
-        *offset = *offset + ie_len;
+        *offset = *offset + 1 + ie_len;
         return false;
     }
 
@@ -693,6 +693,7 @@ dissect_bssap_cell_global_id(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo
     proto_item *cgi_item;
     proto_tree *cgi_tree;
     uint8_t     ie_len;
+    unsigned    value_offset;
 
     ie_len  = tvb_get_uint8(tvb, offset+1);
     item    = proto_tree_add_item(tree, hf_bssap_cell_global_id_ie, tvb, offset, ie_len+2, ENC_NA);
@@ -702,6 +703,7 @@ dissect_bssap_cell_global_id(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo
     offset++;
     proto_tree_add_item(ie_tree, hf_bssap_plus_ie_len, tvb, offset, 1, ENC_BIG_ENDIAN);
     offset++;
+    value_offset = offset;
     /*
      * The rest of the information element is coded as the value part
      * of the cell global id IE defined in 3GPP TS 48.018 (not including
@@ -720,9 +722,8 @@ dissect_bssap_cell_global_id(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo
      */
     offset = offset + 6;
     de_cell_id(tvb, cgi_tree, pinfo, offset, ie_len, NULL, 0);
-    offset = offset + 2;
 
-    return offset;
+    return value_offset + ie_len;
 
 }
 /* 18.4.2 Channel needed */
@@ -791,12 +792,14 @@ dissect_bssap_dlink_tunnel_payload_control_and_info(tvbuff_t *tvb, packet_info *
      */
     proto_tree_add_item(ie_tree, hf_bssap_tunnel_prio, tvb, offset, 1, ENC_BIG_ENDIAN);
     /* Tunnel payload */
-    next_tvb = tvb_new_subset_length(tvb, offset, ie_len-4);
+    if (ie_len >= 1) {
+        next_tvb = tvb_new_subset_length(tvb, offset + 1, ie_len - 1);
 
-    if ((prot_disc == 2)&&(rrlp_handle))
-        call_dissector(rrlp_handle, next_tvb, pinfo, ie_tree);
-    else
-        call_data_dissector(next_tvb, pinfo, ie_tree);
+        if ((prot_disc == 2)&&(rrlp_handle))
+            call_dissector(rrlp_handle, next_tvb, pinfo, ie_tree);
+        else
+            call_data_dissector(next_tvb, pinfo, ie_tree);
+    }
 
 
     return offset + ie_len;
@@ -839,7 +842,7 @@ dissect_bssap_emlpp_priority(tvbuff_t *tvb, proto_tree *tree, unsigned offset)
         as the call priority field (bit 3 to 1 of octet 5) in the Descriptive group
         or broadcast call reference information element as defined in 3GPP TS 24.008.
      */
-    proto_tree_add_item(ie_tree, hf_bssap_call_priority, tvb, offset, ie_len, ENC_BIG_ENDIAN);
+    proto_tree_add_item(ie_tree, hf_bssap_call_priority, tvb, offset, 1, ENC_BIG_ENDIAN);
 
     return offset + ie_len;
 
@@ -895,7 +898,7 @@ dissect_bssap_gprs_location_update_type(tvbuff_t *tvb, proto_tree *tree, unsigne
     offset++;
 
     /* GPRS location update type value (octet 3) */
-    proto_tree_add_item(ie_tree, hf_bssap_gprs_loc_upd_type, tvb, offset, ie_len, ENC_BIG_ENDIAN);
+    proto_tree_add_item(ie_tree, hf_bssap_gprs_loc_upd_type, tvb, offset, 1, ENC_BIG_ENDIAN);
 
     return offset + ie_len;
 }
@@ -939,7 +942,7 @@ dissect_bssap_Gs_cause(tvbuff_t *tvb, proto_tree *tree, unsigned offset)
     proto_tree_add_item(ie_tree, hf_bssap_plus_ie_len, tvb, offset, 1, ENC_BIG_ENDIAN);
     offset++;
     /* Gs Cause value (octet 3) */
-    proto_tree_add_item(ie_tree, hf_bssap_Gs_cause,    tvb, offset, ie_len, ENC_BIG_ENDIAN);
+    proto_tree_add_item(ie_tree, hf_bssap_Gs_cause,    tvb, offset, 1, ENC_BIG_ENDIAN);
 
 
     return offset + ie_len;
@@ -1056,7 +1059,7 @@ dissect_bssap_imsi_det_from_gprs_serv_type(tvbuff_t *tvb, proto_tree *tree, unsi
     proto_tree_add_item(ie_tree, hf_bssap_plus_ie_len, tvb, offset, 1, ENC_BIG_ENDIAN);
     offset++;
     /* IMSI detach from GPRS service type value (octet 3)*/
-    proto_tree_add_item(ie_tree, hf_bssap_imsi_det_from_gprs_serv_type, tvb, offset, ie_len, ENC_BIG_ENDIAN);
+    proto_tree_add_item(ie_tree, hf_bssap_imsi_det_from_gprs_serv_type, tvb, offset, 1, ENC_BIG_ENDIAN);
 
 
     return offset + ie_len;
@@ -1114,7 +1117,7 @@ dissect_bssap_info_req(tvbuff_t *tvb, proto_tree *tree, unsigned offset)
     proto_tree_add_item(ie_tree, hf_bssap_plus_ie_len, tvb, offset, 1, ENC_BIG_ENDIAN);
     offset++;
     /*Information requested value (octet 3) */
-    proto_tree_add_item(ie_tree, hf_bssap_info_req,    tvb, offset, ie_len, ENC_BIG_ENDIAN);
+    proto_tree_add_item(ie_tree, hf_bssap_info_req,    tvb, offset, 1, ENC_BIG_ENDIAN);
 
 
     return offset + ie_len;
@@ -1173,7 +1176,7 @@ dissect_bssap_location_information_age(tvbuff_t *tvb, proto_tree *tree, unsigned
      * -- value '32767' indicates that the location information is at least
      * -- 32767 minutes old
      */
-    proto_tree_add_item(ie_tree, hf_bssap_loc_inf_age, tvb, offset, ie_len, ENC_BIG_ENDIAN);
+    proto_tree_add_item(ie_tree, hf_bssap_loc_inf_age, tvb, offset, 2, ENC_BIG_ENDIAN);
 
 
     return offset + ie_len;
@@ -1386,6 +1389,8 @@ dissect_bssap_sgsn_number(tvbuff_t *tvb, proto_tree *tree, unsigned offset)
     offset++;
     proto_tree_add_item(ie_tree, hf_bssap_plus_ie_len, tvb, offset, 1, ENC_BIG_ENDIAN);
     offset++;
+    if (ie_len < 1)
+        return offset;
     /* The SGSN number is coded as a sequence of TBCD digits (as specified in 3GPP TS 29.002),
      * compressed two into each octet. The Number is in international E.164 format as indicated by Octet 3
      * which coding is specified in 3GPP TS 29.002. This is a variable length information element,
@@ -1450,7 +1455,7 @@ dissect_bssap_tmsi_status(tvbuff_t *tvb, proto_tree *tree, unsigned offset)
     proto_tree_add_item(ie_tree, hf_bssap_plus_ie_len, tvb, offset, 1, ENC_BIG_ENDIAN);
     offset++;
     /* TMSI flag (octet 3) */
-    proto_tree_add_item(ie_tree, hf_bssap_tmsi_status, tvb, offset, ie_len, ENC_BIG_ENDIAN);
+    proto_tree_add_item(ie_tree, hf_bssap_tmsi_status, tvb, offset, 1, ENC_BIG_ENDIAN);
 
 
     return offset + ie_len;
@@ -1507,12 +1512,14 @@ dissect_bssap_ulink_tunnel_payload_control_and_info(tvbuff_t *tvb, packet_info *
      */
     proto_tree_add_item(ie_tree, hf_bssap_tunnel_prio, tvb, offset, 1, ENC_BIG_ENDIAN);
     /* Tunnel payload */
-    next_tvb = tvb_new_subset_length(tvb, offset, ie_len - 4);
+    if (ie_len >= 1) {
+        next_tvb = tvb_new_subset_length(tvb, offset + 1, ie_len - 1);
 
-    if ((prot_disc == 2)&&(rrlp_handle))
-        call_dissector(rrlp_handle, next_tvb, pinfo, ie_tree);
-    else
-        call_data_dissector(next_tvb, pinfo, ie_tree);
+        if ((prot_disc == 2)&&(rrlp_handle))
+            call_dissector(rrlp_handle, next_tvb, pinfo, ie_tree);
+        else
+            call_data_dissector(next_tvb, pinfo, ie_tree);
+    }
 
     return offset + ie_len;
 
@@ -1535,6 +1542,8 @@ dissect_bssap_vlr_number(tvbuff_t *tvb, proto_tree *tree, unsigned offset)
     offset++;
     proto_tree_add_item(ie_tree, hf_bssap_plus_ie_len, tvb, offset, 1, ENC_BIG_ENDIAN);
     offset++;
+    if (ie_len < 1)
+        return offset;
     /*  The VLR number is coded as a sequence of TBCD digits (as specified in 3GPP TS 29.002),
      *  compressed two into each octet. The Number is in international E.164 format as indicated by Octet 3
      *  which coding is specified in 3GPP TS 29.002. This is a variable length information element,
@@ -1960,6 +1969,7 @@ static int dissect_bssap_plus(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tre
             if (tvb_reported_length_remaining(tvb, offset) == 0)
                 return tvb_reported_length(tvb);
             proto_tree_add_item(tree, hf_bssap_extraneous_data, tvb, offset, -1, ENC_NA);
+            break;
         }else{
             /* VLR number VLR number 18.4.26 C TLV 5-11 */
             if (check_optional_ie(tvb, offset, BSSAP_VLR_NUMBER)) {
@@ -1967,6 +1977,7 @@ static int dissect_bssap_plus(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tre
                 if (tvb_reported_length_remaining(tvb, offset) == 0)
                     return tvb_reported_length(tvb);
                 proto_tree_add_item(tree, hf_bssap_extraneous_data, tvb, offset, -1, ENC_NA);
+                break;
             }
         }
         proto_tree_add_item(tree, hf_bssap_conditional_ie, tvb, offset, -1, ENC_NA);
@@ -1979,6 +1990,7 @@ static int dissect_bssap_plus(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tre
             if (tvb_reported_length_remaining(tvb, offset) == 0)
                 return tvb_reported_length(tvb);
             proto_tree_add_item(tree, hf_bssap_extraneous_data, tvb, offset, -1, ENC_NA);
+            break;
         }else{
             /* VLR number VLR number 18.4.26 C TLV 5-11 */
             if (check_optional_ie(tvb, offset, BSSAP_VLR_NUMBER)) {
@@ -1986,6 +1998,7 @@ static int dissect_bssap_plus(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tre
                 if (tvb_reported_length_remaining(tvb, offset) == 0)
                     return tvb_reported_length(tvb);
                 proto_tree_add_item(tree, hf_bssap_extraneous_data, tvb, offset, -1, ENC_NA);
+                break;
             }
         }
         proto_tree_add_item(tree, hf_bssap_conditional_ie, tvb, offset, -1, ENC_NA);
@@ -2122,13 +2135,18 @@ dissect_bssap_heur(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *da
      *    to differentiate a BSSMAP BLOCK message from a
      *    RANAP DirectTransfer (under certain conditions)
      */
+    if (tvb_captured_length(tvb) < 3) {
+        return false;
+    }
+
     switch (tvb_get_uint8(tvb, 0))
     {
     case 0x00:
         if (tvb_get_uint8(tvb, 1) != (tvb_reported_length(tvb) - 2)) {
             return false;
         }
-        if (tvb_get_uint8(tvb, 2) == 0x40 && tvb_get_uint8(tvb, 3) != 0x01) {
+        if (tvb_get_uint8(tvb, 2) == 0x40 &&
+            (tvb_captured_length(tvb) < 4 || tvb_get_uint8(tvb, 3) != 0x01)) {
             return false;
         }
         break;
@@ -2475,7 +2493,7 @@ proto_register_bssap(void)
 
         { &hf_bssap_tunnel_prio,
           { "Tunnel Priority", "bssap.tunnel_prio",
-            FT_UINT8, BASE_DEC, NULL, 0x0,
+            FT_UINT8, BASE_DEC, NULL, 0x03,
             NULL, HFILL}},
 
         { &hf_bssap_global_cn_id,
@@ -2613,8 +2631,8 @@ proto_reg_handoff_bssap(void)
     /* BSSAP+ */
 
     rrlp_handle = find_dissector_add_dependency("rrlp", proto_bssap_plus);
-    gsm_bssmap_le_dissector_handle = find_dissector_add_dependency("gsm_bssmap_le", proto_bssap);
-    gsm_a_bssmap_dissector_handle = find_dissector_add_dependency("gsm_a_bssmap", proto_bssap);
+    /* gsm_bssmap_le_dissector_handle = */ find_dissector_add_dependency("gsm_bssmap_le", proto_bssap);
+    /* gsm_a_bssmap_dissector_handle = */ find_dissector_add_dependency("gsm_a_bssmap", proto_bssap);
 
     dissector_add_for_decode_as("sccp.ssn", bssap_handle);
     dissector_add_for_decode_as("sccp.ssn", bsap_handle);

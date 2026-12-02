@@ -121,11 +121,13 @@ static expert_field ei_tftp_blocknum_will_wrap;
 static expert_field ei_tftp_windowsize_range;
 static expert_field ei_tftp_msftwindow_unrecognized;
 static expert_field ei_tftp_windowsize_change;
+static expert_field ei_tftp_oack_late;
 
 #define LIKELY_TSIZE_PROBE_KEY 0
 #define FULL_BLOCKNUM_KEY 1
 #define CONVERSATION_KEY 2
 #define WINDOWSIZE_CHANGE_KEY 3
+#define LATE_OPTIONS_ACK_KEY 4
 
 static dissector_handle_t tftp_handle;
 
@@ -154,7 +156,7 @@ static const fragment_items tftp_frag_items = {
 void proto_reg_handoff_tftp (void);
 
 /* User definable values */
-static range_t *global_tftp_port_range;
+//static range_t *global_tftp_port_range;
 
 /* minimum length is an ACK message of 4 bytes */
 #define MIN_HDR_LEN  4
@@ -211,10 +213,13 @@ static int tftp_eo_tap;
 static bool tftp_defragment;
 
 /* Used for TFTP Export Object feature */
+/* Points to dissector memory; the tap callback makes its own copies,
+ * so nothing leaks when the queued tap data is not delivered (for
+ * example in the first pass of tshark -2). */
 typedef struct _tftp_eo_t {
-  char     *filename;
-  uint32_t payload_len;
-  uint8_t  *payload_data;
+  const char    *filename;
+  uint32_t       payload_len;
+  const uint8_t *payload_data;
 } tftp_eo_t;
 
 /* Tap function */
@@ -234,12 +239,9 @@ tftp_eo_packet(void *tapdata, packet_info *pinfo, epan_dissect_t *edt _U_, const
   /* Copy filename */
   entry->filename = g_path_get_basename(eo_info->filename);
 
-  /* Free up unnecessary memory */
-  g_free(eo_info->filename);
-
-  /* Pass out the contiguous data and length already accumulated. */
+  /* Pass out a copy of the contiguous data and length already accumulated. */
   entry->payload_len = eo_info->payload_len;
-  entry->payload_data = eo_info->payload_data;
+  entry->payload_data = (uint8_t *)g_memdup2(eo_info->payload_data, eo_info->payload_len);
 
   /* These 2 fields not used */
   entry->hostname = NULL;
@@ -300,25 +302,27 @@ tftp_dissect_options(tvbuff_t *tvb, packet_info *pinfo, int offset,
         tftp_info->tsize_requested = true;
       }
     } else if (opcode == TFTP_OACK) {
+      /* Don't change tftp_info for options that arrive after the transfer
+       * of data has begun. */
       if (!g_ascii_strcasecmp((const char *)optionname, "blksize")) {
         int blocksize = (int)strtol((const char *)optionvalue, NULL, 10);
         if (blocksize < 8 || blocksize > 65464) {
           expert_add_info(pinfo, opt_tree, &ei_tftp_blocksize_range);
-        } else {
+        } else if (!PINFO_FD_VISITED(pinfo) && tftp_info->next_block_num == 1) {
           tftp_info->blocksize = blocksize;
         }
       } else if (!g_ascii_strcasecmp((const char *)optionname, "windowsize")) {
         int windowsize = (int)strtol((const char *)optionvalue, NULL, 10);
         if (windowsize < 1 || windowsize > 65535) {
           expert_add_info(pinfo, opt_tree, &ei_tftp_windowsize_range);
-        } else {
+        } else if (!PINFO_FD_VISITED(pinfo) && tftp_info->next_block_num == 1) {
           tftp_info->windowsize = windowsize;
         }
       } else if (!g_ascii_strcasecmp((const char *)optionname, "msftwindow")) {
-        if (!g_strcmp0((const char *)optionvalue, "27182")) {
-          tftp_info->dynamic_windowing_active = true;
-        } else {
+        if (g_strcmp0((const char *)optionvalue, "27182") != 0) {
           expert_add_info(pinfo, opt_tree, &ei_tftp_msftwindow_unrecognized);
+        } else if (!PINFO_FD_VISITED(pinfo) && tftp_info->next_block_num == 1) {
+          tftp_info->dynamic_windowing_active = true;
         }
       }
     }
@@ -513,6 +517,8 @@ static void dissect_tftp_message(tftp_conv_info_t *tftp_info,
     proto_item_set_generated(ti);
 
     bytes = tvb_reported_length_remaining(tvb, offset);
+    /* XXX - What if bytes is *larger* than the blocksize? What if there are
+     * multiple blocks with size smaller than the blocksize? */
     is_last_package = (bytes < tftp_info->blocksize);
 
     /* Sequence analysis on blocknums (first pass only) */
@@ -594,15 +600,9 @@ static void dissect_tftp_message(tftp_conv_info_t *tftp_info,
            * block is present in the file yet. */
     ) {
 
-      if (PINFO_FD_VISITED(pinfo)) {
-        if (blocknum == 1 && !tftp_info->payload_data) {
-          tftp_info->payload_data = (uint8_t *)g_try_malloc((size_t)tftp_info->file_length);
-        }
-      } else {
-        /* We allocate this in file scope so that it doesn't leak if it
-         * turns out we don't have all the blocks so we never send this
-         * to the tap.
-         */
+      /* Always use a file-scope buffer; the tap gets a copy, since it
+       * frees what it is given. */
+      if (!PINFO_FD_VISITED(pinfo) || blocknum == 1) {
         tftp_info->payload_data = (uint8_t *)wmem_realloc(wmem_file_scope(), tftp_info->payload_data, (size_t)tftp_info->file_length);
       }
 
@@ -613,6 +613,13 @@ static void dissect_tftp_message(tftp_conv_info_t *tftp_info,
       }
       payload_data_offset =
           (tftp_info->next_tap_block_num - 1) * tftp_info->blocksize;
+
+      if (payload_data_offset > tftp_info->file_length ||
+          bytes > tftp_info->file_length - payload_data_offset) {
+        /* Inconsistent transfer, drop this object */
+        tftp_info->next_tap_block_num = 1;
+        break;
+      }
 
       /* Copy data to its place in the payload_data */
       tvb_memcpy(tvb, tftp_info->payload_data + payload_data_offset, offset,
@@ -627,7 +634,7 @@ static void dissect_tftp_message(tftp_conv_info_t *tftp_info,
         eo_info = wmem_new(pinfo->pool, tftp_eo_t);
 
         /* Set filename */
-        eo_info->filename = g_strdup(filename);
+        eo_info->filename = filename;
 
         /* Set payload */
         eo_info->payload_len = tftp_info->file_length;
@@ -727,6 +734,19 @@ static void dissect_tftp_message(tftp_conv_info_t *tftp_info,
     break;
 
   case TFTP_OACK:
+    /* RFC 2347 says options can be negotiated "prior to the transfer."
+     * New values for Microsoft's dynamic window size are sent in an ACK,
+     * not an OACK. */
+    if (!PINFO_FD_VISITED(pinfo)) {
+      if (tftp_info->next_block_num != 1) {
+        expert_add_info(pinfo, tftp_tree, &ei_tftp_oack_late);
+        p_add_proto_data(wmem_file_scope(), pinfo, proto_tftp, LATE_OPTIONS_ACK_KEY, GUINT_TO_POINTER(1));
+      }
+    } else {
+      if (GPOINTER_TO_UINT(p_get_proto_data(wmem_file_scope(), pinfo, proto_tftp, LATE_OPTIONS_ACK_KEY)) != 0) {
+        expert_add_info(pinfo, tftp_tree, &ei_tftp_oack_late);
+      }
+    }
     tftp_dissect_options(tvb, pinfo, offset, tftp_tree,
                          opcode, tftp_info);
     break;
@@ -837,6 +857,8 @@ dissect_tftp_heur(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *dat
 {
   if (is_valid_request_body(tvb, pinfo)) {
     conversation_t* conversation = create_tftp_conversation(pinfo);
+    if (!conversation)
+      conversation = find_or_create_conversation(pinfo);
     dissect_tftp_message(tftp_info_for_conversation(conversation), tvb, pinfo, tree);
     return true;
   }
@@ -973,7 +995,7 @@ dissect_tftp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_
 
 static void
 apply_tftp_prefs(void) {
-  global_tftp_port_range = prefs_get_range_value("tftp", "udp.port");
+  // global_tftp_port_range = prefs_get_range_value("tftp", "udp.port");
 }
 
 void
@@ -1116,6 +1138,7 @@ proto_register_tftp(void)
      { &ei_tftp_windowsize_range, { "tftp.windowsize_range", PI_RESPONSE_CODE, PI_WARN, "TFTP windowsize out of range", EXPFILL }},
      { &ei_tftp_msftwindow_unrecognized, { "tftp.msftwindow.unrecognized", PI_RESPONSE_CODE, PI_WARN, "Unrecognized msftwindow option", EXPFILL }},
      { &ei_tftp_windowsize_change, { "tftp.windowsize.change", PI_SEQUENCE, PI_CHAT, "TFTP window size is changing", EXPFILL }},
+     { &ei_tftp_oack_late, { "tftp.oack.late", PI_PROTOCOL, PI_WARN, "Option negotiation after transfer start ignored", EXPFILL }},
   };
 
   module_t *tftp_module;

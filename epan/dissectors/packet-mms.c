@@ -1037,6 +1037,10 @@ typedef enum _itemid_type {
     IEC61850_ITEM_ID_$SBOW
 } itemid_type;
 
+/* proto data key of the per-dissection transaction counter; the keys below
+   it hold the transactions of the frame */
+#define MMS_TRANS_COUNTER_KEY 255
+
 typedef struct _mms_transaction_t {
     uint32_t req_frame;
     uint32_t rep_frame;
@@ -1301,7 +1305,7 @@ static void
 private_data_add_preCinfo(asn1_ctx_t* actx, uint32_t val)
 {
     mms_private_data_t* private_data = (mms_private_data_t*)mms_get_private_data(actx);
-    snprintf(private_data->preCinfo, BUFFER_SIZE_PRE, "%02d ", val);
+    snprintf(private_data->preCinfo, BUFFER_SIZE_PRE, "%02u ", val);
 }
 
 static char*
@@ -1378,7 +1382,7 @@ dissect_mms_ReportedOptFlds(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned o
                                     &parameter_tvb);
 
     mms_actx_private_data_t *mms_priv = (mms_actx_private_data_t *)actx->private_data;
-    if(mms_priv && parameter_tvb){
+    if(mms_priv && parameter_tvb && tvb_reported_length(parameter_tvb) >= 2){
         mms_priv->reported_optflds = tvb_get_ntohs(parameter_tvb,0);
     }
 
@@ -1437,6 +1441,15 @@ dissect_mms_Unsigned32(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset
                     break;
             }
 
+            /* Several PDUs in one frame each get their own entry, numbered per dissection */
+            uint32_t *trans_idx = (uint32_t *)p_get_proto_data(actx->pinfo->pool, actx->pinfo, proto_mms, MMS_TRANS_COUNTER_KEY);
+            uint32_t this_idx;
+            if (!trans_idx) {
+                trans_idx = wmem_new0(actx->pinfo->pool, uint32_t);
+                p_add_proto_data(actx->pinfo->pool, actx->pinfo, proto_mms, MMS_TRANS_COUNTER_KEY, trans_idx);
+            }
+            this_idx = (*trans_idx)++;
+
             if (!PINFO_FD_VISITED(actx->pinfo)) {
                 if (is_request==true) {
                     /* This is a request */
@@ -1450,8 +1463,24 @@ dissect_mms_Unsigned32(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset
                         mms_trans->rep_frame = actx->pinfo->num;
                     }
                 }
+                /* The invokeID can be reused, so keep the transaction of this frame for later passes */
+                if (mms_trans && this_idx < MMS_TRANS_COUNTER_KEY) {
+                    p_add_proto_data(wmem_file_scope(), actx->pinfo, proto_mms, (uint8_t)this_idx, mms_trans);
+                }
             } else {
-                mms_trans=(mms_transaction_t *)wmem_map_lookup(mms_info->pdus, GUINT_TO_POINTER(mms_priv->invokeid));
+                mms_trans = NULL;
+                if (this_idx < MMS_TRANS_COUNTER_KEY) {
+                    mms_trans=(mms_transaction_t *)p_get_proto_data(wmem_file_scope(), actx->pinfo, proto_mms, (uint8_t)this_idx);
+                }
+                if (mms_trans) {
+                    /* The request info is derived while dissecting; use a copy so that later
+                       passes do not change the transaction shared by the request and response */
+                    mms_trans = (mms_transaction_t *)wmem_memdup(actx->pinfo->pool, mms_trans, sizeof(mms_transaction_t));
+                    if (is_request) {
+                        mms_trans->itemid = IEC61850_ITEM_ID_NOT_SET;
+                        mms_trans->conf_serv_pdu_type_req = 0;
+                    }
+                }
             }
             if (!mms_trans) {
                 /* create a "fake" mms_trans structure */
@@ -2515,15 +2544,19 @@ static int * const mms_iec61850_chec_bits[] = {
     if((mms_priv)&&(parameter_tvb) && (mms_priv->mms_trans_p)){
         if(mms_priv->mms_trans_p->itemid == IEC61850_ITEM_ID_Q){
             sub_tree = proto_item_add_subtree(actx->created_item, ett_mms_iec61850_quality_bitstring);
-            proto_tree_add_bitmask_list(sub_tree, parameter_tvb, 0, 1, quality_field_bits_oct1, ENC_NA);
-            proto_tree_add_bitmask_list(sub_tree, parameter_tvb, 1, 1, quality_field_bits_oct2, ENC_NA);
+            if (tvb_reported_length(parameter_tvb) >= 2) {
+                proto_tree_add_bitmask_list(sub_tree, parameter_tvb, 0, 1, quality_field_bits_oct1, ENC_NA);
+                proto_tree_add_bitmask_list(sub_tree, parameter_tvb, 1, 1, quality_field_bits_oct2, ENC_NA);
+            }
         }else if (mms_priv->mms_trans_p->itemid == IEC61850_ITEM_ID_CHECK){
             sub_tree = proto_item_add_subtree(actx->created_item, ett_mms_iec61850_check_bitstring);
-            proto_tree_add_bitmask_list(sub_tree, parameter_tvb, 0, 1, mms_iec61850_chec_bits, ENC_NA);
+            if (tvb_reported_length(parameter_tvb) >= 1)
+                proto_tree_add_bitmask_list(sub_tree, parameter_tvb, 0, 1, mms_iec61850_chec_bits, ENC_NA);
         }else if(mms_priv->mms_trans_p->conf_serv_pdu_type_req == MMS_IEC_61850_CONF_SERV_PDU_SELECTWITHVALUE){
             if(mms_priv->data_cnt == 10){
                 sub_tree = proto_item_add_subtree(actx->created_item, ett_mms_iec61850_check_bitstring);
-                proto_tree_add_bitmask_list(sub_tree, parameter_tvb, 0, 1, mms_iec61850_chec_bits, ENC_NA);
+                if (tvb_reported_length(parameter_tvb) >= 1)
+                    proto_tree_add_bitmask_list(sub_tree, parameter_tvb, 0, 1, mms_iec61850_chec_bits, ENC_NA);
             }
         }
     }
@@ -2545,7 +2578,7 @@ dissect_mms_T_integer(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset 
         }else if(mms_priv->mms_trans_p->itemid == IEC61850_ITEM_ID_BEH$STVAL){
             hf_index = hf_mms_iec61850_beh$stval;
         }else if(mms_priv->mms_trans_p->itemid == IEC61850_ITEM_ID_MOD$STVAL){
-            hf_index = hf_mms_iec61850_beh$stval;
+            hf_index = hf_mms_iec61850_mod$stval;
         }else if(mms_priv->mms_trans_p->itemid == IEC61850_ITEM_ID_HEALTH$STVAL){
             hf_index = hf_mms_iec61850_health$stval;
         }else if(mms_priv->mms_trans_p->conf_serv_pdu_type_req == MMS_IEC_61850_CONF_SERV_PDU_SELECTWITHVALUE){
@@ -2695,7 +2728,7 @@ dissect_mms_TimeOfDay(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset 
                 /* 5113 days between 01-01-1970 and 01-01-1984 */
                 /* 86400 seconds in one day */
 
-                ts.secs = (days + 5113) * 86400 + milliseconds / 1000;
+                ts.secs = ((time_t)days + 5113) * 86400 + milliseconds / 1000;
                 ts.nsecs = (milliseconds % 1000) * 1000000U;
 
                 ptime = abs_time_to_str(actx->pinfo->pool, &ts, ABSOLUTE_TIME_UTC, true);
@@ -4346,9 +4379,15 @@ static const ber_choice_t T_executionArgument_choice[] = {
 
 static unsigned
 dissect_mms_T_executionArgument(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
+    /* The ACSE EXTERNAL code uses actx->private_data as its own session data */
+    void *saved_private_data = actx->private_data;
+    actx->private_data = NULL;
   offset = dissect_ber_choice(actx, tree, tvb, offset,
                                  T_executionArgument_choice, hf_index, ett_mms_T_executionArgument,
                                  NULL);
+
+    actx->private_data = saved_private_data;
+
 
   return offset;
 }
@@ -4397,9 +4436,15 @@ static const ber_choice_t T_executionArgument_01_choice[] = {
 
 static unsigned
 dissect_mms_T_executionArgument_01(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
+    /* The ACSE EXTERNAL code uses actx->private_data as its own session data */
+    void *saved_private_data = actx->private_data;
+    actx->private_data = NULL;
   offset = dissect_ber_choice(actx, tree, tvb, offset,
                                  T_executionArgument_01_choice, hf_index, ett_mms_T_executionArgument_01,
                                  NULL);
+
+    actx->private_data = saved_private_data;
+
 
   return offset;
 }
@@ -5498,7 +5543,10 @@ dissect_mms_ConfirmedServiceRequest(bool implicit_tag _U_, tvbuff_t *tvb _U_, un
             }else if(mms_priv->confirmedservice_type == MMS_CONFIRMEDSERVICE_READ){
                 mms_priv->mms_trans_p->conf_serv_pdu_type_req = MMS_IEC_61850_CONF_SERV_PDU_READ;
             }else if(mms_priv->confirmedservice_type == MMS_CONFIRMEDSERVICE_WRITE){
-                mms_priv->mms_trans_p->conf_serv_pdu_type_req = MMS_IEC_61850_CONF_SERV_PDU_WRITE;
+                /* An $SBOw item has already made this a SelectWithValue */
+                if (mms_priv->mms_trans_p->conf_serv_pdu_type_req != MMS_IEC_61850_CONF_SERV_PDU_SELECTWITHVALUE) {
+                    mms_priv->mms_trans_p->conf_serv_pdu_type_req = MMS_IEC_61850_CONF_SERV_PDU_WRITE;
+                }
             }else if(mms_priv->confirmedservice_type == MMS_CONFIRMEDSERVICE_GETVARIABLEACCESSATTRIBUTES){
                 mms_priv->mms_trans_p->conf_serv_pdu_type_req = MMS_IEC_61850_CONF_SERV_PDU_GETDATADIRECTORY;
             }
@@ -6275,9 +6323,15 @@ static const ber_choice_t T_loadData_choice[] = {
 
 static unsigned
 dissect_mms_T_loadData(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
+    /* The ACSE EXTERNAL code uses actx->private_data as its own session data */
+    void *saved_private_data = actx->private_data;
+    actx->private_data = NULL;
   offset = dissect_ber_choice(actx, tree, tvb, offset,
                                  T_loadData_choice, hf_index, ett_mms_T_loadData,
                                  NULL);
+
+    actx->private_data = saved_private_data;
+
 
   return offset;
 }
@@ -6349,9 +6403,15 @@ static const ber_choice_t T_loadData_01_choice[] = {
 
 static unsigned
 dissect_mms_T_loadData_01(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
+    /* The ACSE EXTERNAL code uses actx->private_data as its own session data */
+    void *saved_private_data = actx->private_data;
+    actx->private_data = NULL;
   offset = dissect_ber_choice(actx, tree, tvb, offset,
                                  T_loadData_01_choice, hf_index, ett_mms_T_loadData_01,
                                  NULL);
+
+    actx->private_data = saved_private_data;
+
 
   return offset;
 }
@@ -6574,9 +6634,15 @@ static const ber_choice_t T_executionArgument_02_choice[] = {
 
 static unsigned
 dissect_mms_T_executionArgument_02(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_) {
+    /* The ACSE EXTERNAL code uses actx->private_data as its own session data */
+    void *saved_private_data = actx->private_data;
+    actx->private_data = NULL;
   offset = dissect_ber_choice(actx, tree, tvb, offset,
                                  T_executionArgument_02_choice, hf_index, ett_mms_T_executionArgument_02,
                                  NULL);
+
+    actx->private_data = saved_private_data;
+
 
   return offset;
 }
@@ -8362,10 +8428,10 @@ dissect_mms_MMSpdu(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_
                                 col_append_str(actx->pinfo->cinfo, COL_INFO, "GetServerDirectoryRequest");
                                 proto_item_append_text(mms_priv->pdu_item, " [GetServerDirectoryRequest]");
                             }else if(mms_priv->mms_trans_p->conf_serv_pdu_type_req == MMS_IEC_61850_CONF_SERV_PDU_GETLOGICALDEVICEDIRECTORY){
-                                col_append_fstr(actx->pinfo->cinfo, COL_INFO, "GetLogicalDeviceDirectoryRequest %s", mms_priv->itemid_str);
+                                col_append_fstr(actx->pinfo->cinfo, COL_INFO, "GetLogicalDeviceDirectoryRequest %s", mms_priv->itemid_str ? mms_priv->itemid_str : "");
                                 proto_item_append_text(mms_priv->pdu_item, " [GetLogicalDeviceDirectoryRequest ]");
                             }else if(mms_priv->mms_trans_p->conf_serv_pdu_type_req == MMS_IEC_61850_CONF_SERV_PDU_GETDATASETDIRECTORY){
-                                col_append_fstr(actx->pinfo->cinfo, COL_INFO, "GetDataSetDirectoryRequest %s", mms_priv->itemid_str);
+                                col_append_fstr(actx->pinfo->cinfo, COL_INFO, "GetDataSetDirectoryRequest %s", mms_priv->itemid_str ? mms_priv->itemid_str : "");
                                 proto_item_append_text(mms_priv->pdu_item, " [GetDataSetDirectoryRequest]");
                             }else if(mms_priv->mms_trans_p->conf_serv_pdu_type_req == MMS_IEC_61850_CONF_SERV_PDU_GETDATADIRECTORY){
                                 col_append_fstr(actx->pinfo->cinfo, COL_INFO, "GetDataDirectoryRequest%s", private_data_get_moreCinfo(actx));
@@ -8398,7 +8464,7 @@ dissect_mms_MMSpdu(bool implicit_tag _U_, tvbuff_t *tvb _U_, unsigned offset _U_
                     case MMS_CONFIRMED_RESPONSE_PDU:
                         if(mms_priv->mms_trans_p){
                             if(mms_priv->mms_trans_p->conf_serv_pdu_type_req == MMS_IEC_61850_CONF_SERV_PDU_GET_SERV_DIR){
-                                col_append_fstr(actx->pinfo->cinfo, COL_INFO, "GetServerDirectoryResponse %s", mms_priv->itemid_str);
+                                col_append_fstr(actx->pinfo->cinfo, COL_INFO, "GetServerDirectoryResponse %s", mms_priv->itemid_str ? mms_priv->itemid_str : "");
                                 proto_item_append_text(mms_priv->pdu_item, " [GetServerDirectoryResponse ]");
                             }else if(mms_priv->mms_trans_p->conf_serv_pdu_type_req == MMS_IEC_61850_CONF_SERV_PDU_GETLOGICALDEVICEDIRECTORY){
                                 col_append_fstr(actx->pinfo->cinfo, COL_INFO, "GetLogicalDeviceDirectoryResponse%s", private_data_get_moreCinfo(actx));
@@ -8533,7 +8599,7 @@ void proto_register_mms(void) {
             NULL, HFILL }},
         { &hf_mms_iec61850_seqnum,
           { "SeqNum", "mms.iec61850.seqnum",
-            FT_INT32, BASE_DEC, NULL, 0,
+            FT_UINT32, BASE_DEC, NULL, 0,
             NULL, HFILL }},
         { &hf_mms_iec61850_timeofentry,
           { "TimeOfEntry", "mms.iec61850.timeofentry",
@@ -8549,7 +8615,7 @@ void proto_register_mms(void) {
             NULL, HFILL }},
         { &hf_mms_iec61850_confrev,
           { "ConfRev", "mms.iec61850.confrev",
-            FT_INT32, BASE_DEC, NULL, 0,
+            FT_UINT32, BASE_DEC, NULL, 0,
             NULL, HFILL }},
         { &hf_mms_iec61850_inclusion_bitstring,
           { "Inclusion-bitstring", "mms.iec61850.inclusion_bitstring",
@@ -8677,7 +8743,7 @@ void proto_register_mms(void) {
             NULL, HFILL } },
         { &hf_mms_iec61850_ctlNum,
         { "ctlNum", "mms.iec61850.ctlnum",
-            FT_INT8, BASE_DEC, NULL, 0,
+            FT_UINT8, BASE_DEC, NULL, 0,
             NULL, HFILL } },
         { &hf_mms_iec61850_T,
         { "T(Timestamp)", "mms.iec61850.timestamp",

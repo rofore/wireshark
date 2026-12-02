@@ -1,4 +1,4 @@
-TShark (Wireshark) 4.7.2 (v4.7.2rc0-37-ga14a5760c54a)
+TShark (Wireshark) 5.1.0 (v5.1.0rc0-58-g5bd0fb4087a1)
 Dump and analyze network traffic.
 See https://www.wireshark.org for more information.
 
@@ -23,6 +23,10 @@ Capture interface:
                            print list of link-layer types of iface and exit
   --list-time-stamp-types  print list of timestamp types for iface and exit
   --no-optimize            do not optimize capture filter
+  --process-info[=basic|full]
+                           record the processes that sent or received each packet:
+                           their ID and name (basic, the default), or their path,
+                           command line and user as well (full)
 
 Capture display:
   --update-interval        interval between updates with new packets, in milliseconds (def: 100ms)
@@ -145,6 +149,8 @@ Output:
   --no-duplicate-keys      If -T json is specified, merge duplicate keys in an object
                            into a single key with as value a json array containing all
                            values
+  --json-compact           If -T json is specified, output compact one-line JSON
+                           without indentation (significantly faster)
   --elastic-mapping-filter <protocols> If -G elastic-mapping is specified, put only the
                            specified protocols within the mapping file
   --temp-dir <directory>   write temporary files to this directory

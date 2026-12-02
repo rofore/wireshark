@@ -43,9 +43,12 @@ static int hf_gsm_bsslap_encryption_key;
 /* Initialize the subtree pointers */
 static int ett_gsm_bsslap;
 static int ett_bsslap_cell_list;
+static int ett_bsslap_cell_list_disc2;
+static int ett_bsslap_cell_list_disc3;
 
 static expert_field ei_gsm_bsslap_missing_mandatory_element;
 static expert_field ei_gsm_bsslap_not_decoded_yet;
+static expert_field ei_gsm_bsslap_cell_id_overrun;
 
 /* Table 5.1: Element Identifier codes */
 #define BSSLAP_PARAM_TIMING_ADVANCE                  0x01
@@ -271,14 +274,13 @@ static uint16_t
 de_cell_id_list(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t offset, unsigned len, char *add_string _U_, int string_len _U_)
 {
     uint32_t curr_offset;
-    uint8_t consumed;
-    uint8_t cell_id_disc;
+    uint32_t consumed;
+    uint32_t cell_id_disc;
     uint8_t num_cells;
-    proto_item  *item = NULL;
+    proto_item  *item = NULL, *subitem = NULL;
     proto_tree  *subtree = NULL;
 
     curr_offset = offset;
-    cell_id_disc = tvb_get_uint8(tvb,curr_offset);
     num_cells = 0;
 
     while(len>0){
@@ -288,7 +290,8 @@ de_cell_id_list(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t of
 
         if (add_string)
             add_string[0] = '\0';
-        proto_tree_add_item(subtree, hf_gsm_bsslap_cell_id_disc, tvb, curr_offset, 1, ENC_BIG_ENDIAN);
+        proto_tree_add_item_ret_uint(subtree, hf_gsm_bsslap_cell_id_disc, tvb, curr_offset, 1, ENC_BIG_ENDIAN, &cell_id_disc);
+        proto_item_append_text(item, " (%s)", val_to_str_const(cell_id_disc, gsm_a_bsslap_cell_id_disc_vals, "Unknown"));
         curr_offset++;
         len--;
         switch(cell_id_disc){
@@ -301,15 +304,30 @@ de_cell_id_list(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t of
                 consumed+= be_cell_id_aux(tvb, subtree, pinfo, curr_offset, len, NULL, 0, 1);
                 break;
             case 2:
-                /* 3G Cell identification container 1 */
-                /* fall trough */
+                /* 3G Cell identification container 1
+                 * Coding of the Target ID for Cell identification discriminator = 0010.
+                 * Octets (x+1) to (x+9) shall be ignored by the receiver.
+                 */
+                proto_tree_add_subtree(subtree, tvb, curr_offset, 9, ett_bsslap_cell_list_disc2, &subitem, "Octets (x+1) to (x+9) shall be ignored by the receiver");
+                consumed += 9;
+                break;
             case 3:
-                /* 3G Cell identification container 2 */
-                /* fall trough */
+                /* 3G Cell identification container 2
+                 * Coding of the Target ID for Cell identification discriminator = 0011.
+                 * Octets (x+1) to (x+6) shall be ignored by the receiver.
+                 */
+                proto_tree_add_subtree(subtree, tvb, curr_offset, 6, ett_bsslap_cell_list_disc3, &subitem, "Octets (x+1) to (x+6) shall be ignored by the receiver");
+                consumed += 6;
+                break;
             default:
                 proto_tree_add_expert(subtree, pinfo, &ei_gsm_bsslap_not_decoded_yet, tvb, curr_offset, len);
                 consumed = len;
                 break;
+        }
+        if (consumed > len) {
+            proto_tree_add_expert(subtree, pinfo, &ei_gsm_bsslap_cell_id_overrun, tvb, curr_offset, len);
+            curr_offset += len;
+            break;
         }
         curr_offset += consumed;
         len-=consumed;
@@ -332,6 +350,8 @@ de_enh_meas_rep(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, uint32_t of
     uint32_t curr_offset;
 
     curr_offset = offset;
+    //tvbuff_t* msg_tvb = tvb_new_subset_length(tvb, curr_offset, len);
+    //sacch_rr_enh_meas_report(msg_tvb, tree, pinfo, 0, len);
     proto_tree_add_expert(tree, pinfo, &ei_gsm_bsslap_not_decoded_yet, tvb, curr_offset, len);
 
 
@@ -346,8 +366,8 @@ de_lac(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo _U_, uint32_t offset,
     uint32_t curr_offset;
 
     curr_offset = offset;
-    proto_tree_add_item(tree, hf_gsm_bsslap_lac, tvb, curr_offset, 1, ENC_BIG_ENDIAN);
-    curr_offset++;
+    proto_tree_add_item(tree, hf_gsm_bsslap_lac, tvb, curr_offset, 2, ENC_BIG_ENDIAN);
+    curr_offset += 2;
 
     return curr_offset - offset;
 }
@@ -903,7 +923,7 @@ proto_register_gsm_bsslap(void)
         },
         { &hf_gsm_bsslap_lac,
             {"Location Area Code", "gsm_bsslap.lac",
-            FT_UINT8, BASE_DEC, NULL, 0x3f,
+            FT_UINT16, BASE_DEC, NULL, 0x0,
             NULL, HFILL }
         },
         { &hf_gsm_bsslap_cell_id_disc,
@@ -920,18 +940,21 @@ proto_register_gsm_bsslap(void)
 
     static ei_register_info ei[] = {
         { &ei_gsm_bsslap_missing_mandatory_element, { "gsm_bsslap.missing_mandatory_element", PI_PROTOCOL, PI_WARN, "Missing Mandatory element, rest of dissection is suspect", EXPFILL }},
+        { &ei_gsm_bsslap_cell_id_overrun, { "gsm_bsslap.cell_id_overrun", PI_MALFORMED, PI_ERROR, "Cell identification overruns the Cell Identity List", EXPFILL }},
         { &ei_gsm_bsslap_not_decoded_yet, { "gsm_bsslap.not_decoded_yet", PI_UNDECODED, PI_WARN, "Not decoded yet", EXPFILL }},
     };
 
     expert_module_t* expert_gsm_bsslap;
 
     /* Setup protocol subtree array */
-#define NUM_INDIVIDUAL_ELEMS    2
+#define NUM_INDIVIDUAL_ELEMS    4
     int *ett[NUM_INDIVIDUAL_ELEMS + NUM_GSM_BSSLAP_MSG +
           NUM_GSM_BSSLAP_ELEM];
 
     ett[0] = &ett_gsm_bsslap;
     ett[1] = &ett_bsslap_cell_list;
+    ett[2] = &ett_bsslap_cell_list_disc2;
+    ett[3] = &ett_bsslap_cell_list_disc3;
 
     last_offset = NUM_INDIVIDUAL_ELEMS;
 

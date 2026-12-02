@@ -47,9 +47,10 @@ static dissector_handle_t nxp_802154_sniffer_handle;
 static dissector_handle_t ieee802154_handle;
 
 static bool
-test_nxp_802154_sniffer(tvbuff_t *tvb, unsigned offset)
+test_nxp_802154_sniffer(tvbuff_t *tvb, unsigned tvb_offset)
 {
     volatile bool valid = true;
+    volatile unsigned offset = tvb_offset;
     uint8_t channel, frame_len;
 
     TRY {
@@ -113,7 +114,7 @@ dissect_nxp_802154_sniffer(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, 
     offset += NXP_802154_SNIFFER_TIMESTAMP_LENGTH;
 
     /* ID */
-    proto_tree_add_item_ret_length(nxp_802154_sniffer_tree, hf_nxp_802154_sniffer_id, tvb, offset, -1, ENC_ASCII|ENC_NA, (int*)&snifferidlen);
+    proto_tree_add_item_ret_length(nxp_802154_sniffer_tree, hf_nxp_802154_sniffer_id, tvb, offset, -1, ENC_ASCII|ENC_NA, &snifferidlen);
     offset += snifferidlen;
 
     /* Channel */
@@ -167,6 +168,7 @@ proto_register_nxp_802154_sniffer(void)
 void
 proto_reg_handoff_nxp_802154_sniffer(void)
 {
+    /* FCS type is user-specified */
     ieee802154_handle = find_dissector_add_dependency("wpan", proto_nxp_802154_sniffer);
 
     dissector_add_uint_with_preference("udp.port", NXP_802154_SNIFFER_UDP_PORT, nxp_802154_sniffer_handle);

@@ -26,6 +26,7 @@
 #include <ws_exit_codes.h>
 
 #include "capture_opts.h"
+#include <wsutil/process_lookup.h>
 #include "ringbuffer.h"
 
 #include <wiretap/wtap.h> /* For WTAP_MAX_PACKET_SIZE_STANDARD */
@@ -51,6 +52,14 @@
 
 static bool capture_opts_output_to_pipe(const char *save_file, bool *is_pipe);
 
+static void message_queue_free_cb(void *data)
+{
+    /* We could make the messages on the queue more structured, for example
+     * separate the indicator from the payload and calculate the length for
+     * the caller. */
+    GBytes *msg = (GBytes*)data;
+    g_bytes_unref(msg);
+}
 
 void
 capture_opts_init(capture_options *capture_opts, GList *(*get_iface_list)(int *, char **))
@@ -86,6 +95,8 @@ capture_opts_init(capture_options *capture_opts, GList *(*get_iface_list)(int *,
 #endif
     capture_opts->default_options.extcap_control_in  = NULL;
     capture_opts->default_options.extcap_control_out = NULL;
+    capture_opts->default_options.extcap_control_in_watch = 0;
+    capture_opts->default_options.extcap_control_out_watch = 0;
     capture_opts->default_options.buffer_size     = DEFAULT_CAPTURE_BUFFER_SIZE;
     capture_opts->default_options.monitor_mode    = false;
 #ifdef HAVE_PCAP_REMOTE
@@ -108,6 +119,7 @@ capture_opts_init(capture_options *capture_opts, GList *(*get_iface_list)(int *,
     capture_opts->save_file                       = NULL;
     capture_opts->group_read_access               = false;
     capture_opts->use_pcapng                      = true;             /* Save as pcapng by default */
+    capture_opts->process_info                    = PROCESS_INFO_NONE;
     capture_opts->update_interval                 = DEFAULT_UPDATE_INTERVAL; /* 100 ms */
     capture_opts->real_time_mode                  = true;
     capture_opts->show_info                       = true;
@@ -143,6 +155,7 @@ capture_opts_init(capture_options *capture_opts, GList *(*get_iface_list)(int *,
     capture_opts->print_file_names                = false;
     capture_opts->print_name_to                   = NULL;
     capture_opts->temp_dir                        = NULL;
+    capture_opts->temp_dir_from_prefs             = false;
     capture_opts->compress_type                   = NULL;
     capture_opts->closed_msg                      = NULL;
     capture_opts->extcap_terminate_id             = 0;
@@ -172,6 +185,9 @@ capture_opts_cleanup(capture_options *capture_opts)
         capture_opts->all_ifaces = NULL;
     }
     g_free(capture_opts->save_file);
+    capture_opts->save_file = NULL;
+    g_free(capture_opts->orig_save_file);
+    capture_opts->orig_save_file = NULL;
     g_free(capture_opts->temp_dir);
 
     if (capture_opts->closed_msg) {
@@ -283,6 +299,9 @@ capture_opts_log(const char *log_domain, enum ws_log_level log_level, capture_op
     ws_log(log_domain, log_level, "SaveFile            : %s", (capture_opts->save_file) ? capture_opts->save_file : "");
     ws_log(log_domain, log_level, "GroupReadAccess     : %u", capture_opts->group_read_access);
     ws_log(log_domain, log_level, "Fileformat          : %s", (capture_opts->use_pcapng) ? "PCAPNG" : "PCAP");
+    ws_log(log_domain, log_level, "ProcessInfo         : %s",
+           capture_opts->process_info == PROCESS_INFO_FULL ? "full" :
+           capture_opts->process_info == PROCESS_INFO_BASIC ? "basic" : "none");
     ws_log(log_domain, log_level, "UpdateInterval      : %u (ms)", capture_opts->update_interval);
     ws_log(log_domain, log_level, "RealTimeMode        : %u", capture_opts->real_time_mode);
     ws_log(log_domain, log_level, "ShowInfo            : %u", capture_opts->show_info);
@@ -300,7 +319,19 @@ capture_opts_log(const char *log_domain, enum ws_log_level log_level, capture_op
     ws_log(log_domain, log_level, "AutostopWrittenPackets (%u) : %u", capture_opts->has_autostop_written_packets, capture_opts->autostop_written_packets);
     ws_log(log_domain, log_level, "AutostopFilesize(%u) : %u (KB)", capture_opts->has_autostop_filesize, capture_opts->autostop_filesize);
     ws_log(log_domain, log_level, "AutostopDuration(%u) : %.3f", capture_opts->has_autostop_duration, capture_opts->autostop_duration);
-    ws_log(log_domain, log_level, "Temporary Directory  : %s", capture_opts->temp_dir && capture_opts->temp_dir[0] ? capture_opts->temp_dir : g_get_tmp_dir());
+    ws_log(log_domain, log_level, "Temporary Directory  : %s", capture_opts_get_temp_dir(capture_opts));
+}
+
+const char *
+capture_opts_get_temp_dir(const capture_options *capture_opts)
+{
+    if (capture_opts != NULL && capture_opts->temp_dir != NULL &&
+        capture_opts->temp_dir[0] != '\0') {
+        return capture_opts->temp_dir;
+    }
+
+    /* Nothing was asked for, so let the system decide. */
+    return g_get_tmp_dir();
 }
 
 /*
@@ -664,6 +695,9 @@ fill_in_interface_opts_defaults(interface_options *interface_opts, const interfa
 #endif
     interface_opts->extcap_control_in = g_strdup(if_from_capture_opts->extcap_control_in);
     interface_opts->extcap_control_out = g_strdup(if_from_capture_opts->extcap_control_out);
+    interface_opts->extcap_control_in_watch = 0;
+    interface_opts->extcap_control_out_watch = 0;
+    interface_opts->extcap_control_out_q = g_async_queue_new_full(message_queue_free_cb);
     interface_opts->buffer_size = if_from_capture_opts->buffer_size;
     interface_opts->monitor_mode = if_from_capture_opts->monitor_mode;
 #ifdef HAVE_PCAP_REMOTE
@@ -1166,6 +1200,7 @@ capture_opts_add_opt(const char* app_env_var_prefix, capture_options *capture_op
         capture_opts->saving_to_file = true;
         g_free(capture_opts->save_file);
         capture_opts->save_file = g_strdup(optarg_str_p);
+        g_free(capture_opts->orig_save_file);
         capture_opts->orig_save_file = g_strdup(optarg_str_p);
         status = capture_opts_output_to_pipe(capture_opts->save_file, &capture_opts->output_to_pipe);
         return status;
@@ -1211,7 +1246,10 @@ capture_opts_add_opt(const char* app_env_var_prefix, capture_options *capture_op
         capture_opts->compress_type = g_strdup(optarg_str_p);
         break;
     case LONGOPT_CAPTURE_TMPDIR:  /* capture temporary directory */
-        if (capture_opts->temp_dir) {
+        /* A directory that only came from the preferences is a default,
+           not a choice the user made on this command line, so it does not
+           count as the one permitted use of the option. */
+        if (capture_opts->temp_dir && !capture_opts->temp_dir_from_prefs) {
             cmdarg_err("--temp-dir can be set only once");
             return 1;
         }
@@ -1232,7 +1270,24 @@ capture_opts_add_opt(const char* app_env_var_prefix, capture_options *capture_op
             return 1;
         }
 #endif /* S_IRWXU */
+        g_free(capture_opts->temp_dir);
         capture_opts->temp_dir = g_strdup(optarg_str_p);
+        capture_opts->temp_dir_from_prefs = false;
+        break;
+    case LONGOPT_PROCESS_INFO:  /* record the processes that sent or received each packet */
+        if (!ws_process_lookup_supported()) {
+            cmdarg_err("Recording process information is not supported on this platform");
+            return 1;
+        }
+        /* The argument is optional: --process-info[=basic|full]. */
+        if (optarg_str_p == NULL || strcmp(optarg_str_p, "basic") == 0) {
+            capture_opts->process_info = PROCESS_INFO_BASIC;
+        } else if (strcmp(optarg_str_p, "full") == 0) {
+            capture_opts->process_info = PROCESS_INFO_FULL;
+        } else {
+            cmdarg_err("Invalid argument \"%s\" to --process-info; it must be \"basic\" or \"full\"", optarg_str_p);
+            return 1;
+        }
         break;
     case LONGOPT_UPDATE_INTERVAL:  /* capture update interval */
         if (!get_uint32(optarg_str_p, "update interval", &capture_opts->update_interval))
@@ -1480,6 +1535,7 @@ interface_opts_free(interface_options *interface_opts)
         g_string_free(interface_opts->extcap_stderr, TRUE);
     g_free(interface_opts->extcap_control_in);
     g_free(interface_opts->extcap_control_out);
+    g_async_queue_unref(interface_opts->extcap_control_out_q);
 #ifdef HAVE_PCAP_REMOTE
     if (interface_opts->src_type == CAPTURE_IFREMOTE) {
         g_free(interface_opts->remote_host);
@@ -1561,6 +1617,9 @@ collect_ifaces(capture_options *capture_opts)
 #endif
             interface_opts.extcap_control_in = NULL;
             interface_opts.extcap_control_out = NULL;
+            interface_opts.extcap_control_in_watch = 0;
+            interface_opts.extcap_control_out_watch = 0;
+            interface_opts.extcap_control_out_q = g_async_queue_new_full(message_queue_free_cb);
             interface_opts.buffer_size =  device->buffer;
             interface_opts.monitor_mode = device->monitor_mode_enabled;
 #ifdef HAVE_PCAP_REMOTE

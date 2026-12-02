@@ -25,6 +25,7 @@
 #include <epan/packet.h>
 #include <epan/prefs.h>
 #include <epan/expert.h>
+#include <epan/exceptions.h>
 #include <epan/in_cksum.h>
 #include <epan/sequence_analysis.h>
 #include <epan/to_str.h>
@@ -171,6 +172,7 @@ static int ett_icmp_ext_object;
 static int ett_icmp_mpls_stack_object;
 
 static expert_field ei_icmp_type_error;
+static expert_field ei_icmp_nested_error;
 static expert_field ei_icmp_type_deprecated;
 static expert_field ei_icmp_resp_not_found;
 static expert_field ei_icmp_checksum;
@@ -617,7 +619,7 @@ dissect_mip_extensions(tvbuff_t * tvb, packet_info* pinfo, int offset, proto_tre
 		default:
 			/* data, if any */
 			if (length != 0) {
-				proto_tree_add_item(mip_tree, hf_icmp_mip_content, tvb, offset, length - 4, ENC_NA);
+				proto_tree_add_item(mip_tree, hf_icmp_mip_content, tvb, offset, length, ENC_NA);
 				offset += length;
 			}
 
@@ -768,7 +770,7 @@ dissect_mpls_stack_entry_object(tvbuff_t * tvb, int offset,
 
 /* Dissect Interface Information Object RFC 5837*/
 static bool
-dissect_interface_information_object(tvbuff_t * tvb, int offset,
+dissect_interface_information_object(tvbuff_t * tvb, packet_info *pinfo, int offset,
 				     proto_tree * ext_object_tree,
 				     proto_item * tf_object)
 {
@@ -863,7 +865,7 @@ dissect_interface_information_object(tvbuff_t * tvb, int offset,
 			offset += 16;
 			break;
 			default: /* Unknown ?! */
-			proto_tree_add_item(int_ipaddr_object_tree, hf_icmp_int_info_ipunknown, tvb, offset, offset - obj_end_offset, ENC_NA);
+			proto_tree_add_item(int_ipaddr_object_tree, hf_icmp_int_info_ipunknown, tvb, offset, obj_end_offset - offset, ENC_NA);
 			return false;
 		}
 
@@ -873,16 +875,21 @@ dissect_interface_information_object(tvbuff_t * tvb, int offset,
 	if (name_flag) {
 		if (obj_end_offset >= offset + 1) {
 			int_name_length = tvb_get_uint8(tvb, offset);
+			if (int_name_length < 1) {
+				expert_add_info_format(pinfo, tf_object, &ei_icmp_ext_obj_len_invalid,
+						       "Invalid interface name sub-object length: 0 (minimum 1)");
+				return unknown_object;
+			}
 			int_name_object_tree = proto_tree_add_subtree(ext_object_tree, tvb,
 						 offset, int_name_length, ett_icmp_interface_name, NULL,
 						 "Interface Name Sub-Object");
 
 			proto_tree_add_item(int_name_object_tree, hf_icmp_int_info_name_length, tvb, offset, 1, ENC_BIG_ENDIAN);
 			offset += 1;
-		}
-		if (obj_end_offset >= offset + int_name_length) {
-			proto_tree_add_item(int_name_object_tree, hf_icmp_int_info_name_string, tvb, offset, int_name_length - 1, ENC_ASCII);
-			offset += int_name_length - 1;
+			if (obj_end_offset >= offset + int_name_length) {
+				proto_tree_add_item(int_name_object_tree, hf_icmp_int_info_name_string, tvb, offset, int_name_length - 1, ENC_ASCII);
+				offset += int_name_length - 1;
+			}
 		}
 	}
 	/* MTU Sub Object */
@@ -927,7 +934,17 @@ dissect_interface_identification_object(tvbuff_t * tvb, packet_info* pinfo, int 
 
 	switch(c_type) {
 		case ICMP_EXT_ECHO_IDENT_NAME:
-			proto_tree_add_item(ext_object_tree, hf_icmp_int_ident_name_string, tvb, offset, obj_length - 4, ENC_ASCII);
+			{
+				int name_len = (int)tvb_reported_length_remaining(tvb, offset);
+				if (obj_length < 4) {
+					name_len = 0;
+				} else if (name_len > obj_length - 4) {
+					name_len = obj_length - 4;
+				}
+				if (name_len > 0) {
+					proto_tree_add_item(ext_object_tree, hf_icmp_int_ident_name_string, tvb, offset, name_len, ENC_ASCII);
+				}
+			}
 			break;
 		case ICMP_EXT_ECHO_IDENT_INDEX:
 			proto_tree_add_item(ext_object_tree, hf_icmp_int_ident_index, tvb, offset, 4, ENC_BIG_ENDIAN);
@@ -1069,6 +1086,7 @@ dissect_icmp_extension(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, v
 		case INTERFACE_INFORMATION_OBJECT_CLASS:
 			unknown_object =
 			    dissect_interface_information_object(tvb,
+								 pinfo,
 								 offset,
 								 ext_object_tree,
 								 tf_object);
@@ -1501,6 +1519,20 @@ capture_icmp(const unsigned char *pd _U_, int offset _U_, int len _U_, capture_p
 	return true;
 }
 
+/* Dissect the IP datagram carried in an ICMP error. Restore the "we're
+ * inside an error packet" flag also if the embedded datagram throws. */
+static void
+call_ip_in_error_pkt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bool save_in_error_pkt)
+{
+	TRY {
+		call_dissector(ip_handle, tvb, pinfo, tree);
+	}
+	FINALLY {
+		pinfo->flags.in_error_pkt = save_in_error_pkt;
+	}
+	ENDTRY;
+}
+
 /*
  * RFC 792 for basic ICMP.
  * RFC 1191 for ICMP_FRAG_NEEDED (with MTU of next hop).
@@ -1846,7 +1878,15 @@ dissect_icmp(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void* data)
 			}
 		}
 
-		call_dissector(ip_handle, next_tvb, pinfo, icmp_tree);
+		if (save_in_error_pkt) {
+			/* An error message inside an error message; do not
+			   dissect the embedded datagram any further, to bound
+			   the nesting. */
+			ti = proto_tree_add_item(icmp_tree, hf_icmp_data, next_tvb, 0, -1, ENC_NA);
+			expert_add_info(pinfo, ti, &ei_icmp_nested_error);
+		} else {
+			call_ip_in_error_pkt(next_tvb, pinfo, icmp_tree, save_in_error_pkt);
+		}
 
 		/* Restore the "we're inside an error packet" flag. */
 		pinfo->flags.in_error_pkt = save_in_error_pkt;
@@ -1858,8 +1898,14 @@ dissect_icmp(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void* data)
 		    && (tvb_get_ntohs(tvb, 8 + 2) <= 128
 			|| favor_icmp_mpls_ext)) {
 			int ext_offset = MAX(icmp_original_dgram_length * 4, 128) + 8;
-			tvbuff_t * extension_tvb = tvb_new_subset_remaining(tvb, ext_offset);
-			dissect_icmp_extension(extension_tvb, pinfo, icmp_tree, NULL);
+			if ((unsigned)ext_offset >= tvb_reported_length(tvb)) {
+				proto_tree_add_expert_format(icmp_tree, pinfo, &ei_icmp_ext_obj_len_invalid, tvb, 5, 1,
+						"Original datagram length (%u words) places the extension structure beyond the end of the packet",
+						icmp_original_dgram_length);
+			} else {
+				tvbuff_t * extension_tvb = tvb_new_subset_remaining(tvb, ext_offset);
+				dissect_icmp_extension(extension_tvb, pinfo, icmp_tree, NULL);
+			}
 		}
 		break;
 	case ICMP_ECHOREPLY:
@@ -2497,6 +2543,7 @@ void proto_register_icmp(void)
 	};
 
 	static ei_register_info ei[] = {
+		{ &ei_icmp_nested_error, { "icmp.nested_error", PI_MALFORMED, PI_WARN, "ICMP error message nested inside an ICMP error message", EXPFILL }},
 		{ &ei_icmp_type_error, { "icmp.type.error", PI_RESPONSE_CODE, PI_NOTE, "Type indicates an error", EXPFILL }},
 		{ &ei_icmp_type_deprecated, { "icmp.type.deprecated", PI_DEPRECATED, PI_NOTE, "Type is deprecated", EXPFILL }},
 		{ &ei_icmp_resp_not_found, { "icmp.resp_not_found", PI_SEQUENCE, PI_WARN, "No response seen to ICMP request", EXPFILL }},

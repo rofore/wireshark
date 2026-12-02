@@ -83,6 +83,13 @@ public:
      */
     void setApplyActionVisible(bool visible);
 
+    /**
+     * @brief Records the expression currently in effect. While the field text
+     *        equals it, the apply action stays disabled. An empty string means
+     *        nothing is applied.
+     */
+    void setAppliedExpression(const QString &expression);
+
     /** @brief True when the apply action is present (explicit-apply mode). */
     bool isApplyActionVisible() const { return apply_visible_; }
 
@@ -155,25 +162,36 @@ protected:
      */
     void applyExpression();
 
+    /** @brief Event handler for changeEvents, e.g. QEvent::LanguageChange */
+    void changeEvent(QEvent *event) override;
+
+    /** @brief Re-syncs the inline insets once the style sheet has been applied. */
+    bool event(QEvent *event) override;
+
     /** @brief Paints the field, then the bookmark/apply zone dividers on top. */
     void paintEvent(QPaintEvent *event) override;
+
+    virtual void updateButtonTranslations();
+    virtual void updateTranslations();
 
 private:
     void rebuildBookmarkEntries(); /**< Refresh the dynamic bookmark section. */
     void populateHistoryMenu();    /**< (Re)fill the recent-list popup on show. */
-    void updateClearVisible();     /**< Clear button visible iff text non-empty. */
-    void updateApplyEnabled();     /**< Apply enabled iff non-empty and not Invalid. */
+    void updateClearVisible();     /**< Clear button visible iff text non-empty or a filter is applied. */
+    void updateApplyEnabled();     /**< Apply enabled iff the text differs from the applied expression and is not Invalid. */
     void updateRemoveEnabled();    /**< "Remove current" enabled on exact match. */
     void updateBookmarkState();    /**< Swap to the matching glyph when text is saved. */
     void updateInlineMargins();    /**< Reserve text margins for the shown inline buttons. */
     void rebuildInlineLayout();    /**< (Re)place the buttons for the current alignment. */
 
+    int inlineEdge() const;   /**< Inset (px) from the widget edge to the outermost buttons. */
     QMargins inlineMargins(); /**< Returns the left and right text margins needed to clear the buttons. */
 
     // Inline affordance buttons, placed by a QHBoxLayout inside the field and
     // sized by AdaptiveToolButton (tight box, zoom-aware glyph). paintEvent()
-    // uses their geometry to fence the icon zones off from the tint and to
-    // anchor the dividers. Parented to this line edit via the layout.
+    // fences the icon zones off from the tint and anchors the dividers using
+    // inlineMargins(), which mirrors the layout. Parented to this line edit
+    // via the layout.
     AdaptiveToolButton *bookmark_button_; /**< Leading; right edge ends the tinted area. */
     AdaptiveToolButton *clear_button_;    /**< Trailing; left edge starts the icon zone. */
     AdaptiveToolButton *history_button_;  /**< Trailing; left edge starts the icon zone. */
@@ -200,6 +218,7 @@ private:
     QConcatenateTablesProxyModel *completion_source_; /**< Widget-owned merge. */
 
     bool apply_visible_;         /**< Explicit-apply mode flag. */
+    QString applied_expression_; /**< Expression in effect; apply is disabled while text() matches it. */
     bool buttons_left_aligned_;  /**< Inline buttons clustered left vs right-anchored. */
 };
 

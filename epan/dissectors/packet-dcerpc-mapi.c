@@ -487,7 +487,7 @@ static int hf_mapi_AUX_PERF_CLIENTINFO_AdapterName;
 static int hf_mapi_AUX_PERF_CLIENTINFO_AdapterNameOffset;
 static int hf_mapi_AUX_PERF_CLIENTINFO_AdapterSpeed;
 static int hf_mapi_AUX_PERF_CLIENTINFO_ClientID;
-static int hf_mapi_AUX_PERF_CLIENTINFO_ClientIPMask;
+static int hf_mapi_AUX_PERF_CLIENTINFO_ClientIPMaskBytes;
 static int hf_mapi_AUX_PERF_CLIENTINFO_ClientIPMaskOffset;
 static int hf_mapi_AUX_PERF_CLIENTINFO_ClientIPMaskSize;
 static int hf_mapi_AUX_PERF_CLIENTINFO_ClientIPOffset;
@@ -8161,12 +8161,19 @@ mapi_dissect_struct_response(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info
 	{
 		add_new_data_source(pinfo, decrypted_tvb, "Decrypted MAPI Response");
 		tree = proto_tree_add_subtree(tree, decrypted_tvb, 0, size, ett_mapi_mapi_response, NULL, "Decrypted MAPI Response PDU");
-		pdu_len = tvb_get_letohs(decrypted_tvb, 0);
-		proto_tree_add_uint(tree, hf_mapi_mapi_response_length, decrypted_tvb, 0, sizeof(uint16_t), pdu_len);
-		proto_tree_add_item(tree, hf_mapi_decrypted_data, decrypted_tvb, sizeof(uint16_t), pdu_len - sizeof(uint16_t), ENC_NA);
-		/* analyze contents */
-		mapi_dissect_element_response_rpcResponse(decrypted_tvb, sizeof(uint16_t), pinfo, tree, di, drep);
-		mapi_dissect_element_handles_cnf(decrypted_tvb, pdu_len, pinfo, tree, di, hf_mapi_mapi_response_handles, drep);
+		if (size >= sizeof(uint16_t)) {
+			proto_item *len_item;
+			pdu_len = tvb_get_letohs(decrypted_tvb, 0);
+			len_item = proto_tree_add_uint(tree, hf_mapi_mapi_response_length, decrypted_tvb, 0, sizeof(uint16_t), pdu_len);
+			if (pdu_len >= sizeof(uint16_t)) {
+				proto_tree_add_item(tree, hf_mapi_decrypted_data, decrypted_tvb, sizeof(uint16_t), pdu_len - sizeof(uint16_t), ENC_NA);
+				/* analyze contents */
+				mapi_dissect_element_response_rpcResponse(decrypted_tvb, sizeof(uint16_t), pinfo, tree, di, drep);
+				mapi_dissect_element_handles_cnf(decrypted_tvb, pdu_len, pinfo, tree, di, hf_mapi_mapi_response_handles, drep);
+			} else {
+				proto_item_append_text(len_item, " (invalid, less than 2)");
+			}
+		}
 	}
 	if (di->call_data->flags & DCERPC_IS_NDR64) {
 		ALIGN_TO_5_BYTES;
@@ -8211,22 +8218,42 @@ mapi_dissect_element_EcDoRpcExt2_rgbAuxOut_(tvbuff_t *tvb _U_, unsigned offset _
 {
 	return dissect_ndr_ucvarray_block(tvb, offset, pinfo, tree, di, drep, &dissect_EcDoRpcExt2_AuxInfoOut);
 }
+/*
+ * The extent of the AUX_HEADER being dissected, set by
+ * mapi_dissect_struct_AUX_HEADER(). The offsets in AUX_PERF_CLIENTINFO are
+ * relative to the start of the AUX_HEADER and must lie inside it.
+ */
+static unsigned mapi_aux_start;
+static unsigned mapi_aux_end;
+static bool
+mapi_aux_range(unsigned data_start, uint16_t off, unsigned len, unsigned *abs_off)
+{
+	uint64_t a = (uint64_t)mapi_aux_start + off;
+	if (off == 0 || a < data_start || a + len > mapi_aux_end)
+		return false;
+	*abs_off = (unsigned)a;
+	return true;
+}
 unsigned
 mapi_dissect_struct_AUX_PERF_CLIENTINFO(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *parent_tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_, int hf_index _U_, uint32_t param _U_)
 {
 	proto_item *item = NULL;
 	proto_tree *tree = NULL;
 	bool oldalign = di->no_align;
-	unsigned old_offset, cur_end_offset;
-	uint16_t MachineNameOffset;
-	uint16_t UserNameOffset;
-	uint16_t ClientIPSize;
-	uint16_t ClientIPOffset;
-	uint16_t ClientIPMaskSize;
-	uint16_t ClientIPMaskOffset;
-	uint16_t AdapterNameOffset;
-	uint16_t MacAddressSize;
-	uint16_t MacAddressOffset;
+	unsigned old_offset = 0;
+	unsigned cur_end_offset = 0;
+	uint16_t MachineNameOffset = 0;
+	uint16_t UserNameOffset = 0;
+	uint16_t ClientIPSize = 0;
+	uint16_t ClientIPOffset = 0;
+	uint16_t ClientIPMaskSize = 0;
+	uint16_t ClientIPMaskOffset = 0;
+	uint16_t AdapterNameOffset = 0;
+	uint16_t MacAddressSize = 0;
+	uint16_t MacAddressOffset = 0;
+	unsigned data_start;
+	unsigned abs_off = 0;
+	tvbuff_t *str_tvb = tvb;
 	di->no_align = true;
 	old_offset = offset;
 	if (parent_tree) {
@@ -8246,42 +8273,47 @@ mapi_dissect_struct_AUX_PERF_CLIENTINFO(tvbuff_t *tvb _U_, unsigned offset _U_, 
 	offset = PIDL_dissect_uint16_val(tvb, offset, pinfo, tree, di, drep, hf_mapi_AUX_PERF_CLIENTINFO_MacAddressOffset, 0, &MacAddressOffset);
 	offset = mapi_dissect_element_AUX_PERF_CLIENTINFO_ClientMode(tvb, offset, pinfo, tree, di, drep);
 	offset = mapi_dissect_element_AUX_PERF_CLIENTINFO_Reserved(tvb, offset, pinfo, tree, di, drep);
-	if (MachineNameOffset > 0){
-		cur_end_offset = dissect_null_term_wstring(tvb, MachineNameOffset, pinfo, tree, drep, hf_mapi_AUX_PERF_CLIENTINFO_MachineName , 0);
+	/* Everything that follows must be inside the AUX_HEADER. Strings are
+	 * searched for their terminator inside it only. */
+	data_start = offset;
+	if (mapi_aux_end > 0 && mapi_aux_end <= tvb_reported_length(tvb))
+		str_tvb = tvb_new_subset_length(tvb, 0, mapi_aux_end);
+	if (mapi_aux_range(data_start, MachineNameOffset, 2, &abs_off)){
+		cur_end_offset = dissect_null_term_wstring(str_tvb, abs_off, pinfo, tree, drep, hf_mapi_AUX_PERF_CLIENTINFO_MachineName , 0);
 		if (cur_end_offset > offset)
 			offset = cur_end_offset;
 	}
-	if (UserNameOffset > 0){
-		cur_end_offset = dissect_null_term_wstring(tvb, UserNameOffset, pinfo, tree, drep, hf_mapi_AUX_PERF_CLIENTINFO_UserName , 0);
+	if (mapi_aux_range(data_start, UserNameOffset, 2, &abs_off)){
+		cur_end_offset = dissect_null_term_wstring(str_tvb, abs_off, pinfo, tree, drep, hf_mapi_AUX_PERF_CLIENTINFO_UserName , 0);
 		if (cur_end_offset > offset)
 			offset = cur_end_offset;
 	}
-	if (ClientIPOffset > 0 && ClientIPSize > 0){
+	if (ClientIPSize > 0 && mapi_aux_range(data_start, ClientIPOffset, ClientIPSize, &abs_off)){
 		if(ClientIPSize == 4){
-			proto_tree_add_item(tree, hf_mapi_AUX_PERF_CLIENTINFO_ClientIPV4, tvb, ClientIPOffset, 4, ENC_BIG_ENDIAN);
+			proto_tree_add_item(tree, hf_mapi_AUX_PERF_CLIENTINFO_ClientIPV4, tvb, abs_off, 4, ENC_BIG_ENDIAN);
 		} else if(ClientIPSize == 16){
-			proto_tree_add_item(tree, hf_mapi_AUX_PERF_CLIENTINFO_ClientIPV6, tvb, ClientIPOffset, 16, ENC_NA);
+			proto_tree_add_item(tree, hf_mapi_AUX_PERF_CLIENTINFO_ClientIPV6, tvb, abs_off, 16, ENC_NA);
 		}
-		cur_end_offset = ClientIPOffset + ClientIPSize;
+		cur_end_offset = abs_off + ClientIPSize;
 		if (cur_end_offset > offset)
 			offset = cur_end_offset;
 	}
-	if (ClientIPMaskOffset > 0 && ClientIPMaskSize > 0){
-		for (int i = 0; i < ClientIPMaskSize; i++)
-			cur_end_offset = PIDL_dissect_uint8(tvb, ClientIPMaskOffset+i, pinfo, tree, di, drep, hf_mapi_AUX_PERF_CLIENTINFO_ClientIPMask, 0);
+	if (ClientIPMaskSize > 0 && mapi_aux_range(data_start, ClientIPMaskOffset, ClientIPMaskSize, &abs_off)){
+		proto_tree_add_item(tree, hf_mapi_AUX_PERF_CLIENTINFO_ClientIPMaskBytes, tvb, abs_off, ClientIPMaskSize, ENC_NA);
+		cur_end_offset = abs_off + ClientIPMaskSize;
 		if (cur_end_offset > offset)
 			offset = cur_end_offset;
 	}
-	if (AdapterNameOffset > 0){
-		cur_end_offset = dissect_null_term_wstring(tvb, AdapterNameOffset, pinfo, tree, drep, hf_mapi_AUX_PERF_CLIENTINFO_AdapterName , 0);
+	if (mapi_aux_range(data_start, AdapterNameOffset, 2, &abs_off)){
+		cur_end_offset = dissect_null_term_wstring(str_tvb, abs_off, pinfo, tree, drep, hf_mapi_AUX_PERF_CLIENTINFO_AdapterName , 0);
 		if (cur_end_offset > offset)
 			offset = cur_end_offset;
 	}
-	if (MacAddressOffset > 0 && MacAddressSize > 0){
+	if (MacAddressSize > 0 && mapi_aux_range(data_start, MacAddressOffset, MacAddressSize, &abs_off)){
 		if(MacAddressSize == 6){
-			proto_tree_add_item(tree, hf_mapi_AUX_PERF_CLIENTINFO_MacAddressEther, tvb, MacAddressOffset, 6, ENC_NA);
+			proto_tree_add_item(tree, hf_mapi_AUX_PERF_CLIENTINFO_MacAddressEther, tvb, abs_off, 6, ENC_NA);
 		}
-		cur_end_offset = MacAddressOffset + MacAddressSize;
+		cur_end_offset = abs_off + MacAddressSize;
 		if (cur_end_offset > offset)
 			offset = cur_end_offset;
 	}
@@ -8326,6 +8358,7 @@ mapi_dissect_struct_AUX_HEADER(tvbuff_t *tvb _U_, unsigned offset _U_, packet_in
 	proto_item *item = NULL;
 	proto_tree *tree = NULL;
 	bool oldalign = di->no_align;
+	unsigned hdr_start = offset;
 	di->no_align = true;
 	if (parent_tree) {
 		item = proto_tree_add_item(parent_tree, hf_index, tvb, offset, -1, ENC_NA);
@@ -8334,10 +8367,21 @@ mapi_dissect_struct_AUX_HEADER(tvbuff_t *tvb _U_, unsigned offset _U_, packet_in
 	offset = PIDL_dissect_uint16_val(tvb, offset, pinfo, tree, di, drep, hf_mapi_AUX_HEADER_Size, 0, &auxSize);
 	offset = mapi_dissect_element_AUX_HEADER_Version(tvb, offset, pinfo, tree, di, drep, &Version);
 	offset = mapi_dissect_AUX_HEADER_TYPE_ENUM(tvb, offset, pinfo, tree, di, drep, Version, hf_mapi_AUX_HEADER_hdrType, &hdrType);
-	offset = mapi_dissect_AUX_DATA(tvb, offset, pinfo, tree, di, drep, Version, hf_mapi_AUX_HEADER_AuxData, hdrType);
+	/* Size includes the 4 octets of the header itself. */
+	if (auxSize < 4) {
+		proto_item_append_text(item, " (invalid size)");
+		auxSize = 4;
+	} else {
+		mapi_aux_start = hdr_start;
+		mapi_aux_end = hdr_start + auxSize;
+		mapi_dissect_AUX_DATA(tvb, offset, pinfo, tree, di, drep, Version, hf_mapi_AUX_HEADER_AuxData, hdrType);
+		mapi_aux_start = 0;
+		mapi_aux_end = 0;
+	}
 	proto_item_set_len(item, auxSize);
 	di->no_align = oldalign;
-	return offset;
+	/* The next header starts after this one, as given by its size. */
+	return hdr_start + auxSize;
 }
 unsigned
 mapi_dissect_struct_EcDoRpcMapiRequest(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, proto_tree *parent_tree, dcerpc_info* di, uint8_t *drep, int hf_index, uint32_t param)
@@ -8384,12 +8428,19 @@ mapi_dissect_struct_request(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, 
 	{
 		add_new_data_source(pinfo, decrypted_tvb, "Decrypted MAPI Request");
 		tree = proto_tree_add_subtree(tree, decrypted_tvb, 0, size, ett_mapi_mapi_request, NULL, "Decrypted MAPI Request PDU");
-		pdu_len = tvb_get_letohs(decrypted_tvb, 0);
-		proto_tree_add_uint(tree, hf_mapi_mapi_request_length, decrypted_tvb, 0, 2, pdu_len);
-		proto_tree_add_item(tree, hf_mapi_decrypted_data, decrypted_tvb, 2, pdu_len - 2, ENC_NA);
-		/* analyze contents */
-		mapi_dissect_element_request_rpcRequest(decrypted_tvb, 2, pinfo, tree, di, drep);
-		mapi_dissect_element_handles_cnf(decrypted_tvb, pdu_len, pinfo, tree, di, hf_mapi_mapi_request_handles, drep);
+		if (size >= 2) {
+			proto_item *len_item;
+			pdu_len = tvb_get_letohs(decrypted_tvb, 0);
+			len_item = proto_tree_add_uint(tree, hf_mapi_mapi_request_length, decrypted_tvb, 0, 2, pdu_len);
+			if (pdu_len >= 2) {
+				proto_tree_add_item(tree, hf_mapi_decrypted_data, decrypted_tvb, 2, pdu_len - 2, ENC_NA);
+				/* analyze contents */
+				mapi_dissect_element_request_rpcRequest(decrypted_tvb, 2, pinfo, tree, di, drep);
+				mapi_dissect_element_handles_cnf(decrypted_tvb, pdu_len, pinfo, tree, di, hf_mapi_mapi_request_handles, drep);
+			} else {
+				proto_item_append_text(len_item, " (invalid, less than 2)");
+			}
+		}
 	}
 	if (di->call_data->flags & DCERPC_IS_NDR64) {
 		ALIGN_TO_5_BYTES;
@@ -8439,6 +8490,7 @@ uint32_size_uint8_buffer(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, pro
 {
 	uint32_t size= 0;
 	offset = PIDL_dissect_uint32_val(tvb, offset, pinfo, parent_tree, di, drep, hf_size_index, param, &size);
+	tvb_ensure_bytes_exist64(tvb, offset, size);
 	proto_tree_add_item(parent_tree, hf_buffer_index, tvb, offset, size, ENC_NA);
 	return offset+size;
 }
@@ -8546,7 +8598,7 @@ mapi_dissect_struct_Logon_repl(tvbuff_t *tvb _U_, unsigned offset _U_, packet_in
 	proto_tree *tree = NULL;
 	bool oldalign = di->no_align;
 	int old_offset= offset;
-	uint32_t returnValue;
+	uint32_t returnValue = 0;
 	di->no_align = true;
 	if (parent_tree) {
 		item = proto_tree_add_item(parent_tree, hf_index, tvb, offset, -1, ENC_NA);
@@ -8630,26 +8682,33 @@ unsigned dissect_RPC_HEADER_EXT(tvbuff_t *tvb, unsigned offset, packet_info *pin
 	bool xored = RHEF_XorMagic == (flags & RHEF_XorMagic);
 	if (!last){
 		// TODO: Currently we don't support multiple buffers of RPC_HEADER_EXT.
-		return offset;
+		return offset + compressedSize;
 	}
 	if (compressed && xored){
 		// TODO: Currently we don't support both compressed and Xored
-		return offset;
+		return offset + compressedSize;
 	}
+	/* The decompressed size is known from the header: do not
+	 * decompress more than that. */
 	if (compressed){
-		*ppUncomp_tvb= tvb_child_uncompress_lz77(tvb, tvb, offset, compressedSize);
-	} else if (xored){
-		*ppUncomp_tvb= mapi_deobfuscate(tvb, offset, pinfo, uncompressedSize);
-	} else if (!compressed && !xored) {
-		*ppUncomp_tvb = tvb_new_subset_length(tvb, offset, uncompressedSize);
-	} else {
-		return offset;
+		*ppUncomp_tvb= tvb_child_uncompress_lz77_max(tvb, tvb, offset, compressedSize, uncompressedSize);
+	} else if (compressedSize == uncompressedSize) {
+		/* Without compression Size and SizeActual are the same. */
+		if (xored) {
+			*ppUncomp_tvb= mapi_deobfuscate(tvb, offset, pinfo, uncompressedSize);
+		} else {
+			*ppUncomp_tvb = tvb_new_subset_length(tvb, offset, uncompressedSize);
+		}
 	}
+	/* Skip the payload in all cases, so that the fields after it are
+	 * not read from inside the payload. */
+	offset += compressedSize;
 	if (!(*ppUncomp_tvb) || tvb_reported_length(*ppUncomp_tvb) != uncompressedSize) {
 		*ppUncomp_tvb= NULL;
+		proto_item_append_text(rpcItem, " (invalid or undecodable data)");
+		proto_item_set_len(rpcItem, offset-old_offset);
 		return offset;
 	}
-	offset += compressedSize;
 	proto_item_set_len(rpcItem, offset-old_offset);
 	return offset;
 }
@@ -8708,7 +8767,7 @@ mapi_dissect_RgbInOut(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, proto_
 	add_new_data_source(pinfo, uncomp_tvb, di->ptype == PDU_REQ ? "Decrypted MAPI ROPIn PDU" : "Decrypted MAPI ROPOut PDU");
 	{
 		int uncompressed_offset= 0;
-		uint16_t total_length;
+		uint16_t total_length = 0;
 		item = proto_tree_add_item(tree, di->ptype == PDU_REQ ? hf_mapi_RgbIn_ropIn : hf_mapi_RgbOut_ropOut, uncomp_tvb, 0, tvb_reported_length(uncomp_tvb), ENC_NA);
 		tree = proto_item_add_subtree(item, di->ptype == PDU_REQ ? ett_mapi_RgbIn : ett_mapi_RgbOut);
 		uncompressed_offset = PIDL_dissect_uint16_val(uncomp_tvb, uncompressed_offset, pinfo, tree, di, drep, di->ptype == PDU_REQ ? hf_mapi_ROPInputBuffer_ropSize : hf_mapi_ROPOutputBuffer_ropSize, 0, &total_length);
@@ -12707,7 +12766,9 @@ mapi_dissect_struct_MV_LONG_STRUCT(tvbuff_t *tvb _U_, unsigned offset _U_, packe
 static unsigned
 mapi_dissect_element_LPSTR_lppszA(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_mapi_LPSTR_lppszA , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_mapi_LPSTR_lppszA , 0);
+	}
 
 	return offset;
 }
@@ -12810,7 +12871,9 @@ mapi_dissect_struct_SLPSTRArray(tvbuff_t *tvb _U_, unsigned offset _U_, packet_i
 static unsigned
 mapi_dissect_element_LPWSTR_lppszW(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_mapi_LPWSTR_lppszW , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_mapi_LPWSTR_lppszW , 0);
+	}
 
 	return offset;
 }
@@ -14904,7 +14967,9 @@ mapi_dissect_element_OpenFolder_Replicas_Servers(tvbuff_t *tvb _U_, unsigned off
 static unsigned
 mapi_dissect_element_OpenFolder_Replicas_Servers_(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_OpenFolder_Replicas_Servers , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_OpenFolder_Replicas_Servers , 0);
+	}
 
 	return offset;
 }
@@ -15184,7 +15249,9 @@ mapi_dissect_enum_StringType(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info
 static unsigned
 mapi_dissect_element_String_lpszA(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_String_lpszA , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_String_lpszA , 0);
+	}
 
 	return offset;
 }
@@ -15192,7 +15259,9 @@ mapi_dissect_element_String_lpszA(tvbuff_t *tvb _U_, unsigned offset _U_, packet
 static unsigned
 mapi_dissect_element_String_lpszW_reduced(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_String_lpszW_reduced , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_String_lpszW_reduced , 0);
+	}
 
 	return offset;
 }
@@ -15200,7 +15269,9 @@ mapi_dissect_element_String_lpszW_reduced(tvbuff_t *tvb _U_, unsigned offset _U_
 static unsigned
 mapi_dissect_element_String_lpszW(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_String_lpszW , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_String_lpszW , 0);
+	}
 
 	return offset;
 }
@@ -15516,7 +15587,9 @@ mapi_dissect_element_RecipExchange_addr_type(tvbuff_t *tvb _U_, unsigned offset 
 static unsigned
 mapi_dissect_element_RecipExchange_username(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_RecipExchange_username , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_RecipExchange_username , 0);
+	}
 
 	return offset;
 }
@@ -15645,7 +15718,9 @@ mapi_dissect_recipient_type(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info 
 static unsigned
 mapi_dissect_element_recipient_SimpleDisplayName_lpszA(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_recipient_SimpleDisplayName_lpszA , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_recipient_SimpleDisplayName_lpszA , 0);
+	}
 
 	return offset;
 }
@@ -15653,7 +15728,9 @@ mapi_dissect_element_recipient_SimpleDisplayName_lpszA(tvbuff_t *tvb _U_, unsign
 static unsigned
 mapi_dissect_element_recipient_SimpleDisplayName_lpszW(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_recipient_SimpleDisplayName_lpszW , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_recipient_SimpleDisplayName_lpszW , 0);
+	}
 
 	return offset;
 }
@@ -15704,7 +15781,9 @@ mapi_dissect_recipient_SimpleDisplayName(tvbuff_t *tvb _U_, unsigned offset _U_,
 static unsigned
 mapi_dissect_element_recipient_TransmittableDisplayName_lpszA(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_recipient_TransmittableDisplayName_lpszA , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_recipient_TransmittableDisplayName_lpszA , 0);
+	}
 
 	return offset;
 }
@@ -15712,7 +15791,9 @@ mapi_dissect_element_recipient_TransmittableDisplayName_lpszA(tvbuff_t *tvb _U_,
 static unsigned
 mapi_dissect_element_recipient_TransmittableDisplayName_lpszW(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_recipient_TransmittableDisplayName_lpszW , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_recipient_TransmittableDisplayName_lpszW , 0);
+	}
 
 	return offset;
 }
@@ -15767,7 +15848,9 @@ mapi_dissect_recipient_TransmittableDisplayName(tvbuff_t *tvb _U_, unsigned offs
 static unsigned
 mapi_dissect_element_recipient_DisplayName_lpszA(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_recipient_DisplayName_lpszA , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_recipient_DisplayName_lpszA , 0);
+	}
 
 	return offset;
 }
@@ -15775,7 +15858,9 @@ mapi_dissect_element_recipient_DisplayName_lpszA(tvbuff_t *tvb _U_, unsigned off
 static unsigned
 mapi_dissect_element_recipient_DisplayName_lpszW(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_recipient_DisplayName_lpszW , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_recipient_DisplayName_lpszW , 0);
+	}
 
 	return offset;
 }
@@ -15824,7 +15909,9 @@ mapi_dissect_recipient_DisplayName(tvbuff_t *tvb _U_, unsigned offset _U_, packe
 static unsigned
 mapi_dissect_element_recipient_EmailAddress_lpszA(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_recipient_EmailAddress_lpszA , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_recipient_EmailAddress_lpszA , 0);
+	}
 
 	return offset;
 }
@@ -15832,7 +15919,9 @@ mapi_dissect_element_recipient_EmailAddress_lpszA(tvbuff_t *tvb _U_, unsigned of
 static unsigned
 mapi_dissect_element_recipient_EmailAddress_lpszW(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_recipient_EmailAddress_lpszW , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_recipient_EmailAddress_lpszW , 0);
+	}
 
 	return offset;
 }
@@ -21917,7 +22006,9 @@ mapi_dissect_enum_FOLDER_STRING(tvbuff_t *tvb _U_, unsigned offset _U_, packet_i
 static unsigned
 mapi_dissect_element_LPTSTR_lpszA(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_LPTSTR_lpszA , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_LPTSTR_lpszA , 0);
+	}
 
 	return offset;
 }
@@ -21925,7 +22016,9 @@ mapi_dissect_element_LPTSTR_lpszA(tvbuff_t *tvb _U_, unsigned offset _U_, packet
 static unsigned
 mapi_dissect_element_LPTSTR_lpszW(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_LPTSTR_lpszW , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_LPTSTR_lpszW , 0);
+	}
 
 	return offset;
 }
@@ -23358,7 +23451,9 @@ mapi_dissect_element_SetReceiveFolder_req_fid(tvbuff_t *tvb _U_, unsigned offset
 static unsigned
 mapi_dissect_element_SetReceiveFolder_req_lpszMessageClass(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_SetReceiveFolder_req_lpszMessageClass , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_SetReceiveFolder_req_lpszMessageClass , 0);
+	}
 
 	return offset;
 }
@@ -23451,7 +23546,9 @@ mapi_dissect_element_GetReceiveFolder_req_InputHandleIndex(tvbuff_t *tvb _U_, un
 static unsigned
 mapi_dissect_element_GetReceiveFolder_req_MessageClass(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_GetReceiveFolder_req_MessageClass , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_GetReceiveFolder_req_MessageClass , 0);
+	}
 
 	return offset;
 }
@@ -23505,7 +23602,9 @@ mapi_dissect_element_GetReceiveFolder_repl_folder_id(tvbuff_t *tvb _U_, unsigned
 static unsigned
 mapi_dissect_element_GetReceiveFolder_repl_MessageClass(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_GetReceiveFolder_repl_MessageClass , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_GetReceiveFolder_repl_MessageClass , 0);
+	}
 
 	return offset;
 }
@@ -23797,7 +23896,9 @@ mapi_dissect_bitmap_MsgFlags(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info
 static unsigned
 mapi_dissect_element_MessageClass_lpszA(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_MessageClass_lpszA , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_MessageClass_lpszA , 0);
+	}
 
 	return offset;
 }
@@ -23805,7 +23906,9 @@ mapi_dissect_element_MessageClass_lpszA(tvbuff_t *tvb _U_, unsigned offset _U_, 
 static unsigned
 mapi_dissect_element_MessageClass_lpszW(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_MessageClass_lpszW , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_MessageClass_lpszW , 0);
+	}
 
 	return offset;
 }
@@ -27593,7 +27696,9 @@ mapi_dissect_struct_AbortSubmit_repl(tvbuff_t *tvb _U_, unsigned offset _U_, pac
 static unsigned
 mapi_dissect_element_Folder_name_lpszA(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_Folder_name_lpszA , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_Folder_name_lpszA , 0);
+	}
 
 	return offset;
 }
@@ -27601,7 +27706,9 @@ mapi_dissect_element_Folder_name_lpszA(tvbuff_t *tvb _U_, unsigned offset _U_, p
 static unsigned
 mapi_dissect_element_Folder_name_lpszW(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_Folder_name_lpszW , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_Folder_name_lpszW , 0);
+	}
 
 	return offset;
 }
@@ -29290,7 +29397,9 @@ mapi_dissect_element_GetOwningServers_repl_OwningServers(tvbuff_t *tvb _U_, unsi
 static unsigned
 mapi_dissect_element_GetOwningServers_repl_OwningServers_(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_GetOwningServers_repl_OwningServers , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_GetOwningServers_repl_OwningServers , 0);
+	}
 
 	return offset;
 }
@@ -31070,7 +31179,9 @@ mapi_dissect_element_TransportNewMail_req_FolderId(tvbuff_t *tvb _U_, unsigned o
 static unsigned
 mapi_dissect_element_TransportNewMail_req_MessageClass(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_TransportNewMail_req_MessageClass , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_TransportNewMail_req_MessageClass , 0);
+	}
 
 	return offset;
 }
@@ -31298,7 +31409,9 @@ mapi_dissect_element_name_NameSize(tvbuff_t *tvb _U_, unsigned offset _U_, packe
 static unsigned
 mapi_dissect_element_name_Name(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_mapi_name_Name , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_mapi_name_Name , 0);
+	}
 
 	return offset;
 }
@@ -33580,7 +33693,9 @@ mapi_dissect_element_ReceiveFolder_fid(tvbuff_t *tvb _U_, unsigned offset _U_, p
 static unsigned
 mapi_dissect_element_ReceiveFolder_lpszMessageClass(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_ReceiveFolder_lpszMessageClass , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_ReceiveFolder_lpszMessageClass , 0);
+	}
 
 	return offset;
 }
@@ -34119,7 +34234,9 @@ mapi_dissect_element_OptionsData_req_InputHandleIndex(tvbuff_t *tvb _U_, unsigne
 static unsigned
 mapi_dissect_element_OptionsData_req_AddressType(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_OptionsData_req_AddressType , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_OptionsData_req_AddressType , 0);
+	}
 
 	return offset;
 }
@@ -34175,7 +34292,9 @@ mapi_dissect_struct_OptionsData_req(tvbuff_t *tvb _U_, unsigned offset _U_, pack
 static unsigned
 mapi_dissect_element_OptionsData_HelpFileName_HelpFileName(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_OptionsData_HelpFileName_HelpFileName , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_OptionsData_HelpFileName_HelpFileName , 0);
+	}
 
 	return offset;
 }
@@ -37050,7 +37169,9 @@ mapi_dissect_element_Logon_req_EssdnSize(tvbuff_t *tvb _U_, unsigned offset _U_,
 static unsigned
 mapi_dissect_element_Logon_req_EssDN(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_Logon_req_EssDN , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_Logon_req_EssDN , 0);
+	}
 
 	return offset;
 }
@@ -37214,7 +37335,9 @@ mapi_dissect_element_Logon_repl_ServerNameSize(tvbuff_t *tvb _U_, unsigned offse
 static unsigned
 mapi_dissect_element_Logon_repl_ServerName(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_Logon_repl_ServerName , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_string(tvb, offset, pinfo, tree, drep, hf_mapi_Logon_repl_ServerName , 0);
+	}
 
 	return offset;
 }
@@ -40793,7 +40916,9 @@ mapi_dissect_element_AUX_PERF_SERVERINFO_ServerNameOffset(tvbuff_t *tvb _U_, uns
 static unsigned
 mapi_dissect_element_AUX_PERF_SERVERINFO_ServerDN(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_AUX_PERF_SERVERINFO_ServerDN , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_AUX_PERF_SERVERINFO_ServerDN , 0);
+	}
 
 	return offset;
 }
@@ -40801,7 +40926,9 @@ mapi_dissect_element_AUX_PERF_SERVERINFO_ServerDN(tvbuff_t *tvb _U_, unsigned of
 static unsigned
 mapi_dissect_element_AUX_PERF_SERVERINFO_ServerName(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_AUX_PERF_SERVERINFO_ServerName , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_AUX_PERF_SERVERINFO_ServerName , 0);
+	}
 
 	return offset;
 }
@@ -42076,7 +42203,9 @@ mapi_dissect_element_AUX_PERF_PROCESSINFO_Reserved2(tvbuff_t *tvb _U_, unsigned 
 static unsigned
 mapi_dissect_element_AUX_PERF_PROCESSINFO_ProcessName(tvbuff_t *tvb _U_, unsigned offset _U_, packet_info *pinfo _U_, proto_tree *tree _U_, dcerpc_info* di _U_, uint8_t *drep _U_)
 {
-	offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_AUX_PERF_PROCESSINFO_ProcessName , 0);
+	if (!di->conformant_run) {
+		offset = dissect_null_term_wstring(tvb, offset, pinfo, tree, drep, hf_mapi_AUX_PERF_PROCESSINFO_ProcessName , 0);
+	}
 
 	return offset;
 }
@@ -45572,8 +45701,8 @@ void proto_register_dcerpc_mapi(void)
 	  { "AdapterSpeed", "mapi.AUX_PERF_CLIENTINFO.AdapterSpeed", FT_UINT32, BASE_DEC, NULL, 0, NULL, HFILL }},
 	{ &hf_mapi_AUX_PERF_CLIENTINFO_ClientID,
 	  { "ClientID", "mapi.AUX_PERF_CLIENTINFO.ClientID", FT_UINT16, BASE_DEC, NULL, 0, NULL, HFILL }},
-	{ &hf_mapi_AUX_PERF_CLIENTINFO_ClientIPMask,
-	  { "ClientIPMask", "mapi.AUX_PERF_CLIENTINFO.ClientIPMask", FT_UINT8, BASE_DEC, NULL, 0, NULL, HFILL }},
+	{ &hf_mapi_AUX_PERF_CLIENTINFO_ClientIPMaskBytes,
+	  { "ClientIPMask", "mapi.AUX_PERF_CLIENTINFO.ClientIPMask", FT_BYTES, BASE_NONE, NULL, 0, "NULL", HFILL }},
 	{ &hf_mapi_AUX_PERF_CLIENTINFO_ClientIPMaskOffset,
 	  { "ClientIPMaskOffset", "mapi.AUX_PERF_CLIENTINFO.ClientIPMaskOffset", FT_UINT16, BASE_DEC, NULL, 0, NULL, HFILL }},
 	{ &hf_mapi_AUX_PERF_CLIENTINFO_ClientIPMaskSize,

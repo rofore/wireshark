@@ -49,7 +49,6 @@
 #include <wsutil/wslog.h>
 #include <wsutil/ws_assert.h>
 #include <wsutil/strtoi.h>
-#include <cli_main.h>
 #include <wsutil/version_info.h>
 #include <wiretap/wtap_opttypes.h>
 
@@ -168,7 +167,7 @@ static bool print_details;     /* true if we're to print packet details informat
 static bool print_hex;         /* true if we're to print hex/ascii information */
 static bool line_buffered;
 static bool quiet;
-static bool really_quiet;
+//static bool really_quiet;
 static char* delimiter_char = " ";
 static bool dissect_color;
 static unsigned hexdump_source_option = HEXDUMP_SOURCE_MULTI; /* Default - Enable legacy multi-source mode */
@@ -192,8 +191,6 @@ static const char *separator = "";
 
 /* Per-file comments to be added to the output file. */
 static GPtrArray *capture_comments;
-
-static bool prefs_loaded;
 
 static void reset_epan_mem(capture_file *cf, epan_dissect_t *edt, bool tree, bool visual);
 
@@ -759,7 +756,7 @@ about_folders(void)
     /* SMI MIBs/PIBs */
     path = oid_get_default_mib_path(application_configuration_environment_prefix());
 
-    resultArray = g_strsplit(path, G_SEARCHPATH_SEPARATOR_S, 20);
+    resultArray = g_strsplit(path, G_SEARCHPATH_SEPARATOR_S, 0);
 
     for(i = 0; resultArray[i]; i++)
         printf("%-21s\t%s\n", "MIB/PIB path:", g_strstrip(resultArray[i]));
@@ -1081,7 +1078,13 @@ main(int argc, char *argv[])
     while ((opt = ws_getopt_long(argc, argv, optstring, long_options, NULL)) != -1) {
         switch (opt) {
             case 'C':        /* Configuration Profile */
-                profile_name = g_strdup(ws_optarg);
+                g_free(profile_name);
+                profile_name = profile_canonical_name(ws_optarg);
+                if (profile_name == NULL) {
+                    cmdarg_err("Configuration Profile \"%s\" does not exist", ws_optarg);
+                    exit_status = WS_EXIT_INVALID_OPTION;
+                    goto clean_exit;
+                }
                 break;
             case LONGOPT_GLOBAL_PROFILE:
                 use_global_profile = true;
@@ -1218,7 +1221,6 @@ main(int argc, char *argv[])
 
     /* Load libwireshark settings from the current profile. */
     prefs_p = epan_load_settings();
-    prefs_loaded = true;
 
     cap_file_init(&cfile);
 
@@ -1441,7 +1443,7 @@ main(int argc, char *argv[])
                 break;
             case 'Q':        /* Really quiet */
                 quiet = true;
-                really_quiet = true;
+                // really_quiet = true;
                 break;
             case 'r':
                 /* already processed; just ignore it now */
@@ -2269,6 +2271,13 @@ strato_epan_new(capture_file *cf)
         NULL,
         NULL,
         NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
     };
 
     return epan_new(&cf->provider, &funcs);
@@ -2504,7 +2513,6 @@ process_cap_file_first_pass(capture_file *cf, int max_packet_count,
                 break;
             }
         }
-        wtap_rec_reset(&rec);
     }
     if (*err != 0)
         status = PASS_READ_ERROR;
@@ -2766,7 +2774,6 @@ process_cap_file_second_pass(capture_file *cf, wtap_dumper *pdh,
                 }
             }
         }
-        wtap_rec_reset(&rec);
     }
 
     if (edt)
@@ -2902,7 +2909,6 @@ process_cap_file_single_pass(capture_file *cf, wtap_dumper *pdh,
             *err = 0; /* This is not an error */
             break;
         }
-        wtap_rec_reset(&rec);
     }
     if (status == PASS_SUCCEEDED) {
         if (*err != 0) {
@@ -3357,7 +3363,7 @@ write_preamble(capture_file *cf)
 
         case WRITE_JSON:
         case WRITE_JSON_RAW:
-            jdumper = write_json_preamble(stdout);
+            jdumper = write_json_preamble(stdout, false);
             return !ferror(stdout);
 
         case WRITE_EK:
@@ -3676,7 +3682,7 @@ print_packet(capture_file *cf, epan_dissect_t *edt)
             if (print_summary && !print_columns(cf, edt))
                 return false;
             if (print_details) {
-                if (!proto_tree_print(print_details ? print_dissections_expanded : print_dissections_none,
+                if (!proto_tree_print(print_dissections_expanded,
                             print_hex, edt, output_only_tables, print_stream))
                     return false;
                 if (!print_hex) {

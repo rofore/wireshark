@@ -14,11 +14,11 @@ and processes the YAML into human-readable strings to go into packet-bluetooth-d
 '''
 
 import sys
-import urllib.request
-import urllib.error
-import urllib.parse
-import yaml
 
+import yaml
+from update_common import fetch_url
+
+USER_AGENT = "Wireshark make-bluetooth"
 base_url = "https://bitbucket.org/bluetooth-SIG/public/raw/HEAD/assigned_numbers/"
 
 OUTPUT_FILE = "epan/dissectors/data-bluetooth.c"
@@ -178,14 +178,13 @@ def retrieve_uuids():
     }]
 
     for uuids in uuids_sources:
-        req_headers = { 'User-Agent': 'Wireshark make-bluetooth' }
-        try:
-            req = urllib.request.Request(base_url + 'uuids/' + uuids["yaml"], headers=req_headers)
-            response = urllib.request.urlopen(req)
-            lines = response.read().decode('UTF-8', 'replace')
-        except Exception as e:
-            print("Failed to get UUIDs at {url}, because of: {e}".format(url=base_url + 'uuids/' + uuids["yaml"], e=e), file=sys.stderr)
+        url = base_url + 'uuids/' + uuids["yaml"]
+        response = fetch_url(url, USER_AGENT)
+        if response is None:
+            print(f"Failed to get UUIDs at {url}", file=sys.stderr)
             sys.exit(1)
+        with response:
+            lines = response.read().decode('UTF-8', 'replace')
 
         uuids_dir = yaml.safe_load(lines)
         for uuid in uuids_dir["uuids"]:
@@ -246,11 +245,11 @@ def retrieve_uuids():
                     was_upper = False
                     name = ""
                     for character in uuid["name"]:
-                        is_upper = True if character.isupper() else False
+                        is_upper = character.isupper()
                         if is_upper and not was_break and not was_upper:
                             name += " "
                         name += character
-                        was_break = True if character in break_chars else False
+                        was_break = character in break_chars
                         was_upper = is_upper
                     uuid["name"] = name
 
@@ -280,7 +279,7 @@ def retrieve_uuids():
     Sanity check to see if enough entries were retrieved
     '''
     if (uuid_count < MIN_UUIDS):
-        print("There are fewer UUIDs than expected: got {count} but was expecting {minimum}".format(count=uuid_count, minimum=MIN_UUIDS), file=sys.stderr)
+        print(f"There are fewer UUIDs than expected: got {uuid_count} but was expecting {MIN_UUIDS}", file=sys.stderr)
         sys.exit(1)
 
     return uuids_sources
@@ -313,14 +312,13 @@ def retrieve_company_ids():
     }]
 
     for company_ids in company_ids_sources:
-        req_headers = { 'User-Agent': 'Wireshark make-bluetooth' }
-        try:
-            req = urllib.request.Request(base_url + 'company_identifiers/' + company_ids["yaml"], headers=req_headers)
-            response = urllib.request.urlopen(req)
+        url = base_url + 'company_identifiers/' + company_ids["yaml"]
+        response = fetch_url(url, USER_AGENT)
+        if response is None:
+            print(f"Failed to get company IDs at {url}", file=sys.stderr)
+            sys.exit(1)
+        with response:
             lines = response.read().decode('UTF-8', 'replace')
-        except Exception as e:
-            print("Failed to get company IDs at {url}, because of: {e}".format(url=base_url + 'company_identifiers/' + company_ids["yaml"], e=e), file=sys.stderr)
-            sys.exit(-1)
 
         company_ids_dir = yaml.safe_load(lines)
         company_ids["list"].extend(company_ids_dir["company_identifiers"])
@@ -358,7 +356,7 @@ def retrieve_company_ids():
     Sanity check to see if enough entries were retrieved
     '''
     if company_id_count < MIN_COMPANY_IDS:
-        print("There are fewer company IDs than expected: got {count} but was expecting {minimum}".format(count=company_id_count, minimum=MIN_COMPANY_IDS), file=sys.stderr)
+        print(f"There are fewer company IDs than expected: got {company_id_count} but was expecting {MIN_COMPANY_IDS}", file=sys.stderr)
         sys.exit(1)
 
     return company_ids_sources

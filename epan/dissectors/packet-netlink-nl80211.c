@@ -117,7 +117,7 @@ enum ws_nl80211_commands {
     WS_NL80211_CMD_TDLS_OPER,
     WS_NL80211_CMD_TDLS_MGMT,
     WS_NL80211_CMD_UNEXPECTED_FRAME,
-    WS_NL80211_CMD_PROBE_CLIENT,
+    WS_NL80211_CMD_PROBE_PEER,
     WS_NL80211_CMD_REGISTER_BEACONS,
     WS_NL80211_CMD_UNEXPECTED_4ADDR_FRAME,
     WS_NL80211_CMD_SET_NOACK_MAP,
@@ -201,6 +201,8 @@ enum ws_nl80211_commands {
     WS_NL80211_CMD_NAN_CHANNEL_EVAC,
     WS_NL80211_CMD_START_PD,
     WS_NL80211_CMD_STOP_PD,
+    WS_NL80211_CMD_NAN_SET_NON_EVAC_CHANNELS,
+    WS_NL80211_CMD_UPDATE_BEACON,
 };
 
 enum ws_nl80211_attrs {
@@ -353,7 +355,7 @@ enum ws_nl80211_attrs {
     WS_NL80211_ATTR_DFS_REGION,
     WS_NL80211_ATTR_DISABLE_HT,
     WS_NL80211_ATTR_HT_CAPABILITY_MASK,
-    WS_NL80211_ATTR_NOACK_MAP,
+    WS_NL80211_ATTR_TID_BITMAP,
     WS_NL80211_ATTR_INACTIVITY_TIMEOUT,
     WS_NL80211_ATTR_RX_SIGNAL_DBM,
     WS_NL80211_ATTR_BG_SCAN_PERIOD,
@@ -571,6 +573,11 @@ enum ws_nl80211_attrs {
     WS_NL80211_ATTR_ASSOC_ENCRYPTED,
     WS_NL80211_ATTR_NPCA_PRIMARY_FREQ,
     WS_NL80211_ATTR_NPCA_PUNCT_BITMAP,
+    WS_NL80211_ATTR_STA_DUMP_LINK_STATS,
+    WS_NL80211_ATTR_FRAME_NO_STA,
+    WS_NL80211_ATTR_ASSOC_CIP,
+    WS_NL80211_ATTR_CIP_CAPABILITIES,
+    WS_NL80211_ATTR_ASSOC_PROTECTED_TWT,
 };
 
 enum ws_nl80211_iftype {
@@ -601,6 +608,7 @@ enum ws_nl80211_sta_flags {
     WS_NL80211_STA_FLAG_TDLS_PEER,
     WS_NL80211_STA_FLAG_ASSOCIATED,
     WS_NL80211_STA_FLAG_SPP_AMSDU,
+    WS_NL80211_STA_FLAG_CIP,
 };
 
 enum ws_nl80211_sta_p2p_ps_status {
@@ -1160,6 +1168,7 @@ enum ws_nl80211_key_type {
     WS_NL80211_KEYTYPE_GROUP,
     WS_NL80211_KEYTYPE_PAIRWISE,
     WS_NL80211_KEYTYPE_PEERKEY,
+    WS_NL80211_KEYTYPE_CIGTK,
 };
 
 enum ws_nl80211_mfp {
@@ -1207,6 +1216,7 @@ enum ws_nl80211_tx_rate_attributes {
     WS_NL80211_TXRATE_EHT,
     WS_NL80211_TXRATE_EHT_GI,
     WS_NL80211_TXRATE_EHT_LTF,
+    WS_NL80211_TXRATE_6GHZ_NON_HT_DUP,
 };
 
 enum ws_nl80211_txrate_gi {
@@ -1522,6 +1532,9 @@ enum ws_nl80211_ext_feature_index {
     WS_NL80211_EXT_FEATURE_IEEE8021X_AUTH,
     WS_NL80211_EXT_FEATURE_ROC_ADDR_FILTER,
     WS_NL80211_EXT_FEATURE_SET_KEY_LTF_SEED,
+    WS_NL80211_EXT_FEATURE_PROBE_AP,
+    WS_NL80211_EXT_FEATURE_FAST_ROAM_OFFLOAD,
+    WS_NL80211_EXT_FEATURE_UPDATE_BEACON,
 };
 
 enum ws_nl80211_probe_resp_offload_support_attr {
@@ -1972,6 +1985,7 @@ enum ws_nl80211_nan_capabilities {
     WS_NL80211_NAN_CAPA_MAX_CHANNEL_SWITCH_TIME,
     WS_NL80211_NAN_CAPA_CAPABILITIES,
     WS_NL80211_NAN_CAPA_PHY,
+    WS_NL80211_NAN_CAPA_INSTANT_COMM,
 };
 
 static const value_string ws_nl80211_commands_vals[] = {
@@ -2059,7 +2073,7 @@ static const value_string ws_nl80211_commands_vals[] = {
     { WS_NL80211_CMD_TDLS_OPER,             "NL80211_CMD_TDLS_OPER" },
     { WS_NL80211_CMD_TDLS_MGMT,             "NL80211_CMD_TDLS_MGMT" },
     { WS_NL80211_CMD_UNEXPECTED_FRAME,      "NL80211_CMD_UNEXPECTED_FRAME" },
-    { WS_NL80211_CMD_PROBE_CLIENT,          "NL80211_CMD_PROBE_CLIENT" },
+    { WS_NL80211_CMD_PROBE_PEER,            "NL80211_CMD_PROBE_PEER" },
     { WS_NL80211_CMD_REGISTER_BEACONS,      "NL80211_CMD_REGISTER_BEACONS" },
     { WS_NL80211_CMD_UNEXPECTED_4ADDR_FRAME, "NL80211_CMD_UNEXPECTED_4ADDR_FRAME" },
     { WS_NL80211_CMD_SET_NOACK_MAP,         "NL80211_CMD_SET_NOACK_MAP" },
@@ -2143,6 +2157,8 @@ static const value_string ws_nl80211_commands_vals[] = {
     { WS_NL80211_CMD_NAN_CHANNEL_EVAC,      "NL80211_CMD_NAN_CHANNEL_EVAC" },
     { WS_NL80211_CMD_START_PD,              "NL80211_CMD_START_PD" },
     { WS_NL80211_CMD_STOP_PD,               "NL80211_CMD_STOP_PD" },
+    { WS_NL80211_CMD_NAN_SET_NON_EVAC_CHANNELS, "NL80211_CMD_NAN_SET_NON_EVAC_CHANNELS" },
+    { WS_NL80211_CMD_UPDATE_BEACON,         "NL80211_CMD_UPDATE_BEACON" },
     { 0, NULL }
 };
 static value_string_ext ws_nl80211_commands_vals_ext = VALUE_STRING_EXT_INIT(ws_nl80211_commands_vals);
@@ -2297,7 +2313,7 @@ static const value_string ws_nl80211_attrs_vals[] = {
     { WS_NL80211_ATTR_DFS_REGION,           "NL80211_ATTR_DFS_REGION" },
     { WS_NL80211_ATTR_DISABLE_HT,           "NL80211_ATTR_DISABLE_HT" },
     { WS_NL80211_ATTR_HT_CAPABILITY_MASK,   "NL80211_ATTR_HT_CAPABILITY_MASK" },
-    { WS_NL80211_ATTR_NOACK_MAP,            "NL80211_ATTR_NOACK_MAP" },
+    { WS_NL80211_ATTR_TID_BITMAP,           "NL80211_ATTR_TID_BITMAP" },
     { WS_NL80211_ATTR_INACTIVITY_TIMEOUT,   "NL80211_ATTR_INACTIVITY_TIMEOUT" },
     { WS_NL80211_ATTR_RX_SIGNAL_DBM,        "NL80211_ATTR_RX_SIGNAL_DBM" },
     { WS_NL80211_ATTR_BG_SCAN_PERIOD,       "NL80211_ATTR_BG_SCAN_PERIOD" },
@@ -2515,6 +2531,11 @@ static const value_string ws_nl80211_attrs_vals[] = {
     { WS_NL80211_ATTR_ASSOC_ENCRYPTED,      "NL80211_ATTR_ASSOC_ENCRYPTED" },
     { WS_NL80211_ATTR_NPCA_PRIMARY_FREQ,    "NL80211_ATTR_NPCA_PRIMARY_FREQ" },
     { WS_NL80211_ATTR_NPCA_PUNCT_BITMAP,    "NL80211_ATTR_NPCA_PUNCT_BITMAP" },
+    { WS_NL80211_ATTR_STA_DUMP_LINK_STATS,  "NL80211_ATTR_STA_DUMP_LINK_STATS" },
+    { WS_NL80211_ATTR_FRAME_NO_STA,         "NL80211_ATTR_FRAME_NO_STA" },
+    { WS_NL80211_ATTR_ASSOC_CIP,            "NL80211_ATTR_ASSOC_CIP" },
+    { WS_NL80211_ATTR_CIP_CAPABILITIES,     "NL80211_ATTR_CIP_CAPABILITIES" },
+    { WS_NL80211_ATTR_ASSOC_PROTECTED_TWT,  "NL80211_ATTR_ASSOC_PROTECTED_TWT" },
     { 0, NULL }
 };
 static value_string_ext ws_nl80211_attrs_vals_ext = VALUE_STRING_EXT_INIT(ws_nl80211_attrs_vals);
@@ -2549,6 +2570,7 @@ static const value_string ws_nl80211_sta_flags_vals[] = {
     { WS_NL80211_STA_FLAG_TDLS_PEER,        "NL80211_STA_FLAG_TDLS_PEER" },
     { WS_NL80211_STA_FLAG_ASSOCIATED,       "NL80211_STA_FLAG_ASSOCIATED" },
     { WS_NL80211_STA_FLAG_SPP_AMSDU,        "NL80211_STA_FLAG_SPP_AMSDU" },
+    { WS_NL80211_STA_FLAG_CIP,              "NL80211_STA_FLAG_CIP" },
     { 0, NULL }
 };
 static value_string_ext ws_nl80211_sta_flags_vals_ext = VALUE_STRING_EXT_INIT(ws_nl80211_sta_flags_vals);
@@ -3192,6 +3214,7 @@ static const value_string ws_nl80211_key_type_vals[] = {
     { WS_NL80211_KEYTYPE_GROUP,             "NL80211_KEYTYPE_GROUP" },
     { WS_NL80211_KEYTYPE_PAIRWISE,          "NL80211_KEYTYPE_PAIRWISE" },
     { WS_NL80211_KEYTYPE_PEERKEY,           "NL80211_KEYTYPE_PEERKEY" },
+    { WS_NL80211_KEYTYPE_CIGTK,             "NL80211_KEYTYPE_CIGTK" },
     { 0, NULL }
 };
 static value_string_ext ws_nl80211_key_type_vals_ext = VALUE_STRING_EXT_INIT(ws_nl80211_key_type_vals);
@@ -3249,6 +3272,7 @@ static const value_string ws_nl80211_tx_rate_attributes_vals[] = {
     { WS_NL80211_TXRATE_EHT,                "NL80211_TXRATE_EHT" },
     { WS_NL80211_TXRATE_EHT_GI,             "NL80211_TXRATE_EHT_GI" },
     { WS_NL80211_TXRATE_EHT_LTF,            "NL80211_TXRATE_EHT_LTF" },
+    { WS_NL80211_TXRATE_6GHZ_NON_HT_DUP,    "NL80211_TXRATE_6GHZ_NON_HT_DUP" },
     { 0, NULL }
 };
 static value_string_ext ws_nl80211_tx_rate_attributes_vals_ext = VALUE_STRING_EXT_INIT(ws_nl80211_tx_rate_attributes_vals);
@@ -3616,6 +3640,9 @@ static const value_string ws_nl80211_ext_feature_index_vals[] = {
     { WS_NL80211_EXT_FEATURE_IEEE8021X_AUTH, "NL80211_EXT_FEATURE_IEEE8021X_AUTH" },
     { WS_NL80211_EXT_FEATURE_ROC_ADDR_FILTER, "NL80211_EXT_FEATURE_ROC_ADDR_FILTER" },
     { WS_NL80211_EXT_FEATURE_SET_KEY_LTF_SEED, "NL80211_EXT_FEATURE_SET_KEY_LTF_SEED" },
+    { WS_NL80211_EXT_FEATURE_PROBE_AP,      "NL80211_EXT_FEATURE_PROBE_AP" },
+    { WS_NL80211_EXT_FEATURE_FAST_ROAM_OFFLOAD, "NL80211_EXT_FEATURE_FAST_ROAM_OFFLOAD" },
+    { WS_NL80211_EXT_FEATURE_UPDATE_BEACON, "NL80211_EXT_FEATURE_UPDATE_BEACON" },
     { 0, NULL }
 };
 static value_string_ext ws_nl80211_ext_feature_index_vals_ext = VALUE_STRING_EXT_INIT(ws_nl80211_ext_feature_index_vals);
@@ -4164,6 +4191,7 @@ static const value_string ws_nl80211_nan_capabilities_vals[] = {
     { WS_NL80211_NAN_CAPA_MAX_CHANNEL_SWITCH_TIME, "NL80211_NAN_CAPA_MAX_CHANNEL_SWITCH_TIME" },
     { WS_NL80211_NAN_CAPA_CAPABILITIES,     "NL80211_NAN_CAPA_CAPABILITIES" },
     { WS_NL80211_NAN_CAPA_PHY,              "NL80211_NAN_CAPA_PHY" },
+    { WS_NL80211_NAN_CAPA_INSTANT_COMM,     "NL80211_NAN_CAPA_INSTANT_COMM" },
     { 0, NULL }
 };
 static value_string_ext ws_nl80211_nan_capabilities_vals_ext = VALUE_STRING_EXT_INIT(ws_nl80211_nan_capabilities_vals);
@@ -4616,19 +4644,24 @@ dissect_nl80211_band_attr(tvbuff_t *tvb, void *data, struct packet_netlink_data 
     }
     if (offset < offset_end) {
         netlink_nl80211_info_t *info = (netlink_nl80211_info_t *)data;
+        tvbuff_t *sub = tvb_new_subset_length(tvb, offset, len);
         switch (type) {
         /* TODO add more fields here? */
         case WS_NL80211_BAND_ATTR_HT_MCS_SET:
-            offset = dissect_mcs_set(tree, info->pinfo, tvb, offset, false, false);
+            dissect_mcs_set(tree, info->pinfo, sub, 0, false, false);
+            offset += len;
             break;
         case WS_NL80211_BAND_ATTR_HT_CAPA:
-            offset = dissect_ht_capabilities(tree, tvb, offset, false);
+            dissect_ht_capabilities(tree, sub, 0, false);
+            offset += len;
             break;
         case WS_NL80211_BAND_ATTR_VHT_MCS_SET:
-            offset = dissect_vht_mcs_set(tree, tvb, offset);
+            dissect_vht_mcs_set(tree, sub, 0);
+            offset += len;
             break;
         case WS_NL80211_BAND_ATTR_VHT_CAPA:
-            offset = dissect_vht_capabilities(tree, tvb, offset);
+            dissect_vht_capabilities(tree, sub, 0);
+            offset += len;
             break;
         default:
             offset = dissect_nl80211_generic(tvb, data, nl_data, tree, nla_type, offset, len);
@@ -4875,7 +4908,7 @@ dissect_nl80211_attrs(tvbuff_t *tvb, void *data, struct packet_netlink_data *nl_
             };
             uint32_t cipher_suite;
             int * const *cipher_suite_fields;
-            while (offset < offset_end) {
+            while (offset + 4 <= offset_end) {
                 cipher_suite = tvb_get_uint32(tvb, offset, nl_data->encoding);
                 cipher_suite_fields = ((cipher_suite >> 8) == OUI_RSN) ?
                     cipher_suite_80211_fields : cipher_suite_non80211_fields;
@@ -4902,7 +4935,8 @@ dissect_netlink_nl80211(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
     proto_item *pi;
     int offset;
 
-    DISSECTOR_ASSERT(genl_info);
+    if (!genl_info)
+        return 0;
 
     col_set_str(pinfo->cinfo, COL_PROTOCOL, "nl80211");
     col_clear(pinfo->cinfo, COL_INFO);
